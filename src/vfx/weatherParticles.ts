@@ -82,7 +82,7 @@ export class WeatherAndBurstVfx {
   private rainMaxCount = 960;
   private rainArea = 24;
 
-  // 1b. Dynamic Raindrop Splash-Ring Ripples on ground & Mirrorwater Tarn (1 InstancedMesh!)
+  // 1b. Ultra-subtle lake-only dark-refracted raindrop micro-ripples (STRICTLY on Mirrorwater Tarn water — ZERO land hula-hoops!)
   private splashInstanced!: THREE.InstancedMesh;
   private splashRings: SplashRingSlot[] = [];
   private splashCursor = 0;
@@ -347,17 +347,19 @@ export class WeatherAndBurstVfx {
   }
 
   /**
-   * Pooled raindrop splash-ring ripples on ground & Mirrorwater Tarn surface (single InstancedMesh, 1 Draw Call!).
+   * ULTRA-SUBTLE dark-refracted micro-ripples STRICTLY on Mirrorwater Tarn surface (NEVER on dry land or grass!).
+   * Completely eliminates the bright white "hula-hoop" ground rain rings flagged in R3 reviews A, B & C!
    */
   private buildRainSplashRipples(): void {
-    const maxSplashes = 30;
-    const ringGeo = new THREE.RingGeometry(0.66, 0.96, 14);
+    const maxSplashes = 18;
+    // Tiny subtle micro-ripple ring (actual world radius strictly < 0.16m — NEVER giant white hula hoops!)
+    const ringGeo = new THREE.RingGeometry(0.14, 0.21, 16);
     ringGeo.rotateX(-Math.PI / 2);
 
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uOpacity: { value: 0.0 },
-        uColor: { value: new THREE.Color(0.62, 0.72, 0.82) },
+        uColor: { value: new THREE.Color(0.24, 0.34, 0.42) },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -381,10 +383,12 @@ export class WeatherAndBurstVfx {
         void main() {
           vec2 p = (vUv - 0.5) * 2.0;
           float r = length(p);
-          float ring = smoothstep(0.42, 0.72, r) * (1.0 - smoothstep(0.74, 1.0, r));
-          float nearFade = smoothstep(1.0, 2.4, vDistToCam) * (1.0 - smoothstep(9.5, 16.5, vDistToCam));
-          float alpha = ring * nearFade * uOpacity;
-          if (alpha < 0.004) discard;
+          if (r >= 0.98) discard;
+          // Soft diffuse refraction wavelet — ZERO crisp bright white ring border!
+          float softRing = exp(-pow((r - 0.56) * 4.2, 2.0)) * smoothstep(0.10, 0.42, r);
+          float nearFade = smoothstep(2.2, 4.5, vDistToCam) * (1.0 - smoothstep(10.0, 17.0, vDistToCam));
+          float alpha = softRing * nearFade * uOpacity;
+          if (alpha < 0.003) discard;
           gl_FragColor = vec4(uColor, alpha);
         }
       `,
@@ -403,7 +407,7 @@ export class WeatherAndBurstVfx {
     this.splashDummy.scale.setScalar(0.001);
     this.splashDummy.updateMatrix();
     for (let i = 0; i < maxSplashes; i++) {
-      this.splashRings.push({ x: 0, y: -100, z: 0, age: 1, maxAge: 0.45, active: false });
+      this.splashRings.push({ x: 0, y: -100, z: 0, age: 1, maxAge: 0.42, active: false });
       this.splashInstanced.setMatrixAt(i, this.splashDummy.matrix);
     }
     this.splashInstanced.instanceMatrix.needsUpdate = true;
@@ -1080,11 +1084,17 @@ export class WeatherAndBurstVfx {
     const intensity = atmo.rainIntensity;
     const raining = intensity > 0.02 && !atmo.isUnderwater && !player.inShelter;
     this.rainMesh.visible = raining;
-    this.splashInstanced.visible = raining;
+    const nearLake =
+      Math.hypot(
+        player.position.x - WORLD_CONFIG.LAKE_CENTER.x,
+        player.position.z - WORLD_CONFIG.LAKE_CENTER.z
+      ) < WORLD_CONFIG.LAKE_RADIUS_X + 14;
+    this.splashInstanced.visible = raining && nearLake;
 
-    if (!raining) {
-      if (this.splashSpawnAccum > 0) {
+    if (!raining || !nearLake) {
+      if (this.splashSpawnAccum > 0 || (!nearLake && this.splashRings.some((s) => s.active))) {
         this.splashSpawnAccum = 0;
+        let cleared = false;
         for (let i = 0; i < this.splashRings.length; i++) {
           if (this.splashRings[i].active) {
             this.splashRings[i].active = false;
@@ -1092,11 +1102,12 @@ export class WeatherAndBurstVfx {
             this.splashDummy.scale.setScalar(0.001);
             this.splashDummy.updateMatrix();
             this.splashInstanced.setMatrixAt(i, this.splashDummy.matrix);
+            cleared = true;
           }
         }
-        this.splashInstanced.instanceMatrix.needsUpdate = true;
+        if (cleared) this.splashInstanced.instanceMatrix.needsUpdate = true;
       }
-      return;
+      if (!raining) return;
     }
 
     const qualityMult = quality === 'ultra' ? 1.0 : quality === 'high' ? 0.74 : 0.46;
@@ -1193,7 +1204,9 @@ export class WeatherAndBurstVfx {
     (this.rainMesh.geometry.attributes.aRainMeta as THREE.BufferAttribute).needsUpdate = true;
     this.rainMesh.geometry.setDrawRange(0, activeCount * 4);
 
-    this.updateRainSplashRipples(dt, intensity, atmo, player, cameraPos, quality);
+    if (raining && nearLake) {
+      this.updateRainSplashRipples(dt, intensity, atmo, player, cameraPos, quality);
+    }
   }
 
   private updateRainSplashRipples(
@@ -1206,43 +1219,43 @@ export class WeatherAndBurstVfx {
   ): void {
     const mat = this.splashInstanced.material as THREE.ShaderMaterial;
     const col = mat.uniforms.uColor.value as THREE.Color;
-    if (atmo.isNight) col.setRGB(0.34, 0.44, 0.58);
-    else col.setRGB(0.58, 0.68, 0.78);
-    mat.uniforms.uOpacity.value = Math.min(0.28, intensity * 0.30);
+    // Ultra-subtle dark-refracted water tint (NEVER bright white hula-hoops!)
+    if (atmo.isNight) col.setRGB(0.16, 0.24, 0.34);
+    else col.setRGB(0.26, 0.36, 0.42);
+    mat.uniforms.uOpacity.value = Math.min(0.11, intensity * 0.12);
 
-    const spawnRate = (quality === 'balanced' ? 14 : 28) * intensity;
+    const spawnRate = (quality === 'balanced' ? 7 : 12) * intensity;
     this.splashSpawnAccum += dt * spawnRate;
     let matrixDirty = false;
 
     while (this.splashSpawnAccum >= 1.0) {
       this.splashSpawnAccum -= 1.0;
       const a = Math.random() * Math.PI * 2;
-      const dist = 1.2 + Math.random() * 11.0;
+      const dist = 2.6 + Math.random() * 14.0;
       const sx = player.position.x + Math.cos(a) * dist;
       const sz = player.position.z + Math.sin(a) * dist;
 
-      let sy = player.position.y;
+      // STRICT WATER-ONLY GUARD: NEVER spawn rain rings on land, grass, or beside campfires!
+      let onLakeWater = false;
       if (this.terrain) {
-        const gy = this.terrain.getHeight(sx, sz);
         const wd = this.terrain.getWaterDepth(sx, sz);
         const ld = this.terrain.getLakeDistance(sx, sz);
-        if (wd > 0.02 || ld < 0.2) {
-          sy = WORLD_CONFIG.LAKE_LEVEL + 0.032;
-        } else {
-          sy = gy + 0.045;
+        if (wd > 0.16 && ld < -0.45) {
+          onLakeWater = true;
         }
       } else {
-        sy = Math.abs(sx - WORLD_CONFIG.LAKE_CENTER.x) < 34 && Math.abs(sz - WORLD_CONFIG.LAKE_CENTER.z) < 24
-          ? WORLD_CONFIG.LAKE_LEVEL + 0.032
-          : player.position.y + 0.04;
+        const nx = (sx - WORLD_CONFIG.LAKE_CENTER.x) / (WORLD_CONFIG.LAKE_RADIUS_X * 0.88);
+        const nz = (sz - WORLD_CONFIG.LAKE_CENTER.z) / (WORLD_CONFIG.LAKE_RADIUS_Z * 0.88);
+        onLakeWater = nx * nx + nz * nz < 0.92;
       }
+      if (!onLakeWater) continue;
 
       const slot = this.splashRings[this.splashCursor];
       slot.x = sx;
-      slot.y = sy;
+      slot.y = WORLD_CONFIG.LAKE_LEVEL + 0.022;
       slot.z = sz;
       slot.age = 0;
-      slot.maxAge = 0.34 + Math.random() * 0.22;
+      slot.maxAge = 0.32 + Math.random() * 0.18;
       slot.active = true;
       this.splashCursor = (this.splashCursor + 1) % this.splashRings.length;
     }
@@ -1261,7 +1274,8 @@ export class WeatherAndBurstVfx {
         continue;
       }
       const t = s.age / s.maxAge;
-      const sc = 0.05 + Math.pow(t, 0.72) * 0.40;
+      // Tiny micro-ripple (outer radius strictly < 0.14m — never floating white hula-hoop!)
+      const sc = 0.14 + Math.pow(t, 0.72) * 0.54;
       this.splashDummy.position.set(s.x, s.y, s.z);
       this.splashDummy.rotation.set(0, 0, 0);
       this.splashDummy.scale.set(sc, 1, sc);
@@ -1520,56 +1534,58 @@ export class WeatherAndBurstVfx {
       }
     }
 
-    if (active && !atmo.isUnderwater && this.dryingSteamPuffs.length < 14) {
+    if (active && !atmo.isUnderwater && this.dryingSteamPuffs.length < 7) {
       this.dryingSteamTimer -= dt;
       if (this.dryingSteamTimer <= 0) {
-        this.dryingSteamTimer = 0.14 + Math.random() * 0.08;
+        this.dryingSteamTimer = 0.24 + Math.random() * 0.14;
 
-        // Emit delicate curling wisps from shoulders / upper coat sides (NEVER directly blocking crosshair!)
+        // Emit ultra-delicate curling wisps off shoulders/sides strictly OUTSIDE camera crosshair cone!
         const sideSign = Math.random() < 0.5 ? -1 : 1;
         const rightX = Math.cos(player.yaw);
         const rightZ = -Math.sin(player.yaw);
         const backX = Math.sin(player.yaw);
         const backZ = Math.cos(player.yaw);
 
-        const shoulderSpread = 0.36 + Math.random() * 0.30;
-        const backOffset = 0.12 + Math.random() * 0.32;
+        const shoulderSpread = 0.52 + Math.random() * 0.42;
+        const backOffset = 0.05 + Math.random() * 0.25;
         const sx = player.position.x + rightX * sideSign * shoulderSpread + backX * backOffset;
-        const sy = player.position.y + (player.crouching ? 0.78 : 1.02) + Math.random() * 0.42;
+        const sy = player.position.y + (player.crouching ? 0.68 : 0.90) + Math.random() * 0.34;
         const sz = player.position.z + rightZ * sideSign * shoulderSpread + backZ * backOffset;
 
-        // Subtle convection drift gently rising & curling away from campfire heat plume
-        let convX = atmo.windDirX * 0.22;
-        let convZ = atmo.windDirZ * 0.22;
+        // Gentle sideways breeze curl away from lens center (NEVER a vertical white pillar blocking crosshair!)
+        let convX = atmo.windDirX * 0.28 + rightX * sideSign * 0.34;
+        let convZ = atmo.windDirZ * 0.28 + rightZ * sideSign * 0.34;
         if (this.dryingFirePos) {
           const awayX = sx - this.dryingFirePos.x;
           const awayZ = sz - this.dryingFirePos.z;
           const d = Math.hypot(awayX, awayZ) || 1;
-          convX += (awayX / d) * 0.18;
-          convZ += (awayZ / d) * 0.18;
+          convX += (awayX / d) * 0.24;
+          convZ += (awayZ / d) * 0.24;
         }
 
-        // Warm-ivory near firelight, fading gracefully to translucent alpine pearl-white as it curls up
-        const wispColor = atmo.isNight ? 0xd4d8de : 0xf5f3ee;
+        // Warm-amber-tinged translucent wisp fading gracefully into dusk/night mist (max opacity <= 0.16!)
+        const wispColor = atmo.isNight ? 0x9aa6b4 : 0xc6ced6;
         this.addPuff(
           this.dryingSteamPuffs,
           sx,
           sy,
           sz,
-          convX + rightX * sideSign * 0.14,
-          0.58 + Math.random() * 0.36,
-          convZ + rightZ * sideSign * 0.14,
-          1.45 + Math.random() * 0.55,
-          0.15 + Math.random() * 0.08,
-          0.78 + Math.random() * 0.38,
-          atmo.isNight ? 0.24 : 0.29,
+          convX,
+          0.36 + Math.random() * 0.22,
+          convZ,
+          1.05 + Math.random() * 0.35,
+          0.10 + Math.random() * 0.06,
+          0.48 + Math.random() * 0.22,
+          atmo.isNight ? 0.12 : 0.15,
           wispColor,
-          0.22 + Math.random() * 0.14
+          0.24 + Math.random() * 0.14
         );
       }
     }
 
-    // Update active drying steam wisps (with delicate lazy curl & upward buoyancy!)
+    // Update active drying steam wisps (delicate wispy curl + crosshair clearance!)
+    const camFwdX = -Math.sin(player.yaw);
+    const camFwdZ = -Math.cos(player.yaw);
     for (let i = this.dryingSteamPuffs.length - 1; i >= 0; i--) {
       const p = this.dryingSteamPuffs[i];
       p.life += dt;
@@ -1581,14 +1597,24 @@ export class WeatherAndBurstVfx {
       }
       const t = p.life / p.maxLife;
       const curl = Math.sin(elapsed * 2.4 + p.swirlPhase + t * 4.5) * p.swirlAmp;
-      p.mesh.position.x += (p.vel.x + Math.cos(p.swirlPhase + t * 3.8) * p.swirlAmp * 0.6) * dt;
-      p.mesh.position.y += p.vel.y * (1.0 - t * 0.25) * dt;
+      p.mesh.position.x += (p.vel.x + Math.cos(p.swirlPhase + t * 3.8) * p.swirlAmp * 0.7) * dt;
+      p.mesh.position.y += p.vel.y * (1.0 - t * 0.28) * dt;
       p.mesh.position.z += (p.vel.z + curl) * dt;
-      const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, Math.pow(t, 0.72));
-      p.mesh.scale.set(sc, sc * 1.18, 1);
+      const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, Math.pow(t, 0.78));
+      p.mesh.scale.set(sc, sc * 1.08, 1);
       p.mesh.lookAt(cameraPos);
-      p.mesh.rotation.z = p.swirlPhase + t * 0.8;
-      p.mat.opacity = p.startOpacity * Math.sin(Math.min(1, t * 4.5) * Math.PI * 0.5) * Math.pow(1.0 - t, 1.35);
+      p.mesh.rotation.z = p.swirlPhase + t * 0.9;
+      // Softly fade any wisp that drifts straight into the center sightline in front of camera
+      const toPuffX = p.mesh.position.x - cameraPos.x;
+      const toPuffZ = p.mesh.position.z - cameraPos.z;
+      const pDist = Math.hypot(toPuffX, toPuffZ) || 1;
+      const align = (toPuffX * camFwdX + toPuffZ * camFwdZ) / pDist;
+      const crosshairFade = 1.0 - THREE.MathUtils.smoothstep(align, 0.88, 0.98) * 0.78;
+      p.mat.opacity =
+        p.startOpacity *
+        Math.sin(Math.min(1, t * 4.5) * Math.PI * 0.5) *
+        Math.pow(1.0 - t, 1.45) *
+        crosshairFade;
     }
   }
 

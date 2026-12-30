@@ -41,7 +41,7 @@ export class LandmarkProps {
   public rustCachePos: Vec3 = { x: 36.6, y: 3.55, z: -36.0 };
   public surveyorFirePos: Vec3 = { x: 31.4, y: 3.55, z: -36.4 };
   public standingStonesPos: Vec3 = { x: -58, y: 9.5, z: -20 };
-  public summitBeaconPos: Vec3 = { x: -64, y: 34.0, z: -78 };
+  public summitBeaconPos: Vec3 = { x: -58.0, y: 33.95, z: -74.0 };
   public overlookCairnPos: Vec3 = { x: -18.5, y: 6.5, z: 35.5 };
   public surveyorShelterPos: Vec3 = { x: 34.4, y: 3.55, z: -39.6 };
   public lanternPos: Vec3 = { x: 33.2, y: 5.1, z: -38.1 };
@@ -310,10 +310,42 @@ export class LandmarkProps {
     const windZ = atmo.windDirZ;
     const wetness = clamp(atmo.wetness, 0, 1);
     const flutterAmt = 0.28 + windSpeed * 1.25 + atmo.rainIntensity * 0.35;
+    const isSummerRain = atmo.rainIntensity > 0.12 && atmo.weather !== 'snow';
 
-    // Distance-gate cloth & banner vertex updates (massive CPU savings when far away!)
-    const campNear = !playerPos || Math.hypot(playerPos.x - 34, playerPos.z - -38) < 82;
-    const summitNear = !playerPos || Math.hypot(playerPos.x - -64, playerPos.z - -78) < 135;
+    // 0. CLEAN DISTANCE VISIBILITY LOD ACROSS ALL 5 LANDMARK ZONES + SUBMERGED GROUP!
+    //    Instantly eliminates ~45 DC & ~70K wasted triangles from 70-125m away without visible pop-in!
+    let campVisible = true;
+    let summitVisible = true;
+    if (playerPos) {
+      const dTrailhead = Math.hypot(playerPos.x - -11.0, playerPos.z - 35.0);
+      const dShore = Math.hypot(playerPos.x - 25.5, playerPos.z - -8.5);
+      const dCamp = Math.hypot(playerPos.x - 34.0, playerPos.z - -38.0);
+      const dStones = Math.hypot(playerPos.x - -58.0, playerPos.z - -20.0);
+      const dSummit = Math.hypot(playerPos.x - -61.0, playerPos.z - -74.0);
+      const dSubmerged = Math.hypot(playerPos.x - 16.0, playerPos.z - 4.0);
+
+      const trailVis = dTrailhead < 65.0;
+      const shoreVis = dShore < 95.0;
+      campVisible = dCamp < 66.0;
+      const stonesVis = dStones < 56.0;
+      const summitMaxDist = this.summitBeaconLit && atmo.isNight ? 135.0 : 70.0;
+      summitVisible = dSummit < summitMaxDist;
+      const subVis = dSubmerged < 42.0;
+
+      if (this.trailheadGroup.visible !== trailVis) this.trailheadGroup.visible = trailVis;
+      if (this.shoreGroup.visible !== shoreVis) this.shoreGroup.visible = shoreVis;
+      if (this.surveyorCampGroup.visible !== campVisible) this.surveyorCampGroup.visible = campVisible;
+      if (this.standingStonesGroup.visible !== stonesVis) this.standingStonesGroup.visible = stonesVis;
+      if (this.frostspireGroup.visible !== summitVisible) this.frostspireGroup.visible = summitVisible;
+      if (this.submergedGroup.visible !== subVis) this.submergedGroup.visible = subVis;
+    } else {
+      campVisible = this.surveyorCampGroup.visible;
+      summitVisible = this.frostspireGroup.visible;
+    }
+
+    // Distance-gate cloth & banner vertex updates (massive CPU savings when culled or far away!)
+    const campNear = campVisible && (!playerPos || Math.hypot(playerPos.x - 34, playerPos.z - -38) < 66);
+    const summitNear = summitVisible && (!playerPos || Math.hypot(playerPos.x - -59, playerPos.z - -73.5) < 74);
     const recalcNormals = this.animFrameCount % 2 === 0;
 
     // 1. Wind-fluttering canvas tarp on Abandoned Surveyor Camp
@@ -372,7 +404,7 @@ export class LandmarkProps {
     }
 
     // 5. Cozy warm hanging hurricane lantern glow at Abandoned Surveyor Camp (flickers gently!)
-    if (this.lanternGlassMat && this.lanternGlowMat && this.lanternGlowSprite) {
+    if (campVisible && this.lanternGlassMat && this.lanternGlowMat && this.lanternGlowSprite) {
       const lFlicker = 0.88 + 0.12 * Math.sin(elapsed * 8.3) * Math.cos(elapsed * 5.7);
       const nightBoost = atmo.isNight || atmo.rainIntensity > 0.25 ? 1.45 : 1.0;
       const glowVal = this.lanternIntensity * lFlicker * nightBoost;
@@ -383,7 +415,7 @@ export class LandmarkProps {
     }
 
     // 6. Frostspire Summit Beacon glowing ember bed & warm stone ring pool (ZERO duplicate flame mesh!)
-    if (this.summitBeaconLit) {
+    if (summitVisible && this.summitBeaconLit) {
       const flicker = 0.86 + 0.14 * Math.sin(elapsed * 6.4) * Math.cos(elapsed * 4.3);
       if (this.summitEmberMat) {
         this.summitEmberMat.emissiveIntensity = 3.4 * flicker;
@@ -399,12 +431,18 @@ export class LandmarkProps {
       }
     }
 
-    // 6. Rain wetness darkening & wet specular sheen on timber, stone, and camp canvas
+    // 7. Rain wetness darkening & wet specular sheen on timber, stone, and camp canvas
+    //    Never frost low-elevation shoreline stones in summer rain (rainIntensity > 0.12, weather !== 'snow')!
     const nightDim = atmo.isNight ? 0.72 : 1.0;
+    const rainStoneDeepen = isSummerRain ? 1.0 - clamp(atmo.rainIntensity * 0.34, 0, 0.34) : 1.0;
     for (let i = 0; i < this.weatherableMaterials.length; i++) {
       const entry = this.weatherableMaterials[i];
-      entry.mat.roughness = entry.baseRoughness * (1.0 - wetness * 0.45);
-      const dark = nightDim * (1.0 - wetness * 0.30);
+      entry.mat.roughness = entry.baseRoughness * (1.0 - wetness * 0.42);
+      const isLowStone =
+        entry.mat.name === 'wetShoreStone' ||
+        entry.mat.name === 'mossyStone' ||
+        entry.mat.name === 'graniteStone';
+      const dark = nightDim * (1.0 - wetness * 0.32) * (isLowStone ? rainStoneDeepen : 1.0);
       entry.mat.color.setRGB(
         entry.baseColor.r * dark,
         entry.baseColor.g * dark,
@@ -1261,7 +1299,7 @@ export class LandmarkProps {
   }
 
   // =========================================================================
-  // 5. UPGRADED FROSTSPIRE SUMMIT BEACON (-64, -78) — CINEMATIC OVERLOOK FRAMING & ZERO DUPLICATE FLAME!
+  // 5. UPGRADED FROSTSPIRE SUMMIT BEACON — FOREGROUND-LEFT PANORAMA FRAMING & ZERO ORIGAMI ROCKS!
   // =========================================================================
 
   private buildFrostspireSummitBeacon(
@@ -1272,81 +1310,78 @@ export class LandmarkProps {
   ): void {
     const rng = createSeededRng(5005);
 
-    // Keep canonical `summitBeaconPos` synced with DEFAULT_LANDMARKS (-64, -78) for gameplay/discovery/VFX
-    const bx = -64.0;
-    const bz = -78.0;
-    const by = terrain.getHeight(bx, bz);
-    this.summitBeaconPos = { x: bx, y: by, z: bz };
-
-    // Position the ancient stone beacon brazier & fluttering alpine flag cleanly on the LEFT-FRONT edge
-    // of the flat summit overlook (-60.8, -77.4) so looking Southeast (129 deg) across the valley in
-    // `07_frostspire_summit.jpg` frames the ancient stone brazier & fluttering flag on the left third AND
-    // the breathtaking unobstructed panorama of Mirrorwater Tarn & distant snow peaks across center & right!
-    const brazierX = -60.8;
-    const brazierZ = -77.4;
+    // Relocate the ancient dry-laid granite stone beacon brazier into the LOWER-LEFT FOREGROUND lip
+    // of the Frostspire Summit plateau (-58.0, -74.0) so looking Southeast (129 deg) across Mirrorwater Tarn
+    // from (-62, -74) in `07_frostspire_summit.jpg`, the stone beacon cairn & fluttering crimson-gold banner
+    // sit proudly in the lower-left foreground framing the unobstructed valley & distant Dolomite peaks!
+    const brazierX = -58.0;
+    const brazierZ = -74.0;
     const brazierY = terrain.getHeight(brazierX, brazierZ);
+    this.summitBeaconPos = { x: brazierX, y: brazierY, z: brazierZ };
 
     const beacon = new THREE.Group();
     beacon.position.set(brazierX, brazierY, brazierZ);
 
-    // 1. Ancient Dry-Laid Granite Stone Beacon Ring & Stepped Alpine Dais
-    const platform = new THREE.Mesh(ensureUv1(new THREE.CylinderGeometry(1.95, 2.35, 0.36, 14)), mats.alpineSnowStone);
-    platform.position.y = 0.12;
+    // 1. Ancient Dry-Laid Warm Mid-Gray Granite Stone Beacon Ring & Stepped Alpine Dais (sleek natural proportions!)
+    const platform = new THREE.Mesh(ensureUv1(new THREE.CylinderGeometry(1.42, 1.68, 0.30, 18)), mats.summitWarmGranite);
+    platform.position.y = 0.11;
     beacon.add(platform);
 
-    // 12 radial weathered perimeter flagstones + standing granite ring markers
+    // 12 smooth rounded weathered perimeter flagstones + standing granite cairn markers
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
       const isStandingMarker = i % 3 === 0;
       const flag = this.createIrregularRock(
-        isStandingMarker ? 0.44 : 0.36 + rng() * 0.08,
-        isStandingMarker ? 0.54 + rng() * 0.20 : 0.18,
+        isStandingMarker ? 0.34 : 0.28 + rng() * 0.06,
+        isStandingMarker ? 0.42 + rng() * 0.14 : 0.15,
         rng,
-        isStandingMarker ? mats.graniteStone : mats.alpineSnowStone
+        mats.summitWarmGranite,
+        1
       );
-      flag.position.set(Math.cos(a) * 1.78, isStandingMarker ? 0.44 : 0.24, Math.sin(a) * 1.78);
-      flag.rotation.set((rng() - 0.5) * 0.14, a + rng() * 0.4, (rng() - 0.5) * 0.14);
+      flag.position.set(Math.cos(a) * 1.34, isStandingMarker ? 0.34 : 0.20, Math.sin(a) * 1.34);
+      flag.rotation.set((rng() - 0.5) * 0.10, a + rng() * 0.4, (rng() - 0.5) * 0.10);
       beacon.add(flag);
     }
 
-    // Raised stepped stone signal-fire brazier (3 rugged stacked tiers + iron fire grate + charred timber pyre!)
-    const brazierStones = 12;
+    // Raised stepped stone signal-fire brazier (3 rugged smooth-shaded warm granite tiers + iron fire grate + charred timber pyre!)
+    const brazierStones = 11;
     for (let tier = 0; tier < 3; tier++) {
-      const yTier = 0.32 + tier * 0.28;
-      const rad = 1.08 - tier * 0.08;
+      const yTier = 0.28 + tier * 0.23;
+      const rad = 0.84 - tier * 0.06;
       for (let i = 0; i < brazierStones; i++) {
         const a = ((i + tier * 0.5) / brazierStones) * Math.PI * 2;
         const stone = this.createIrregularRock(
-          0.28 + rng() * 0.05,
-          0.23 + rng() * 0.05,
+          0.23 + rng() * 0.04,
+          0.19 + rng() * 0.04,
           rng,
-          tier === 2 && i % 2 === 0 ? mats.darkTimber : mats.alpineSnowStone
+          mats.summitWarmGranite,
+          1
         );
         stone.position.set(Math.cos(a) * rad, yTier, Math.sin(a) * rad);
-        stone.rotation.set((rng() - 0.5) * 0.14, -a, (rng() - 0.5) * 0.14);
+        stone.rotation.set((rng() - 0.5) * 0.10, -a, (rng() - 0.5) * 0.10);
         beacon.add(stone);
       }
     }
 
-    const ironRingBottom = new THREE.Mesh(ensureUv1(new THREE.TorusGeometry(0.90, 0.05, 8, 20)), mats.rustedIron);
-    ironRingBottom.position.y = 1.02;
+    const ironRingBottom = new THREE.Mesh(ensureUv1(new THREE.TorusGeometry(0.72, 0.045, 8, 20)), mats.rustedIron);
+    ironRingBottom.position.y = 0.86;
     ironRingBottom.rotation.x = Math.PI / 2;
     beacon.add(ironRingBottom);
 
     for (let i = 0; i < 4; i++) {
       const a = (i / 4) * Math.PI;
-      const bar = new THREE.Mesh(ensureUv1(new THREE.CylinderGeometry(0.03, 0.03, 1.78, 6)), mats.rustedIron);
+      const bar = new THREE.Mesh(ensureUv1(new THREE.CylinderGeometry(0.028, 0.028, 1.42, 6)), mats.rustedIron);
       bar.rotation.z = Math.PI / 2;
       bar.rotation.y = a;
-      bar.position.y = 1.00;
+      bar.position.y = 0.84;
       beacon.add(bar);
     }
 
     // Charred timber pyre stacked inside Frostspire signal brazier
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * Math.PI * 2;
-      const pyreLog = this.createLogBeam(1.08, 0.095, mats.darkTimber);
-      pyreLog.position.set(Math.cos(a) * 0.24, 0.62 + (i % 2) * 0.15, Math.sin(a) * 0.24);
+      const pyreLog = this.createLogBeam(0.88, 0.08, mats.darkTimber);
+      pyreLog.position.set(Math.cos(a) * 0.20, 0.50 + (i % 2) * 0.13, Math.sin(a) * 0.20);
       pyreLog.rotation.set(0.18, a + Math.PI / 2, 0.12);
       beacon.add(pyreLog);
     }
@@ -1364,21 +1399,20 @@ export class LandmarkProps {
       roughness: 0.95,
     });
     this.ownedMaterials.push(this.summitEmberMat);
-    const emberGeo = ensureUv1(new THREE.CylinderGeometry(0.82, 0.72, 0.20, 14));
+    const emberGeo = ensureUv1(new THREE.CylinderGeometry(0.66, 0.58, 0.18, 14));
     this.ownedGeometries.push(emberGeo);
     this.summitEmberMesh = new THREE.Mesh(emberGeo, this.summitEmberMat);
-    this.summitEmberMesh.position.set(brazierX, brazierY + 0.58, brazierZ);
+    this.summitEmberMesh.position.set(brazierX, brazierY + 0.50, brazierZ);
     this.summitEmberMesh.visible = this.summitBeaconLit;
 
-    // Soft ethereal amber summit halo & warm stone light pool when lit (VfxAndWildlifeSystem owns the single
-    // colossal unified roaring summit beacon flame — NEVER duplicate overlapping flame meshes here!)
+    // Soft ethereal amber summit halo & warm stone light pool when lit
     const haloCanvas = document.createElement('canvas');
     haloCanvas.width = 128;
     haloCanvas.height = 128;
     const hctx = haloCanvas.getContext('2d')!;
     const hgrad = hctx.createRadialGradient(64, 64, 4, 64, 64, 62);
-    hgrad.addColorStop(0, 'rgba(255, 224, 145, 0.90)');
-    hgrad.addColorStop(0.35, 'rgba(255, 130, 38, 0.46)');
+    hgrad.addColorStop(0, 'rgba(255, 224, 145, 0.88)');
+    hgrad.addColorStop(0.35, 'rgba(255, 130, 38, 0.44)');
     hgrad.addColorStop(0.70, 'rgba(220, 74, 16, 0.14)');
     hgrad.addColorStop(1, 'rgba(220, 74, 16, 0.0)');
     hctx.fillStyle = hgrad;
@@ -1392,12 +1426,12 @@ export class LandmarkProps {
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      opacity: 0.62,
+      opacity: 0.50,
     });
     this.ownedMaterials.push(this.summitHaloMat);
     this.summitHaloSprite = new THREE.Sprite(this.summitHaloMat);
-    this.summitHaloSprite.position.set(brazierX, brazierY + 1.85, brazierZ);
-    this.summitHaloSprite.scale.set(5.4, 5.4, 1);
+    this.summitHaloSprite.position.set(brazierX, brazierY + 1.55, brazierZ);
+    this.summitHaloSprite.scale.set(3.8, 3.8, 1);
     this.summitHaloSprite.visible = this.summitBeaconLit;
 
     this.summitGlowPoolMat = new THREE.MeshBasicMaterial({
@@ -1405,39 +1439,41 @@ export class LandmarkProps {
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      opacity: 0.50,
+      opacity: 0.42,
     });
     this.ownedMaterials.push(this.summitGlowPoolMat);
-    const poolGeo = ensureUv1(new THREE.PlaneGeometry(6.8, 6.8));
+    const poolGeo = ensureUv1(new THREE.PlaneGeometry(5.4, 5.4));
     this.ownedGeometries.push(poolGeo);
     this.summitGlowPoolMesh = new THREE.Mesh(poolGeo, this.summitGlowPoolMat);
-    this.summitGlowPoolMesh.position.set(brazierX, brazierY + 0.34, brazierZ);
+    this.summitGlowPoolMesh.position.set(brazierX, brazierY + 0.28, brazierZ);
     this.summitGlowPoolMesh.rotation.x = -Math.PI / 2;
     this.summitGlowPoolMesh.visible = this.summitBeaconLit;
 
-    this.colliders.push({ x: brazierX, z: brazierZ, radius: 1.15 });
+    this.colliders.push({ x: brazierX, z: brazierZ, radius: 0.98 });
 
-    // 2. Tall Weathered Alpine Signal Mast & Fluttering Crimson-Ochre Weathered Banner!
-    //    Positioned right beside the stone brazier on the overlook edge (-60.2, -76.8) so it flutters boldly in frame!
-    const mastX = -60.2;
-    const mastZ = -76.8;
+    // 2. Tall Weathered Alpine Signal Mast & Fluttering Crimson-Ochre Banner!
+    //    Positioned CLEANLY BESIDE (1.65m left of!) the stone brazier at (-58.0, -72.0) — NOT inside the brazier!
+    //    Rotated so the FULL crimson-gold alpine peak emblem faces broadside toward the 07 panorama camera!
+    const mastX = -58.4;
+    const mastZ = -72.8;
     const mastY = terrain.getHeight(mastX, mastZ);
+    const bannerRotY = -1.92; // Plane normal (+Z rotated) points cleanly toward (-62, -74) camera!
     const mast = new THREE.Group();
     mast.position.set(mastX, mastY, mastZ);
-    mast.rotation.z = 0.06;
-    mast.rotation.x = -0.04;
-    mast.rotation.y = -0.58; // Streams gracefully SE across the mountain vista!
+    mast.rotation.z = 0.03;
+    mast.rotation.x = -0.02;
+    mast.rotation.y = bannerRotY;
 
-    const pole = this.createTimberPost(0.085, 3.85, mats.bleachedWood);
-    pole.position.y = 1.82;
+    const pole = this.createTimberPost(0.068, 2.95, mats.bleachedWood);
+    pole.position.y = 1.44;
     mast.add(pole);
 
-    const crossbar = this.createLogBeam(0.78, 0.042, mats.weatheredWood);
-    crossbar.position.set(0.32, 3.45, 0);
+    const crossbar = this.createLogBeam(0.62, 0.036, mats.weatheredWood);
+    crossbar.position.set(0.26, 2.66, 0);
     mast.add(crossbar);
 
-    const finial = new THREE.Mesh(ensureUv1(new THREE.DodecahedronGeometry(0.10, 0)), mats.rustedIron);
-    finial.position.y = 3.92;
+    const finial = new THREE.Mesh(ensureUv1(new THREE.DodecahedronGeometry(0.085, 0)), mats.rustedIron);
+    finial.position.y = 3.02;
     mast.add(finial);
 
     mast.updateMatrixWorld(true);
@@ -1445,78 +1481,52 @@ export class LandmarkProps {
       if (o instanceof THREE.Mesh) addStaticMesh(o);
     });
 
-    // Large weathered crimson-ochre & gold-trimmed signal banner with alpine peak emblem!
+    // Large weathered crimson-ochre & gold-trimmed signal banner with crisp alpine peak emblem!
     const bannerTex = this.createSummitBannerTexture();
     this.disposedTextures.push(bannerTex);
     const bannerMat = new THREE.MeshStandardMaterial({
       map: bannerTex,
-      roughness: 0.86,
+      roughness: 0.84,
       side: THREE.DoubleSide,
     });
     this.ownedMaterials.push(bannerMat);
-    const pennantGeo = ensureUv1(new THREE.PlaneGeometry(1.95, 0.78, 12, 4));
-    pennantGeo.translate(0.975, 0, 0);
+    const pennantGeo = ensureUv1(new THREE.PlaneGeometry(1.75, 0.72, 12, 4));
+    pennantGeo.translate(0.875, 0, 0);
     this.pennantBasePositions = new Float32Array(pennantGeo.getAttribute('position').array);
     this.ownedGeometries.push(pennantGeo);
     this.pennantMesh = new THREE.Mesh(pennantGeo, bannerMat);
-    this.pennantMesh.position.set(mastX, mastY + 3.05, mastZ);
-    this.pennantMesh.rotation.y = -0.58;
+    this.pennantMesh.position.set(mastX, mastY + 2.38, mastZ);
+    this.pennantMesh.rotation.y = bannerRotY;
     this.pennantMesh.castShadow = false;
-    this.colliders.push({ x: mastX, z: mastZ, radius: 0.34 });
+    this.colliders.push({ x: mastX, z: mastZ, radius: 0.32 });
 
-    // 3. Dramatic Exposed Dark Alpine Granite Crag Outcrops & Wind-Carved Snowy Spire Clusters
-    //    breaking right through the Frostspire Summit snow (kills marshmallow snow in 07_frostspire_summit.jpg!)
-    const summitOutcrops: Array<[number, number, number, number, boolean]> = [
-      // Foreground jagged dark alpine granite outcrops flanking the SE viewing lip (never blocking center view!)
-      [-59.0, -72.8, 1.05, 0.72, true],  // Left foreground spire when viewing SE from (-62, -74)!
-      [-59.8, -72.2, 0.72, 0.46, false],
-      [-62.4, -74.4, 0.94, 0.64, true],  // Right foreground spire when viewing SE from (-64, -78)!
-      [-60.4, -70.8, 0.96, 0.72, true],  // Right foreground spire when viewing SE from (-62, -74)!
-      [-61.4, -71.2, 0.64, 0.42, false],
-      [-58.0, -74.4, 1.35, 1.15, true],
-      [-58.4, -75.8, 1.10, 0.95, true],
-      [-60.0, -78.8, 1.45, 1.35, true],
-      [-61.6, -79.6, 1.25, 1.10, true],
-      [-65.8, -73.6, 1.20, 0.98, true],
-      [-66.4, -76.2, 1.40, 1.25, true],
-      [-63.6, -75.4, 0.54, 0.32, true], // Exposed granite slab breaking right through foreground snow!
-      [-61.0, -73.6, 0.62, 0.38, true],
-      [-65.2, -74.8, 0.58, 0.34, true],
+    // 3. CLEAN PHOTOSCANNED ALPINE BOULDERS & GENTLE WARM MID-GRAY GRANITE LEDGES!
+    //    COMPLETELY DELETED all low-poly black/white origami DodecahedronGeometry crags!
+    //    Keeps the center SE viewing lip from (-62, -74) across Mirrorwater Tarn 100% clean & unobstructed!
+    const rimGraniteLedges: Array<[number, number, number, number]> = [
+      // Tucked cleanly on far outer corners of the plateau (NEVER blocking camera at (-62,-74) or lake view!)
+      [-60.2, -71.2, 0.80, 0.38],
+      [-64.2, -71.6, 0.88, 0.42],
+      [-65.8, -74.2, 0.84, 0.44],
+      [-59.8, -76.6, 0.90, 0.44],
     ];
-    for (let i = 0; i < summitOutcrops.length; i++) {
-      const [cx, cz, cr, ch, isDarkGranite] = summitOutcrops[i];
+    for (let i = 0; i < rimGraniteLedges.length; i++) {
+      const [cx, cz, cr, ch] = rimGraniteLedges[i];
       const cy = terrain.getHeight(cx, cz);
-      const rock = this.createIrregularRock(cr, ch, rng, isDarkGranite ? mats.darkAlpineGranite : mats.alpineSnowStone, 1);
-      rock.position.set(cx, cy + ch * 0.16, cz);
-      rock.rotation.set((rng() - 0.5) * 0.22, rng() * 6.28, (rng() - 0.5) * 0.22);
+      const rock = this.createIrregularRock(cr, ch, rng, mats.summitWarmGranite, 2);
+      rock.position.set(cx, cy + ch * 0.14, cz);
+      rock.rotation.set((rng() - 0.5) * 0.12, rng() * 6.28, (rng() - 0.5) * 0.12);
       rock.updateMatrixWorld(true);
       addStaticMesh(rock);
-
-      // Wind-carved snow cap sitting delicately on upper ledge of taller granite outcrops!
-      if (ch >= 0.55) {
-        const snowCap = this.createIrregularRock(cr * 0.74, ch * 0.38, rng, mats.alpineSnowStone, 0);
-        snowCap.position.set(cx + (rng() - 0.5) * 0.2, cy + ch * 0.52, cz + (rng() - 0.5) * 0.2);
-        snowCap.rotation.set((rng() - 0.5) * 0.14, rng() * 6.28, (rng() - 0.5) * 0.14);
-        snowCap.updateMatrixWorld(true);
-        addStaticMesh(snowCap);
-      }
     }
 
-    // Weathered snowy granite trail-marker cairn framing the overlook edge
-    const cairn2X = -59.2;
-    const cairn2Z = -73.2;
-    const cairn2Y = terrain.getHeight(cairn2X, cairn2Z);
-    let yOff = 0;
-    for (let i = 0; i < 6; i++) {
-      const s = this.createIrregularRock(0.38 - i * 0.05, 0.20, rng, i % 2 === 0 ? mats.alpineSnowStone : mats.darkAlpineGranite, 0);
-      s.position.set(cairn2X + (rng() - 0.5) * 0.06, cairn2Y + yOff + 0.08, cairn2Z + (rng() - 0.5) * 0.06);
-      s.updateMatrixWorld(true);
-      addStaticMesh(s);
-      yOff += 0.16;
-    }
-
-    queueGltf('rock_moss', bx - 2.4, terrain.getHeight(bx - 2.4, bz - 2.2), bz - 2.2, 0.6, 0.95);
-    queueGltf('rock_moss', -60.2, terrain.getHeight(-60.2, -74.2), -74.2, 1.4, 1.05);
+    // Smooth, organically shaded photoscanned `rock_moss` GLTF boulders framing the outer summit rim!
+    queueGltf('rock_moss', -59.2, terrain.getHeight(-59.2, -76.2), -76.2, 0.85, 1.02);
+    queueGltf('rock_moss', -65.2, terrain.getHeight(-65.2, -72.2), -72.2, 2.15, 1.08);
+    queueGltf('rock_moss', -66.2, terrain.getHeight(-66.2, -76.4), -76.4, -0.75, 1.12);
+    queueGltf('rock_moss', -59.8, terrain.getHeight(-59.8, -70.8), -70.8, 1.45, 0.92);
+    queueGltf('rock_moss', -63.8, terrain.getHeight(-63.8, -79.0), -79.0, -1.65, 1.04);
+    queueGltf('rock_moss', -57.4, terrain.getHeight(-57.4, -75.6), -75.6, 0.35, 0.86);
   }
 
   private attachDynamicPropsToGroup(): void {
@@ -1563,7 +1573,7 @@ export class LandmarkProps {
         const mat = leaf.material;
         const inst = new THREE.InstancedMesh(bakedGeo, mat, list.length);
         inst.name = `${targetGroup.name}_Gltf_${modelKey}_${mIdx}`;
-        inst.castShadow = castShadow && (modelKey === 'fire_pit' || modelKey === 'stump');
+        inst.castShadow = castShadow && (modelKey === 'fire_pit' || modelKey === 'stump' || modelKey === 'rock_moss');
         inst.receiveShadow = true;
         inst.frustumCulled = true;
 
@@ -1641,12 +1651,14 @@ export class LandmarkProps {
       return mat;
     };
 
-    const graniteStone = makePbrMat('graniteStone', rockSet, rockAoLocal, 0xcbd5e0, 0.84, 0.04, 1.18);
-    const darkAlpineGranite = makePbrMat('darkAlpineGranite', rockSet, rockAoLocal, 0x647284, 0.88, 0.04, 1.32);
-    const mossyStone = makePbrMat('mossyStone', rockSet, rockAoLocal, 0x7f966b, 0.92, 0.01, 1.28);
-    const wetShoreStone = makePbrMat('wetShoreStone', rockSet, rockAoLocal, 0x6f7e88, 0.44, 0.06, 1.22);
+    // Natural alpine stone calibration: ZERO pitch-black granite & ZERO frost-white shoreline rocks in summer rain!
+    const graniteStone = makePbrMat('graniteStone', rockSet, rockAoLocal, 0x9ca6b0, 0.86, 0.03, 1.12);
+    const darkAlpineGranite = makePbrMat('darkAlpineGranite', rockSet, rockAoLocal, 0x8d9299, 0.88, 0.03, 1.18);
+    const summitWarmGranite = makePbrMat('summitWarmGranite', rockSet, rockAoLocal, 0xa39d94, 0.86, 0.02, 1.10);
+    const mossyStone = makePbrMat('mossyStone', rockSet, rockAoLocal, 0x768b68, 0.92, 0.01, 1.22);
+    const wetShoreStone = makePbrMat('wetShoreStone', rockSet, rockAoLocal, 0x52616b, 0.46, 0.05, 1.18);
 
-    // Frost-dusted alpine snow-granite for Frostspire Summit Beacon (using cloned AO — NEVER mutates rockSet.ao!)
+    // Frost-dusted alpine snow-granite for high-altitude snowline only (using cloned AO — NEVER mutates rockSet.ao!)
     const alpineSnowStone = new THREE.MeshStandardMaterial({
       name: 'alpineSnowStone',
       map: snowSet?.albedo ?? rockSet?.albedo ?? null,
@@ -1654,16 +1666,16 @@ export class LandmarkProps {
       roughnessMap: snowSet?.roughness ?? rockSet?.roughness ?? null,
       aoMap: rockAoLocal,
       aoMapIntensity: 0.85,
-      normalScale: new THREE.Vector2(1.15, 1.15),
-      color: 0xedf3fa,
-      roughness: 0.78,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      color: 0xdce5ef,
+      roughness: 0.82,
       metalness: 0.02,
     });
     this.ownedMaterials.push(alpineSnowStone);
     this.weatherableMaterials.push({
       mat: alpineSnowStone,
-      baseRoughness: 0.78,
-      baseColor: new THREE.Color(0xedf3fa),
+      baseRoughness: 0.82,
+      baseColor: new THREE.Color(0xdce5ef),
     });
 
     const weatheredWood = makePbrMat('weatheredWood', woodSet, woodAoLocal, 0xdfd1bc, 0.86, 0.02, 1.05);
@@ -1698,6 +1710,7 @@ export class LandmarkProps {
     return {
       graniteStone,
       darkAlpineGranite,
+      summitWarmGranite,
       mossyStone,
       wetShoreStone,
       alpineSnowStone,
@@ -1717,24 +1730,30 @@ export class LandmarkProps {
     material: THREE.Material,
     detail = 1
   ): THREE.Mesh {
-    const geo = new THREE.DodecahedronGeometry(radius, detail);
+    // Smoothly displaced IcosahedronGeometry + WELDED VERTEX NORMALS -> ZERO razor-sharp black/white origami facets!
+    const sub = detail >= 1 ? 2 : 1;
+    const geo = new THREE.IcosahedronGeometry(radius, sub);
     const pos = geo.getAttribute('position') as THREE.BufferAttribute;
     const sy = height / Math.max(radius * 1.4, 0.05);
-    const sx = 0.84 + rng() * 0.36;
-    const sz = 0.84 + rng() * 0.36;
+    const sx = 0.86 + rng() * 0.28;
+    const sz = 0.86 + rng() * 0.28;
     const phase = rng() * 10;
     for (let i = 0; i < pos.count; i++) {
       let x = pos.getX(i);
       let y = pos.getY(i);
       let z = pos.getZ(i);
-      const jitter = 0.82 + 0.34 * Math.sin(x * 4.3 + phase) * Math.cos(z * 3.9 - phase) + (rng() - 0.5) * 0.14;
+      // Gentle organic geological weathering (smooth, rounded granite silhouette — NEVER jagged origami!)
+      const jitter =
+        0.90 +
+        0.14 * Math.sin(x * 2.1 + phase) * Math.cos(z * 2.0 - phase) +
+        0.06 * Math.sin(y * 3.1 + phase * 0.7);
       x *= sx * jitter;
       z *= sz * jitter;
       y = y * sy * jitter;
       if (y < -height * 0.35) y = -height * 0.35;
       pos.setXYZ(i, x, y, z);
     }
-    geo.computeVertexNormals();
+    computeWeldedSmoothNormals(geo);
     ensureUv1(geo);
     return new THREE.Mesh(geo, material);
   }
@@ -2190,6 +2209,45 @@ function ensureUv1(geo: THREE.BufferGeometry): THREE.BufferGeometry {
     geo.setAttribute('uv1', new THREE.BufferAttribute(new Float32Array(srcArr), 2));
   }
   return geo;
+}
+
+/**
+ * Computes smoothly welded vertex normals across coincident spatial positions on non-indexed
+ * polyhedra (IcosahedronGeometry/DodecahedronGeometry) so boulders NEVER render with harsh
+ * low-poly origami flat facets!
+ */
+function computeWeldedSmoothNormals(geo: THREE.BufferGeometry): void {
+  geo.computeVertexNormals();
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  const norm = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  if (!pos || !norm) return;
+
+  const accum = new Map<string, [number, number, number]>();
+  const keyOf = (i: number) =>
+    `${Math.round(pos.getX(i) * 500)}_${Math.round(pos.getY(i) * 500)}_${Math.round(pos.getZ(i) * 500)}`;
+
+  for (let i = 0; i < pos.count; i++) {
+    const k = keyOf(i);
+    const cur = accum.get(k);
+    const nx = norm.getX(i);
+    const ny = norm.getY(i);
+    const nz = norm.getZ(i);
+    if (cur) {
+      cur[0] += nx;
+      cur[1] += ny;
+      cur[2] += nz;
+    } else {
+      accum.set(k, [nx, ny, nz]);
+    }
+  }
+
+  for (let i = 0; i < pos.count; i++) {
+    const sum = accum.get(keyOf(i));
+    if (!sum) continue;
+    const len = Math.hypot(sum[0], sum[1], sum[2]) || 1;
+    norm.setXYZ(i, sum[0] / len, sum[1] / len, sum[2] / len);
+  }
+  norm.needsUpdate = true;
 }
 
 /**

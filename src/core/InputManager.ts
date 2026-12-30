@@ -12,6 +12,7 @@ export class InputManager {
   private lookDeltaY = 0;
   private dragging = false;
   private pointerLocked = false;
+  private photoMode = false;
   private canvas: HTMLCanvasElement | null = null;
   private enabled = false;
 
@@ -41,6 +42,10 @@ export class InputManager {
     window.addEventListener('wheel', this.onWheelBound, { passive: true });
     canvas.addEventListener('contextmenu', this.onContextMenuBound);
     document.addEventListener('pointerlockchange', this.onPointerLockChangeBound);
+  }
+
+  setPhotoMode(active: boolean): void {
+    this.photoMode = active;
   }
 
   setEnabled(enabled: boolean): void {
@@ -122,8 +127,8 @@ export class InputManager {
     const target = e.target as HTMLElement | null;
     if (target && target.closest('.ui-interactive')) return;
 
-    if (this.canvas && !this.pointerLocked && e.button === 0) {
-      // First click on canvas locks pointer ONLY — do NOT fire weapon/axe/arrow on lock click!
+    if (this.canvas && !this.pointerLocked && !this.photoMode && e.button === 0) {
+      // First click on canvas locks pointer ONLY — do NOT fire weapon/axe/arrow on lock click, and NEVER lock pointer in Photo Mode!
       this.requestPointerLock();
       this.dragging = true;
       return;

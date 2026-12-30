@@ -47,6 +47,7 @@ export interface FoliageAssets {
   flowerLupineAlbedo: THREE.Texture;
   flowerButtercupAlbedo: THREE.Texture;
   grassBladeAlbedo: THREE.Texture;
+  meadowTurfAlbedo: THREE.Texture;
   reedBladeAlbedo: THREE.Texture;
 }
 
@@ -312,6 +313,7 @@ export class TextureLibrary {
       const pineNeedle = createConiferSpeciesSprigTexture(renderer, 'pine');
       const fernAlbedo = createFernFoliageTexture(renderer);
       const grassBladeAlbedo = createGrassBladeTexture(renderer);
+      const meadowTurfAlbedo = createAlpineFoliageClusterTexture(renderer, 'meadow_turf');
       const shrubLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'shrub');
       const berryLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'berry_leaf');
       const herbSageAlbedo = createAlpineFoliageClusterTexture(renderer, 'herb_sage');
@@ -342,6 +344,7 @@ export class TextureLibrary {
         flowerLupineAlbedo,
         flowerButtercupAlbedo,
         grassBladeAlbedo,
+        meadowTurfAlbedo,
         reedBladeAlbedo,
       };
 

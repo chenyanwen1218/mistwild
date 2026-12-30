@@ -137,6 +137,22 @@ body {
   opacity: 0;
 }
 
+.mw-photo-active .mw-vignette-frost,
+.mw-photo-active .mw-vignette-hit,
+.mw-photo-active .mw-vignette-warmth {
+  opacity: 0 !important;
+}
+
+.mw-photo-active .mw-vignette-underwater {
+  opacity: 0.22;
+}
+
+.mw-screen-crafting .mw-vignette-base,
+.mw-screen-map .mw-vignette-base,
+.mw-screen-paused .mw-vignette-base {
+  opacity: 0.22;
+}
+
 .mw-vignette-warmth {
   position: absolute;
   inset: 0;
@@ -1523,18 +1539,18 @@ kbd {
   background: linear-gradient(90deg, var(--mw-amber), var(--mw-amber-bright));
 }
 
-/* Poetic Discovery Banner (Crisp Matte Expedition Card — Zero Blur) */
+/* Poetic Discovery Banner (Crisp Matte Expedition Card — Zero Blur, elevated clear of reticle) */
 .mw-discovery-banner {
   position: absolute;
-  top: clamp(136px, 17.5vh, 176px);
+  top: clamp(96px, 12.6vh, 132px);
   left: 50%;
   transform: translateX(-50%);
-  width: min(440px, 84vw);
-  padding: 13px 22px 15px;
+  width: min(396px, 78vw);
+  padding: 9px 18px 11px;
   border-radius: 11px;
   background: linear-gradient(180deg, rgba(15, 23, 19, 0.94) 0%, rgba(10, 16, 13, 0.96) 100%);
   border: 1px solid rgba(232, 168, 85, 0.52);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.52), 0 0 26px rgba(232, 168, 85, 0.16), inset 0 1px 0 rgba(255, 246, 232, 0.12);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5), 0 0 22px rgba(232, 168, 85, 0.16), inset 0 1px 0 rgba(255, 246, 232, 0.12);
   text-align: center;
 }
 
@@ -2300,8 +2316,8 @@ kbd {
   padding: 10px 18px;
   background: radial-gradient(
     ellipse at center,
-    rgba(10, 13, 11, 0.44) 0%,
-    rgba(5, 8, 6, 0.68) 100%
+    rgba(20, 16, 12, 0.26) 0%,
+    rgba(8, 11, 9, 0.44) 100%
   );
 }
 
@@ -2316,9 +2332,10 @@ kbd {
   background:
     radial-gradient(circle at 20% 0%, rgba(146, 98, 56, 0.16), transparent 52%),
     linear-gradient(165deg, #241b14 0%, #17110c 55%, #100c09 100%);
-  border: 1px solid rgba(212, 168, 112, 0.4);
+  border: 1px solid rgba(212, 168, 112, 0.42);
   box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.68),
+    0 26px 66px rgba(0, 0, 0, 0.56),
+    0 0 44px rgba(232, 168, 85, 0.13),
     0 0 0 1px rgba(72, 50, 32, 0.45),
     inset 0 1px 0 rgba(255, 236, 206, 0.16);
   overflow: hidden;
@@ -4011,6 +4028,14 @@ kbd {
   max-width: calc(100vw - 32px);
 }
 
+.mw-photo-topbar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 .mw-photo-badge {
   display: inline-flex;
   align-items: center;
@@ -4018,10 +4043,38 @@ kbd {
   padding: 4px 12px;
   border-radius: 99px;
   background: var(--mw-surface-hud);
-  border: 1px solid rgba(230, 214, 186, 0.22);
+  border: 1px solid rgba(230, 214, 186, 0.26);
   font-size: 11px;
   letter-spacing: 0.14em;
   color: var(--mw-text-soft);
+  box-shadow: var(--mw-shadow-sm);
+}
+
+.mw-photo-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: rgba(11, 18, 15, 0.88);
+  border: 1px solid rgba(232, 180, 108, 0.34);
+  font-size: 11px;
+  color: var(--mw-text-soft);
+}
+
+.mw-photo-hints span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.mw-photo-hints kbd {
+  height: 16px;
+  min-width: 16px;
+  padding: 0 4px;
+  font-size: 9.5px;
+  color: var(--mw-amber-bright);
 }
 
 .mw-photo-rec {
@@ -4035,12 +4088,13 @@ kbd {
 .mw-photo-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 16px;
+  justify-content: center;
+  gap: 11px;
+  padding: 9px 15px;
   border-radius: 12px;
-  background: linear-gradient(180deg, rgba(16, 25, 20, 0.96) 0%, rgba(9, 15, 12, 0.98) 100%);
-  border: 1px solid rgba(230, 214, 186, 0.26);
-  box-shadow: var(--mw-shadow);
+  background: linear-gradient(180deg, rgba(15, 23, 19, 0.96) 0%, rgba(8, 13, 11, 0.98) 100%);
+  border: 1px solid rgba(232, 186, 118, 0.42);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 240, 214, 0.14);
 }
 
 .mw-photo-ctrl {

@@ -370,7 +370,7 @@ void main() {
 `;
 
 // True GPU Optical 3D Bokeh Blur Pass (Vogel Golden-Angle Circular Aperture Gather)
-// Used behind crisp UI modals (Crafting, Map, Pause) with ZERO CSS backdrop-filter overhead!
+// Wave 3: Warm golden-amber luminous bokeh discs behind crisp UI modals (Crafting, Map, Pause)
 const BOKEH_BLUR_FRAG = /* glsl */ `
 precision highp float;
 
@@ -403,9 +403,10 @@ void main() {
     vec2 sUv = clamp(vUv + offset, vec2(0.001), vec2(0.999));
     vec3 sCol = texture2D(tInput, sUv).rgb;
 
-    // Optical bokeh highlight disc preservation (warm campfires & sunlit sky blossom into creamy bokeh discs!)
+    // Optical bokeh highlight disc preservation with warm amber/golden hearth bias
     float sLuma = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
-    float bokehWeight = 1.0 + smoothstep(0.35, 1.85, sLuma) * uHighlightBoost;
+    float warmChroma = smoothstep(0.04, 0.42, sCol.r - sCol.b * 0.82);
+    float bokehWeight = 1.0 + smoothstep(0.14, 1.15, sLuma) * uHighlightBoost * (0.85 + 0.55 * warmChroma);
     colorAccum += sCol * bokehWeight;
     weightAccum += bokehWeight;
   }
@@ -415,6 +416,7 @@ void main() {
 `;
 
 // Selective high-threshold optical extract strictly for HDR emitters (sun disc, moon shimmer, campfire flame)
+// Wave 3: Fire glare clamping so colossal fires / Summit Beacon never blow out into a flat white wall!
 const BLOOM_EXTRACT_FRAG = /* glsl */ `
 precision highp float;
 
@@ -431,21 +433,25 @@ void main() {
     texture2D(tScene, clamp(vUv + uTexelSize * vec2( 1.0,  1.0), vec2(0.001), vec2(0.999))).rgb
   );
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float soft = smoothstep(uThreshold, uThreshold + 1.85, luma);
   float maxComp = max(c.r, max(c.g, c.b));
-  float flameBoost = smoothstep(uThreshold * 0.9, uThreshold + 1.4, maxComp) * step(c.b * 1.35, c.r);
-  float weight = max(soft, flameBoost * 0.72);
-  vec3 bright = c * (luma / (luma + 0.9)) * weight;
+  float warmChroma = smoothstep(0.12, 0.88, (c.r - c.b) / max(maxComp, 0.05));
+  float soft = smoothstep(uThreshold, uThreshold + 1.55, luma);
+  float flameBoost = smoothstep(uThreshold * 0.94, uThreshold + 1.25, maxComp) * warmChroma;
+  float weight = max(soft * (0.62 + 0.38 * warmChroma), flameBoost * 0.76);
+  vec3 rawBright = c * (luma / (luma + 1.15)) * weight;
+  // Clamp extracted HDR bloom energy strictly so close colossal fires stay warm amber-gold, never flat whiteout!
+  float bMax = max(rawBright.r, max(rawBright.g, rawBright.b));
+  vec3 bright = rawBright / (1.0 + max(0.0, bMax - 0.62) * 0.98);
+  bright = min(bright, vec3(1.50, 1.18, 0.88));
   gl_FragColor = vec4(bright, 1.0);
 }
 `;
 
-// Final AAA HDR Filmic Composite Pass (Wave 2: 36 taps -> ~10-13 taps/pixel for locked 60 FPS!):
-// - Fast crisp 7-tap FXAA Lite (redundant 4-tap full-res Sharpen REMOVED!)
-// - Fast 1-tap hardware-bilinear upsample for pre-blurred SSAO, God Rays & Valley Mist (3x9-tap loops REMOVED!)
-// - True GPU 3D Bokeh Blur blend behind UI modals (uUiBlur)
-// - Subtle peripheral raindrop lens refraction + moody steel-blue storm-dusk grading (uRainLens, uStormFactor)
-// - Richer shadow contrast (AO floor 0.12) & Leica-calibrated AgX/ACES hybrid (38% AgX wash instead of 58%!)
+// Final AAA HDR Filmic Composite Pass (Wave 3 Surgical Polish):
+// - Crisp 9-tap directional contrast-adaptive FXAA / SMAA-lite + zero-halo CAS edge clarity
+// - Serene National Geographic underwater optics (ZERO 18px polka-dot grid; emerald-aqua absorption + organic shafts!)
+// - Colossal fire / Summit Beacon glare clamp preserving orange-gold fire tongues & dark red-gold banner folds
+// - Warm, inviting golden-amber GPU 3D Bokeh scrim behind Crafting & Map UI modals
 const COMPOSITE_FRAG = /* glsl */ `
 precision highp float;
 
@@ -491,9 +497,16 @@ uniform float uColorGrade;
 uniform int uFireCount;
 uniform vec3 uFirePos[8];
 uniform float uFireIntensity[8];
+uniform float uFireGlareClamp;
+uniform vec2 uFireScreenPos[8];
+uniform float uFireScreenWeight[8];
 
 float luma709(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float perceptualLuma(vec3 c) {
+  return sqrt(max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0));
 }
 
 float hash21(vec2 p) {
@@ -524,7 +537,8 @@ vec3 reconstructViewPos(vec2 uv, float depth) {
   return view.xyz / max(abs(view.w), 1e-6) * sign(view.w);
 }
 
-// Fast crisp 7-tap FXAA Lite (5 taps on flat pixels, 7 taps max on high-contrast edges!)
+// Crisp high-quality 9-tap directional contrast-adaptive FXAA / SMAA-lite + mild zero-halo CAS edge clarity!
+// Keeps pine needles, reeds, bowstring, and distant alpine snow peaks razor-sharp & stair-step-free.
 vec3 sampleSceneAA(vec2 uv) {
   vec3 rgbM = texture2D(tScene, uv).rgb;
   if (uFxaaStrength <= 0.001) return rgbM;
@@ -534,34 +548,68 @@ vec3 sampleSceneAA(vec2 uv) {
   vec3 rgbNE = texture2D(tScene, uv + vec2( px.x, -px.y)).rgb;
   vec3 rgbSW = texture2D(tScene, uv + vec2(-px.x,  px.y)).rgb;
   vec3 rgbSE = texture2D(tScene, uv + vec2( px.x,  px.y)).rgb;
+  vec3 rgbN  = texture2D(tScene, uv + vec2( 0.0,  -px.y)).rgb;
+  vec3 rgbS  = texture2D(tScene, uv + vec2( 0.0,   px.y)).rgb;
+  vec3 rgbW  = texture2D(tScene, uv + vec2(-px.x,  0.0 )).rgb;
+  vec3 rgbE  = texture2D(tScene, uv + vec2( px.x,  0.0 )).rgb;
 
-  float lM = luma709(rgbM);
-  float lNW = luma709(rgbNW);
-  float lNE = luma709(rgbNE);
-  float lSW = luma709(rgbSW);
-  float lSE = luma709(rgbSE);
+  float lM  = perceptualLuma(rgbM);
+  float lNW = perceptualLuma(rgbNW);
+  float lNE = perceptualLuma(rgbNE);
+  float lSW = perceptualLuma(rgbSW);
+  float lSE = perceptualLuma(rgbSE);
+  float lN  = perceptualLuma(rgbN);
+  float lS  = perceptualLuma(rgbS);
+  float lW  = perceptualLuma(rgbW);
+  float lE  = perceptualLuma(rgbE);
 
-  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
-  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+  float lMin = min(lM, min(min(min(lNW, lNE), min(lSW, lSE)), min(min(lN, lS), min(lW, lE))));
+  float lMax = max(lM, max(max(max(lNW, lNE), max(lSW, lSE)), max(max(lN, lS), max(lW, lE))));
   float lRange = lMax - lMin;
 
-  float threshold = max(0.068 * lMax, 0.052);
-  if (lRange < threshold) return rgbM;
+  // Mild zero-halo Contrast-Adaptive Sharpening (CAS) computed from 3x3 neighborhood
+  vec3 cMin3 = min(rgbM, min(min(rgbN, rgbS), min(rgbW, rgbE)));
+  vec3 cMax3 = max(rgbM, max(max(rgbN, rgbS), max(rgbW, rgbE)));
+  vec3 crossAvg = (rgbN + rgbS + rgbW + rgbE) * 0.25;
+  float lMinC = min(lM, min(min(lN, lS), min(lW, lE)));
+  float lMaxC = max(lM, max(max(lN, lS), max(lW, lE)));
+  float casAmp = sqrt(clamp(min(lMinC, 1.0 - lMaxC) / max(lMaxC, 0.035), 0.0, 1.0));
+  vec3 casSharp = clamp(rgbM + (rgbM - crossAvg) * (0.28 * casAmp * uFxaaStrength), cMin3, cMax3);
 
-  vec2 dir;
-  dir.x = -((lNW + lNE) - (lSW + lSE));
-  dir.y =  ((lNW + lSW) - (lNE + lSE));
-  float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 0.008);
-  float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-  dir = clamp(dir * rcpDirMin, vec2(-3.5), vec2(3.5)) * px;
+  float threshold = max(0.042 * lMax, 0.022);
+  if (lRange < threshold) {
+    return mix(rgbM, casSharp, uFxaaStrength);
+  }
 
-  vec3 rgbEdge = 0.5 * (
-    texture2D(tScene, uv - dir * 0.42).rgb +
-    texture2D(tScene, uv + dir * 0.42).rgb
-  );
-  float lE = luma709(rgbEdge);
-  vec3 aaCol = (lE < lMin || lE > lMax) ? rgbM : rgbEdge;
-  return mix(rgbM, aaCol, uFxaaStrength);
+  // Exact WebGL UV-space Sobel gradient & perpendicular edge tangent direction
+  float gx = (lNE + lSE + 2.0 * lE) - (lNW + lSW + 2.0 * lW);
+  float gy = (lNW + lNE + 2.0 * lN) - (lSW + lSE + 2.0 * lS);
+  vec2 edgeDir = vec2(-gy, gx);
+  float dirLen = length(edgeDir);
+
+  if (dirLen < 1e-5) {
+    return mix(rgbM, casSharp, uFxaaStrength);
+  }
+
+  // Normalize & scale edge tap step cleanly with subpixel stabilization
+  vec2 dirUnit = edgeDir / dirLen;
+  float edgeNorm = clamp(lRange / max(lMax, 0.08), 0.0, 1.0);
+  float stepScale = mix(0.55, 1.35, edgeNorm);
+  vec2 tapDir = clamp(dirUnit * stepScale, vec2(-2.6), vec2(2.6)) * px;
+
+  vec3 sNearA = texture2D(tScene, uv - tapDir * 0.45).rgb;
+  vec3 sNearB = texture2D(tScene, uv + tapDir * 0.45).rgb;
+  vec3 sFarA  = texture2D(tScene, uv - tapDir * 1.08).rgb;
+  vec3 sFarB  = texture2D(tScene, uv + tapDir * 1.08).rgb;
+
+  vec3 rgbEdge = (sNearA + sNearB) * 0.38 + (sFarA + sFarB) * 0.12;
+  float lEdge = perceptualLuma(rgbEdge);
+  vec3 clampedEdge = (lEdge < lMin || lEdge > lMax) ? rgbM : rgbEdge;
+
+  // Subpixel directional blend weighted by local contrast so edges smooth cleanly WITHOUT blurring fine pine needles!
+  float blendWeight = clamp(edgeNorm * 1.15, 0.0, 0.82) * uFxaaStrength;
+  vec3 aaCol = mix(casSharp, clampedEdge, blendWeight);
+  return clamp(aaCol, min(cMin3, rgbM), max(cMax3, rgbM));
 }
 
 // Troy Sobotka / Filament Rec.2020 AgX Filmic Tone Mapping (Linear sRGB -> Linear sRGB)
@@ -661,11 +709,11 @@ void main() {
   float depth = texture2D(tDepth, uv).r;
   float linDepth = linearizeDepth(depth);
 
-  // Subtle underwater aqueous wave refraction when submerged
+  // Subtle crystal-clear organic underwater refraction when submerged (keeps drowned pines & trout sharp!)
   if (uUnderwater > 0.5) {
-    float waveX = sin(uv.y * 24.0 + uTime * 2.4) * cos(uv.x * 14.0 - uTime * 1.6);
-    float waveY = cos(uv.x * 22.0 - uTime * 2.1) * sin(uv.y * 16.0 + uTime * 1.9);
-    uv = clamp(uv + vec2(waveX, waveY) * 0.0045, vec2(0.002), vec2(0.998));
+    float uwWarpX = (valueNoise(uv * vec2(6.5, 8.5) + vec2(uTime * 0.45, -uTime * 0.25)) - 0.5) * 0.0032;
+    float uwWarpY = (valueNoise(uv * vec2(7.2, 5.8) + vec2(-uTime * 0.35, uTime * 0.40)) - 0.5) * 0.0024;
+    uv = clamp(uv + vec2(uwWarpX, uwWarpY), vec2(0.002), vec2(0.998));
   }
 
   // Localized 3D campfire heat-shimmer UV refraction (early-out + skipped during UI blur!)
@@ -738,21 +786,43 @@ void main() {
     }
   }
 
-  // Sample HDR scene: fast 7-tap FXAA Lite during gameplay, OR silky GPU 3D Bokeh Blur behind UI modals!
+  // Sample HDR scene: crisp 9-tap directional FXAA/CAS during gameplay, OR warm golden-amber GPU 3D Bokeh behind UI modals!
   vec3 hdrColor;
   if (uUiBlur > 0.005) {
     vec3 bokehCol = texture2D(tBokeh, uv).rgb;
+    // Warm, inviting golden-amber depth lift on the blurred wilderness behind leather satchel & parchment map!
+    vec3 warmedBokeh = bokehCol * vec3(1.14, 1.03, 0.88) + vec3(0.052, 0.032, 0.012);
     if (uUiBlur >= 0.98) {
-      hdrColor = bokehCol;
+      hdrColor = warmedBokeh;
     } else {
       vec3 sharpCol = sampleSceneAA(uv);
-      hdrColor = mix(sharpCol, bokehCol, smoothstep(0.0, 1.0, uUiBlur));
+      hdrColor = mix(sharpCol, warmedBokeh, smoothstep(0.0, 1.0, uUiBlur));
     }
   } else {
     hdrColor = sampleSceneAA(uv);
   }
 
   float lumaHdr = luma709(hdrColor);
+
+  // Compute localized fire glare mask when colossal Summit Beacon (intensity > 1.8) or multiple close fires are present
+  float fireGlareMask = 0.0;
+  if (uFireGlareClamp > 0.002 && uUnderwater < 0.5 && uUiBlur < 0.5) {
+    float screenGlare = 0.0;
+    for (int i = 0; i < 8; i++) {
+      if (i >= uFireCount) break;
+      float fw = uFireScreenWeight[i];
+      if (fw <= 0.001) continue;
+      vec2 fp = uFireScreenPos[i];
+      vec2 delta = (vUv - fp) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
+      float distFire = length(delta);
+      // Broad smooth halo around fire position (including just off-screen left/right edge!)
+      float zone = 1.0 - smoothstep(0.18, 0.82, distFire);
+      screenGlare = max(screenGlare, zone * fw);
+    }
+    // Also catch any runaway fire-lit bright wall pixels even right next to multiple close fires
+    float brightWall = smoothstep(0.95, 2.60, lumaHdr) * uFireGlareClamp * 0.85;
+    fireGlareMask = clamp(max(screenGlare, brightWall * (0.45 + 0.55 * screenGlare)), 0.0, 1.0);
+  }
 
   // Fast 1-tap bilinear upsample for pre-blurred 0.5x SSAO (cuts 9-tap loop -> 1 tap!)
   if (uAoEnabled > 0.5 && depth < 0.99998 && linDepth > 0.60 && uUiBlur < 0.95) {
@@ -778,33 +848,65 @@ void main() {
     hdrColor += uGodRaysColor * shaft * (1.0 - uUiBlur);
   }
 
-  // Restrained selective optical HDR bloom (sun disc, moon shimmer, roaring campfire embers)
+  // Restrained selective optical HDR bloom (clamped tightly inside colossal fire glare zones!)
   if (uBloomStrength > 0.001) {
     vec3 glow = texture2D(tBloom, uv).rgb;
-    hdrColor += glow * uBloomStrength;
+    float bloomDamp = mix(1.0, 0.24, fireGlareMask);
+    hdrColor += glow * uBloomStrength * bloomDamp;
   }
 
-  // Underwater Beer-Lambert aqueous absorption, Snell's window & caustics
+  // Serene National Geographic Underwater Optics:
+  // Crystal-clear emerald-aqua Beer-Lambert depth absorption, soft Snell's window,
+  // continuous organic volumetric downward light rays, and crisp visibility of drowned pines & trout! (ZERO polka dots!)
   if (uUnderwater > 0.5) {
     vec3 viewPos = reconstructViewPos(uv, depth);
     float viewDist = (depth < 0.9999) ? length(viewPos) : 28.0;
     vec3 viewDir = normalize(viewPos);
+    vec3 worldViewDir = normalize((uCamWorld * vec4(viewDir, 0.0)).xyz);
 
-    vec3 transmittance = exp(-vec3(0.34, 0.13, 0.09) * min(viewDist, 34.0));
-    vec3 deepWaterTint = vec3(0.016, 0.088, 0.115) * (0.45 + 0.85 * (1.0 - uNightFactor * 0.78));
+    // Crystal-clear alpine tarn spectral absorption (red absorbs fastest, emerald-aqua penetrates deep!)
+    float opticalDist = min(viewDist, 34.0);
+    vec3 transmittance = exp(-vec3(0.19, 0.068, 0.084) * opticalDist);
+    float uwLightLvl = 0.40 + 0.72 * (1.0 - uNightFactor * 0.80) * (1.0 - uStormFactor * 0.35);
+    vec3 deepWaterTint = vec3(0.014, 0.096, 0.114) * uwLightLvl;
     hdrColor = hdrColor * transmittance + deepWaterTint * (1.0 - transmittance);
+    // Subtle clarity micro-lift so drowned pine trunks & darting alpine trout read crisply
+    hdrColor *= vec3(0.97, 1.035, 1.045) * (1.0 + 0.09 * exp(-opticalDist * 0.065));
 
-    float snell = smoothstep(0.46, 0.84, viewDir.y);
-    vec3 snellLight = mix(vec3(0.04, 0.22, 0.28), vec3(0.24, 0.62, 0.72), 1.0 - uNightFactor * 0.7);
-    hdrColor += snellLight * snell * 0.34 * (1.0 - smoothstep(0.95, 0.999, depth));
+    // Physically world-aligned Snell's Window shimmer looking up toward sunlit surface
+    float snell = smoothstep(0.42, 0.86, worldViewDir.y);
+    vec3 snellLight = mix(vec3(0.022, 0.15, 0.19), vec3(0.16, 0.44, 0.50), 1.0 - uNightFactor * 0.82);
+    float isSurfaceOrSky = 1.0 - smoothstep(0.992, 0.9998, depth);
+    hdrColor += snellLight * snell * 0.21 * isSurfaceOrSky;
 
-    if (depth < 0.9995) {
-      vec2 cUv = uv * uResolution / 18.0;
-      float c1 = sin(cUv.x + sin(cUv.y * 1.3 + uTime * 1.8)) * cos(cUv.y - sin(cUv.x * 1.1 - uTime * 1.4));
-      float c2 = sin((cUv.x - cUv.y) * 1.4 - uTime * 1.3) * cos((cUv.x + cUv.y) * 1.2 + uTime * 1.6);
-      float caustic = pow(clamp(0.5 + 0.25 * (c1 + c2), 0.0, 1.0), 3.2);
-      float surfFade = exp(-viewDist * 0.12);
-      hdrColor += vec3(0.14, 0.28, 0.26) * caustic * surfFade * (1.0 - uNightFactor * 0.8);
+    // Soft, continuous organic volumetric light rays filtering downward from shimmering water surface (ZERO grid/dots!)
+    float uwDayLight = (1.0 - uNightFactor * 0.82) * (1.0 - uStormFactor * 0.55);
+    vec3 worldPosUw = uCamPos + worldViewDir * min(viewDist, 26.0);
+
+    // Smooth slanted crepuscular shafts warped organically in angle/world space
+    float slantX = uv.x * 3.4 - worldViewDir.x * 1.65 + worldViewDir.y * 0.55;
+    float warpA = valueNoise(vec2(slantX * 0.85, uv.y * 0.65 + uTime * 0.09));
+    float warpB = valueNoise(vec2(slantX * 1.55 + 4.3, uv.y * 0.45 - uTime * 0.07));
+    float shaftCoord = slantX + (warpA - 0.5) * 0.72;
+    float shaftFine = valueNoise(vec2(shaftCoord * 1.35, worldPosUw.y * 0.16 + uTime * 0.06));
+    float shaftBroad = valueNoise(vec2(shaftCoord * 0.58 + warpB * 0.35, worldPosUw.y * 0.08 - uTime * 0.04));
+    float lightRays = smoothstep(0.32, 0.88, shaftFine * 0.62 + shaftBroad * 0.38);
+
+    // Stronger in upper water column descending downward, softly attenuated with distance
+    float upperWater = smoothstep(-0.32, 0.72, worldViewDir.y) * 0.72 + 0.28 * smoothstep(-0.15, 0.65, uv.y);
+    float depthFade = exp(-min(viewDist, 24.0) * 0.060);
+    vec3 shaftTint = mix(vec3(0.04, 0.20, 0.25), vec3(0.24, 0.58, 0.60), 1.0 - uNightFactor * 0.85);
+    hdrColor += shaftTint * lightRays * upperWater * depthFade * 0.22 * uwDayLight;
+
+    // Ultra-subtle organic world-space caustic shimmer ONLY on submerged lakebed/trunks (NEVER on overhead water ceiling!)
+    if (depth < 0.997 && worldPosUw.y < -0.10) {
+      vec2 caustUv = worldPosUw.xz * 0.48 + worldViewDir.xz * 0.28;
+      float w1 = valueNoise(caustUv * 0.85 + vec2(uTime * 0.20, -uTime * 0.15));
+      float w2 = valueNoise(caustUv * 1.65 + vec2(-uTime * 0.14, uTime * 0.17));
+      float ridge = abs(valueNoise(caustUv + vec2(w1, w2) * 0.72) - 0.5) * 2.0;
+      float softCaustic = pow(clamp(1.0 - ridge, 0.0, 1.0), 2.8);
+      float floorFade = exp(-viewDist * 0.095) * smoothstep(-2.2, -0.15, worldPosUw.y);
+      hdrColor += vec3(0.065, 0.145, 0.135) * softCaustic * floorFade * uwDayLight;
     }
   }
 
@@ -813,8 +915,26 @@ void main() {
   // Apply physically calibrated Day / Dawn / Storm / Night eye-adaptation exposure
   vec3 exposed = max(vec3(0.0), hdrColor * uExposure);
 
-  // Leica-Calibrated AgX / ACES Filmic Hybrid tone mapping (richer contrast & vibrant alpine color!)
-  vec3 mapped = toneMapAgxAces(exposed);
+  // Leica-Calibrated AgX / ACES Filmic Hybrid tone mapping WITH fire-aware hue-preserving highlight compression!
+  vec3 mapped;
+  if (fireGlareMask > 0.002) {
+    // Smooth chroma-preserving roll-off prevents intense Summit Beacon light on snow/banner from clipping to flat white!
+    float peak = max(exposed.r, max(exposed.g, exposed.b));
+    float rolloff = 1.0 / (1.0 + max(0.0, peak - 0.52) * 0.76);
+    vec3 fireExposed = exposed * rolloff;
+    vec3 baseMapped = toneMapAgxAces(exposed);
+    vec3 cAcesFire = acesFilmic(fireExposed);
+    vec3 cAgxFire = agxFilmic(fireExposed);
+    // High ACES dominance (84%) preserves vivid fiery orange-gold tongues & deep crimson banner folds (no AgX white wash!)
+    vec3 fireMapped = mix(cAgxFire, cAcesFire, 0.84);
+    // Rich fire chroma retention in mid-to-high fire-lit folds
+    float fLuma = luma709(fireMapped);
+    float fireSat = 1.0 + 0.26 * smoothstep(0.18, 0.78, fLuma);
+    fireMapped = clamp(max(vec3(0.0), mix(vec3(fLuma), fireMapped, fireSat)), 0.0, 1.0);
+    mapped = mix(baseMapped, fireMapped, fireGlareMask);
+  } else {
+    mapped = toneMapAgxAces(exposed);
+  }
 
   // Subtle vibrance lift on sunlit daytime/golden-hour alpine tones (kept disciplined at night!)
   float postLuma = luma709(mapped);
@@ -840,10 +960,12 @@ void main() {
   highlightTint = mix(highlightTint, highlightTintStorm, uStormFactor * 0.85);
 
   // At night & storm dusk, preserve blazing warm amber campfire contrast against cold blue-slate shadows!
+  // Keep highlight tint gentle inside fireGlareMask so bright orange-gold flames & red banners never clip to flat white!
   float warmFirePixel = smoothstep(0.06, 0.34, mapped.r - mapped.b * 0.88);
+  vec3 warmNightTint = mix(vec3(1.18, 1.00, 0.78), vec3(1.04, 0.95, 0.76), fireGlareMask);
   vec3 highlightTintNight = mix(
     vec3(0.94, 0.99, 1.08),
-    vec3(1.18, 1.00, 0.78),
+    warmNightTint,
     clamp(warmFirePixel + uFireWarmthRim * 0.52, 0.0, 1.0)
   );
   vec3 highlightTintStormFire = mix(
@@ -896,19 +1018,22 @@ void main() {
   mapped = clamp(mapped, 0.0, 1.0);
   vec3 srgb = linearToSRGB(mapped);
 
-  // Gentle optical lens vignette (subtly deeper framing when blurred behind UI modals)
+  // Gentle optical lens vignette (lighter & warmer behind UI modals so golden-amber bokeh breathes!)
   vec2 centered = vUv * 2.0 - 1.0;
   float aspect = uResolution.x / max(uResolution.y, 1.0);
   float vigDist = length(vec2(centered.x * mix(0.85, 1.12, clamp(aspect - 1.0, 0.0, 1.0)), centered.y));
-  float vignette = 1.0 - smoothstep(0.56, 1.55, vigDist) * mix(0.22, 0.32, uUiBlur);
+  float vignette = 1.0 - smoothstep(0.56, 1.55, vigDist) * mix(0.22, 0.13, uUiBlur);
   srgb *= vignette;
 
-  // Subtle atmospheric dimming behind crisp UI modals so parchment/crafting UI pops cleanly
+  // Warm, inviting golden-amber 3D bokeh scrim behind leather satchel & parchment map modals
   if (uUiBlur > 0.01) {
-    srgb *= mix(1.0, 0.84, uUiBlur);
+    srgb *= mix(1.0, 0.96, uUiBlur);
+    float scrimLuma = luma709(srgb);
+    float warmDepthMask = 0.45 + 0.55 * smoothstep(0.03, 0.42, scrimLuma);
+    srgb += vec3(0.095, 0.062, 0.026) * uUiBlur * warmDepthMask;
   }
 
-  // Subtle cozy golden amber edge comfort when warmed beside a campfire
+  // Subtle cozy golden amber edge comfort when warmed beside a campfire (clamped beside colossal fires)
   if (uFireWarmthRim > 0.001 && uUiBlur < 0.5) {
     float rim = smoothstep(0.60, 1.45, vigDist) * uFireWarmthRim * (1.0 - uUiBlur);
     srgb += vec3(0.13, 0.062, 0.018) * rim;
@@ -1008,11 +1133,13 @@ export class PostProcessPipeline {
   private valleyMistOverride: number | null = null;
   private targetUiBlur = 0;
   private smoothedUiBlur = 0;
+  private smoothedFireGlareClamp = 0;
 
   // Tracked AO, God Ray & Valley Mist strengths (smoothed smoothly to prevent popping)
   private smoothedAoStrength = 0.78;
   private smoothedGodRayStrength = 0.0;
   private smoothedMistStrength = 0.0;
+  private readonly fireScreenScratch = new THREE.Vector3();
 
   constructor(renderer: THREE.WebGLRenderer, width: number, height: number) {
     this.renderer = renderer;
@@ -1105,9 +1232,13 @@ export class PostProcessPipeline {
 
     const firePosArray: THREE.Vector3[] = [];
     const fireIntensityArray: number[] = [];
+    const fireScreenPosArray: THREE.Vector2[] = [];
+    const fireScreenWeightArray: number[] = [];
     for (let i = 0; i < MAX_FIRES; i++) {
       firePosArray.push(new THREE.Vector3(0, -999, 0));
       fireIntensityArray.push(0);
+      fireScreenPosArray.push(new THREE.Vector2(0.5, 0.5));
+      fireScreenWeightArray.push(0);
     }
 
     this.compositeMat = this.createShaderMaterial(COMPOSITE_FRAG, {
@@ -1132,7 +1263,7 @@ export class PostProcessPipeline {
       uGodRaysColor: { value: new THREE.Vector3(1.0, 0.85, 0.62) },
       uBloomStrength: { value: 0.10 },
       uValleyMistEnabled: { value: 0.0 },
-      uFxaaStrength: { value: 0.74 },
+      uFxaaStrength: { value: 0.92 },
       uUiBlur: { value: 0.0 },
       uRainLens: { value: 0.0 },
       uStormFactor: { value: 0.0 },
@@ -1147,6 +1278,9 @@ export class PostProcessPipeline {
       uFireCount: { value: 0 },
       uFirePos: { value: firePosArray },
       uFireIntensity: { value: fireIntensityArray },
+      uFireGlareClamp: { value: 0.0 },
+      uFireScreenPos: { value: fireScreenPosArray },
+      uFireScreenWeight: { value: fireScreenWeightArray },
     });
 
     this.allocateRenderTargets();
@@ -1272,7 +1406,8 @@ export class PostProcessPipeline {
     this.compositeMat.uniforms.uResolution.value.set(rw, rh);
     this.compositeMat.uniforms.uTexelSize.value.set(texelX, texelY);
     this.compositeMat.uniforms.uHalfTexelSize.value.set(halfTexelX, halfTexelY);
-    this.compositeMat.uniforms.uFxaaStrength.value = this.quality === 'balanced' ? 0.62 : 0.74;
+    this.compositeMat.uniforms.uFxaaStrength.value =
+      this.quality === 'ultra' ? 0.96 : this.quality === 'balanced' ? 0.78 : 0.92;
   }
 
   /**
@@ -1637,12 +1772,99 @@ export class PostProcessPipeline {
     }
 
     // =========================================================================
+    // Collect Nearby Active Campfires & Colossal Fire Glare State (Zero GC!)
+    // =========================================================================
+    let nearestFireNorm = 0;
+    let colossalFireProx = 0;
+    let closeFireSources = 0;
+    let closeFireIntensitySum = 0;
+    const camPos = camera.position;
+    const camForward = this.camForward;
+    const firePosUniforms = this.compositeMat.uniforms.uFirePos.value as THREE.Vector3[];
+    const fireIntUniforms = this.compositeMat.uniforms.uFireIntensity.value as number[];
+    const fireScreenPosUniforms = this.compositeMat.uniforms.uFireScreenPos.value as THREE.Vector2[];
+    const fireScreenWeightUniforms = this.compositeMat.uniforms.uFireScreenWeight.value as number[];
+    let nearbyFireCount = 0;
+
+    for (let i = 0; i < MAX_FIRES; i++) {
+      if (i < firePositions.length) {
+        const fp = firePositions[i];
+        const dx = fp.pos.x - camPos.x;
+        const dy = fp.pos.y - camPos.y;
+        const dz = fp.pos.z - camPos.z;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const fInt = Math.max(0, fp.intensity);
+
+        if (d < 15.0 && fInt > 0.05) {
+          const prox = (1 - d / 15.0) * Math.min(1, fInt);
+          if (prox > nearestFireNorm) nearestFireNorm = prox;
+          closeFireSources++;
+          closeFireIntensitySum += fInt * (1 - d / 16.0);
+        }
+        // Detect colossal Summit Beacon (intensity > 1.8) close to camera!
+        if (fInt > 1.78 && d < 19.0) {
+          const cProx = THREE.MathUtils.clamp((fInt - 1.65) / 0.65, 0.45, 1.0) * (1.0 - d / 20.0);
+          if (cProx > colossalFireProx) colossalFireProx = cProx;
+        }
+
+        if (d < 44.0 && fInt > 0.01) {
+          firePosUniforms[nearbyFireCount].set(fp.pos.x, fp.pos.y, fp.pos.z);
+          fireIntUniforms[nearbyFireCount] = fInt;
+
+          // Project fire position into screen UV for localized fire glare clamping
+          this.fireScreenScratch.set(fp.pos.x, fp.pos.y, fp.pos.z);
+          const inFront = dx * camForward.x + dy * camForward.y + dz * camForward.z;
+          this.fireScreenScratch.project(camera);
+          if (inFront > 0.05) {
+            const su = THREE.MathUtils.clamp(this.fireScreenScratch.x * 0.5 + 0.5, -0.25, 1.25);
+            const sv = THREE.MathUtils.clamp(this.fireScreenScratch.y * 0.5 + 0.5, -0.25, 1.25);
+            fireScreenPosUniforms[nearbyFireCount].set(su, sv);
+          } else {
+            fireScreenPosUniforms[nearbyFireCount].set(0.0, 0.5);
+          }
+          const brightWeight =
+            d < 18.0
+              ? THREE.MathUtils.clamp((fInt - 1.45) / 0.75, 0.0, 1.0) * (1.0 - d / 19.0)
+              : 0.0;
+          fireScreenWeightUniforms[nearbyFireCount] = brightWeight;
+          nearbyFireCount++;
+        }
+      }
+    }
+    for (let i = nearbyFireCount; i < MAX_FIRES; i++) {
+      firePosUniforms[i].set(0, -999, 0);
+      fireIntUniforms[i] = 0;
+      fireScreenPosUniforms[i].set(0.5, 0.5);
+      fireScreenWeightUniforms[i] = 0;
+    }
+
+    // Target fire glare clamp activates smoothly for colossal Summit Beacon OR multiple close fire sources!
+    const multiFireGlare =
+      closeFireSources >= 2 ? THREE.MathUtils.clamp((closeFireIntensitySum - 1.15) * 0.52, 0.0, 0.85) : 0;
+    const targetFireGlareClamp =
+      !atmo.isUnderwater && !uiBlurActive
+        ? Math.max(
+            colossalFireProx * (atmo.isNight ? 1.0 : 0.72),
+            multiFireGlare * (atmo.isNight ? 0.95 : 0.65)
+          )
+        : 0.0;
+    const glareLerpRate = targetFireGlareClamp > this.smoothedFireGlareClamp ? 18.0 : 5.0;
+    this.smoothedFireGlareClamp +=
+      (targetFireGlareClamp - this.smoothedFireGlareClamp) * Math.min(1, dt * glareLerpRate);
+    if (Math.abs(this.smoothedFireGlareClamp - targetFireGlareClamp) < 0.004) {
+      this.smoothedFireGlareClamp = targetFireGlareClamp;
+    }
+    const fireGlareClamp = this.smoothedFireGlareClamp;
+
+    // =========================================================================
     // PASS 4: Selective High-Threshold Optical HDR Bloom (Sun / Moon / Fire)
     // =========================================================================
     const blW = this.bloomRawRT.width;
     const blH = this.bloomRawRT.height;
     this.bloomExtractMat.uniforms.tScene.value = this.mainRT.texture;
-    this.bloomExtractMat.uniforms.uThreshold.value = atmo.isNight ? 1.85 : 2.35;
+    // Raise bloom extraction threshold dramatically when close to colossal fire / multiple fires!
+    const baseBloomThreshold = atmo.isNight ? 1.85 : 2.35;
+    this.bloomExtractMat.uniforms.uThreshold.value = baseBloomThreshold + fireGlareClamp * 1.35;
     this.renderPass(this.bloomExtractMat, this.bloomRawRT);
 
     this.separableBlurMat.uniforms.tInput.value = this.bloomRawRT.texture;
@@ -1658,65 +1880,33 @@ export class PostProcessPipeline {
     // =========================================================================
     if (uiBlurActive) {
       const bu = this.bokehBlurMat.uniforms;
-      const blurRadiusPx = THREE.MathUtils.lerp(1.5, 14.0, this.smoothedUiBlur);
+      const blurRadiusPx = THREE.MathUtils.lerp(1.5, 15.2, this.smoothedUiBlur);
 
-      // Pass 1: 16-tap Vogel Golden-Angle circular bokeh gather -> bokehHalfRT
+      // Pass 1: 16-tap Vogel Golden-Angle circular bokeh gather with warm golden-amber disc bloom -> bokehHalfRT
       bu.tInput.value = this.mainRT.texture;
       bu.uRadius.value = blurRadiusPx;
-      bu.uHighlightBoost.value = 0.32;
+      bu.uHighlightBoost.value = 0.78;
       bu.uTapCount.value = 16.0;
       this.renderPass(this.bokehBlurMat, this.bokehHalfRT);
 
-      // Pass 2: 10-tap smooth bokeh disc polish -> bokehTempRT
+      // Pass 2: 10-tap smooth creamy golden-amber bokeh disc polish -> bokehTempRT
       bu.tInput.value = this.bokehHalfRT.texture;
       bu.uRadius.value = blurRadiusPx * 0.58;
-      bu.uHighlightBoost.value = 0.16;
+      bu.uHighlightBoost.value = 0.42;
       bu.uTapCount.value = 10.0;
       this.renderPass(this.bokehBlurMat, this.bokehTempRT);
     }
 
     // =========================================================================
-    // Collect Nearby Active Campfires (Zero GC — reused pool!)
-    // =========================================================================
-    let nearestFireNorm = 0;
-    const camPos = camera.position;
-    const firePosUniforms = this.compositeMat.uniforms.uFirePos.value as THREE.Vector3[];
-    const fireIntUniforms = this.compositeMat.uniforms.uFireIntensity.value as number[];
-    let nearbyFireCount = 0;
-
-    for (let i = 0; i < MAX_FIRES; i++) {
-      if (i < firePositions.length) {
-        const fp = firePositions[i];
-        const dx = fp.pos.x - camPos.x;
-        const dy = fp.pos.y - camPos.y;
-        const dz = fp.pos.z - camPos.z;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (d < 14 && fp.intensity > 0.05) {
-          const prox = (1 - d / 14) * Math.min(1, fp.intensity);
-          if (prox > nearestFireNorm) nearestFireNorm = prox;
-        }
-        if (d < 44.0 && fp.intensity > 0.01) {
-          firePosUniforms[nearbyFireCount].set(fp.pos.x, fp.pos.y, fp.pos.z);
-          fireIntUniforms[nearbyFireCount] = Math.max(0, fp.intensity);
-          nearbyFireCount++;
-        }
-      }
-    }
-    for (let i = nearbyFireCount; i < MAX_FIRES; i++) {
-      firePosUniforms[i].set(0, -999, 0);
-      fireIntUniforms[i] = 0;
-    }
-
-    // =========================================================================
-    // Dynamic Eye-Adaptation Exposure Curve (Wave 2: Richer Leica contrast!)
+    // Dynamic Eye-Adaptation Exposure Curve (Wave 3: Fire glare & underwater clarity!)
     // =========================================================================
     const isStormOrRain = atmo.rainIntensity > 0.22 || atmo.weather === 'storm' || atmo.weather === 'rain';
     let targetExposure = 1.02;
     if (atmo.isUnderwater) {
-      targetExposure = 1.00;
+      targetExposure = 1.04;
     } else if (atmo.isNight) {
       const nightWeatherAdj = isStormOrRain ? -0.05 : atmo.weather === 'misty' ? -0.02 : 0.0;
-      targetExposure = 0.80 + nightWeatherAdj - nearestFireNorm * 0.14;
+      targetExposure = 0.78 + nightWeatherAdj - nearestFireNorm * 0.18 - fireGlareClamp * 0.22;
     } else {
       const hour = atmo.timeOfDay;
       const isDawn = hour >= 5.3 && hour <= 8.0;
@@ -1741,13 +1931,17 @@ export class PostProcessPipeline {
           : hour <= 5.6
             ? THREE.MathUtils.clamp((5.6 - hour) / 0.8, 0, 1)
             : 0;
-      const dayFireComp = nearestFireNorm * 0.10;
-      targetExposure = THREE.MathUtils.lerp(dayBase - dayFireComp, 0.80 - nearestFireNorm * 0.14, duskRamp * 0.84);
+      const dayFireComp = nearestFireNorm * 0.12 + fireGlareClamp * 0.12;
+      targetExposure = THREE.MathUtils.lerp(
+        dayBase - dayFireComp,
+        0.78 - nearestFireNorm * 0.18 - fireGlareClamp * 0.22,
+        duskRamp * 0.84
+      );
     }
 
-    targetExposure = THREE.MathUtils.clamp(targetExposure * Math.pow(1.28, exposureBias), 0.54, 1.68);
+    targetExposure = THREE.MathUtils.clamp(targetExposure * Math.pow(1.28, exposureBias), 0.44, 1.68);
 
-    const adaptRate = targetExposure < this.currentExposure ? 2.6 : 1.4;
+    const adaptRate = targetExposure < this.currentExposure ? (fireGlareClamp > 0.15 ? 4.5 : 2.8) : 1.5;
     this.currentExposure += (targetExposure - this.currentExposure) * Math.min(1, dt * adaptRate);
 
     // =========================================================================
@@ -1861,7 +2055,7 @@ export class PostProcessPipeline {
     const freezeFactor = warmth < 28 ? Math.min(1, (28 - warmth) / 28) : 0;
     const fireWarmthRim =
       warmth > 60 && nearestFireNorm > 0.05
-        ? Math.min(1, ((warmth - 60) / 40) * nearestFireNorm * 1.15)
+        ? Math.min(1, ((warmth - 60) / 40) * nearestFireNorm * 1.15) * (1.0 - 0.65 * fireGlareClamp)
         : 0;
     const rainLensFactor =
       atmo.rainIntensity > 0.2 && !atmo.isUnderwater && !uiBlurActive
@@ -1896,19 +2090,24 @@ export class PostProcessPipeline {
     }
 
     if (this.supportsHalfFloat) {
-      if (atmo.isNight) {
-        cu.uBloomStrength.value = 0.18;
+      if (atmo.isUnderwater) {
+        // Keep underwater crystal-clear with whisper-soft surface glow (ZERO polka-dot blowout!)
+        cu.uBloomStrength.value = atmo.isNight ? 0.02 : 0.04;
+      } else if (atmo.isNight) {
+        // Strongly clamp night bloom beside colossal Summit Beacon / multiple fires so left wall never clips white!
+        cu.uBloomStrength.value = THREE.MathUtils.lerp(0.16, 0.055, fireGlareClamp);
       } else if (goldenFactor > 0.2) {
-        cu.uBloomStrength.value = 0.13;
+        cu.uBloomStrength.value = THREE.MathUtils.lerp(0.13, 0.07, fireGlareClamp);
       } else {
-        cu.uBloomStrength.value = 0.09;
+        cu.uBloomStrength.value = THREE.MathUtils.lerp(0.09, 0.05, fireGlareClamp);
       }
     } else {
       cu.uBloomStrength.value = 0.0;
     }
 
     cu.uValleyMistEnabled.value = valleyMistActive ? 1.0 : 0.0;
-    cu.uFxaaStrength.value = this.quality === 'balanced' ? 0.62 : 0.74;
+    cu.uFxaaStrength.value =
+      this.quality === 'ultra' ? 0.96 : this.quality === 'balanced' ? 0.78 : 0.92;
     cu.uUiBlur.value = this.smoothedUiBlur;
     cu.uRainLens.value = rainLensFactor;
     cu.uStormFactor.value = stormFactor;
@@ -1921,6 +2120,7 @@ export class PostProcessPipeline {
     cu.uFireWarmthRim.value = fireWarmthRim;
     cu.uColorGrade.value = this.smoothedColorGrade;
     cu.uFireCount.value = nearbyFireCount;
+    cu.uFireGlareClamp.value = fireGlareClamp;
 
     this.renderPass(this.compositeMat, null);
     this.renderer.autoClear = prevAutoClear;

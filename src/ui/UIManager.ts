@@ -187,7 +187,14 @@ function isValidToolSlot(slot: unknown): slot is ToolSlot {
 
 function detectLocalSaveSummary(): { hasSave: boolean; summary: string } {
   try {
-    const keys = ['mistwild_save', 'mistwild_save_v1', 'mistwild_expedition_save', 'mistwild_save_data'];
+    // CRITICAL FIX: Put 'mistwild_expedition_save_v3' FIRST so GameEngine & SurvivalSystem v3 saves are ALWAYS detected!
+    const keys = [
+      'mistwild_expedition_save_v3',
+      'mistwild_save',
+      'mistwild_save_v1',
+      'mistwild_expedition_save',
+      'mistwild_save_data',
+    ];
     for (const key of keys) {
       const raw = window.localStorage.getItem(key);
       if (!raw) continue;
@@ -197,16 +204,49 @@ function detectLocalSaveSummary(): { hasSave: boolean; summary: string } {
           dayCount?: number;
           discoveredCount?: number;
           discoveredIds?: string[];
+          discoveredLandmarkIds?: string[];
+          landmarks?: Array<{ id?: string; discovered?: boolean }>;
+          summitFireCelebrated?: boolean;
+          survival?: {
+            daysSurvived?: number;
+            dayCount?: number;
+            discoveredLandmarkIds?: string[];
+            landmarks?: Array<{ id?: string; discovered?: boolean }>;
+            summitBeaconLit?: boolean;
+          };
           savedAt?: number;
         };
-        const day = Math.max(1, Math.floor(parsed.daysSurvived ?? parsed.dayCount ?? 1));
-        const disc =
-          typeof parsed.discoveredCount === 'number'
-            ? parsed.discoveredCount
-            : Array.isArray(parsed.discoveredIds)
-            ? parsed.discoveredIds.length
-            : null;
-        const summary = disc !== null ? `第${day}天 · 印记 ${disc}/5` : `第${day}天 · 已保存远征进度`;
+        const day = Math.max(
+          1,
+          Math.floor(
+            parsed.dayCount ??
+              parsed.daysSurvived ??
+              parsed.survival?.dayCount ??
+              parsed.survival?.daysSurvived ??
+              1
+          )
+        );
+        let disc: number | null = null;
+        if (typeof parsed.discoveredCount === 'number') {
+          disc = Math.max(0, Math.floor(parsed.discoveredCount));
+        } else if (Array.isArray(parsed.landmarks)) {
+          disc = parsed.landmarks.filter((l) => Boolean(l && l.discovered)).length;
+        } else if (Array.isArray(parsed.discoveredLandmarkIds)) {
+          disc = parsed.discoveredLandmarkIds.length;
+        } else if (Array.isArray(parsed.survival?.discoveredLandmarkIds)) {
+          disc = parsed.survival.discoveredLandmarkIds.length;
+        } else if (Array.isArray(parsed.survival?.landmarks)) {
+          disc = parsed.survival.landmarks.filter((l) => Boolean(l && l.discovered)).length;
+        } else if (Array.isArray(parsed.discoveredIds)) {
+          disc = parsed.discoveredIds.length;
+        }
+        const summitLit = Boolean(parsed.summitFireCelebrated || parsed.survival?.summitBeaconLit);
+        const summary =
+          disc !== null
+            ? summitLit
+              ? `第${day}天 · 已勘察${disc}/5处印记 · 烽火已燃`
+              : `第${day}天 · 已勘察${disc}/5处印记`
+            : `第${day}天 · 已保存远征进度`;
         return { hasSave: true, summary };
       } catch {
         return { hasSave: true, summary: '已保存远征进度' };
@@ -262,11 +302,13 @@ export class UIManager {
   private lastDamageFlashMs = 0;
   private lastObservedHealth: number | null = null;
   private lastObservedSummitLit = false;
+  private lastSummitVictoryTriggerMs = -1000;
   private summitVictoryHideTimer: number | null = null;
   private summitGlowTimer: number | null = null;
   private lastShutterTimer: number | null = null;
   private lastCanteenSig = '';
   private lastClothingSig = '';
+  private bowAiming = false;
 
   // Change detection signatures to keep 60fps updates ultra-lightweight
   private lastCraftSig = '';
@@ -316,8 +358,16 @@ export class UIManager {
    * Optional hook so GameEngine / save system can explicitly show the Title "继续上次远征" button.
    */
   setSaveAvailable(hasSave: boolean, summary = ''): void {
+    const changed =
+      hasSave !== this.externalHasSaveData ||
+      (summary !== '' && summary !== this.externalSaveSummary);
     this.externalHasSaveData = hasSave;
-    this.externalSaveSummary = summary;
+    if (summary !== '') {
+      this.externalSaveSummary = summary;
+    } else if (!hasSave) {
+      this.externalSaveSummary = '';
+    }
+    if (!changed) return;
     this.lastSaveSig = '';
     if (this.lastSnapshot && this.lastSnapshot.screen === 'title') {
       this.updateTitle(this.lastSnapshot);
@@ -372,6 +422,10 @@ export class UIManager {
     subtitle = '破云天光倾泻雾岭山谷，镜水冰湖映出你的荣光。',
     durationSec = 9.5
   ): void {
+    const nowMs = performance.now();
+    if (nowMs - this.lastSummitVictoryTriggerMs < 450) return;
+    this.lastSummitVictoryTriggerMs = nowMs;
+
     const banner = this.els.summitVictoryBanner;
     if (!banner) return;
 
@@ -1203,9 +1257,16 @@ export class UIManager {
 
       <!-- 7. CINEMATIC PHOTO MODE BAR -->
       <div class="mw-photo-dock ui-interactive" data-ref="photoModeBar" style="display:none">
-        <div class="mw-photo-badge">
-          <span class="mw-photo-rec"></span>
-          <span>摄影模式 · PHOTO MODE</span>
+        <div class="mw-photo-topbar">
+          <div class="mw-photo-badge">
+            <span class="mw-photo-rec"></span>
+            <span>摄影模式 · PHOTO MODE</span>
+          </div>
+          <div class="mw-photo-hints">
+            <span><kbd>WASD</kbd> 自由移动</span>
+            <span><kbd>Space / C</kbd> 升降潜水</span>
+            <span>左键拖动环顾</span>
+          </div>
         </div>
         <div class="mw-photo-controls">
           <label class="mw-photo-ctrl">
@@ -1386,13 +1447,15 @@ export class UIManager {
   }
 
   private bindEvents(): void {
-    // Prevent clicks inside interactive panels from bleeding down to the 3D canvas
-    this.listen(this.container, 'mousedown', (e) => {
+    // Prevent clicks/pointerdowns inside interactive panels from bleeding down to the 3D canvas / pointer lock
+    const stopUiBubble = (e: Event) => {
       const target = e.target as HTMLElement | null;
       if (target && target.closest('.ui-interactive')) {
         e.stopPropagation();
       }
-    });
+    };
+    this.listen(this.container, 'mousedown', stopUiBubble);
+    this.listen(this.container, 'pointerdown', stopUiBubble);
 
     // Track first real player interaction in gameplay so pointer-lock hint & frame-1 pickup grace clear immediately
     this.listen(window, 'mousedown', (e) => {
@@ -1464,17 +1527,47 @@ export class UIManager {
     });
 
     // HUD Shortcuts & Quick Tools
-    bindClick(this.els.btnOpenCrafting, () => this.callbacks.onOpenCrafting());
-    bindClick(this.els.btnOpenMap, () => this.callbacks.onToggleMap());
-    bindClick(this.els.minimapTrigger, () => this.callbacks.onToggleMap());
-    bindClick(this.els.btnOpenPhoto, () => this.callbacks.onUpdatePhotoMode({ active: true }));
+    const unlockPointerSafely = () => {
+      if (document.pointerLockElement && typeof document.exitPointerLock === 'function') {
+        try {
+          document.exitPointerLock();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    bindClick(this.els.btnOpenCrafting, () => {
+      unlockPointerSafely();
+      this.callbacks.onOpenCrafting();
+    });
+    bindClick(this.els.btnOpenMap, () => {
+      unlockPointerSafely();
+      this.callbacks.onToggleMap();
+    });
+    bindClick(this.els.minimapTrigger, () => {
+      unlockPointerSafely();
+      this.callbacks.onToggleMap();
+    });
+    bindClick(this.els.btnOpenPhoto, () => {
+      unlockPointerSafely();
+      this.callbacks.onUpdatePhotoMode({ active: true });
+    });
     bindClick(this.els.btnToggleHud, () => this.toggleImmersiveHud());
     bindClick(this.els.immersiveRestorePill, () => this.setImmersiveHud(false));
     bindClick(this.els.btnPauseHint, () => {
+      unlockPointerSafely();
+      // CRITICAL BUG FIX: Always open Pause & Settings modal cleanly when clicking HUD [设置 Esc] button!
       if (typeof this.callbacks.onPauseGame === 'function') {
         this.callbacks.onPauseGame();
       } else {
-        this.fpsNoticeUntil = performance.now() + 2200;
+        const extWin = window as unknown as {
+          __MISTWILD__?: { setScreen?: (s: GameSnapshot['screen']) => void };
+        };
+        if (typeof extWin.__MISTWILD__?.setScreen === 'function') {
+          extWin.__MISTWILD__.setScreen('paused');
+        } else {
+          this.fpsNoticeUntil = performance.now() + 2200;
+        }
       }
     });
     bindClick(this.els.btnCancelPlacement, () => this.callbacks.onCancelPlacement());
@@ -1679,11 +1772,12 @@ export class UIManager {
     const warmthOn = playing && v.isWarmingByFire;
     this.toggleClass(this.els.vignetteWarmth, 'active', warmthOn);
 
-    const frostSeverity = playing ? clamp((34 - v.warmth) / 34, 0, 1) : 0;
+    const isWarmBeaconVictory = Boolean(snapshot.summitBeaconLit && v.isWarmingByFire);
+    const frostSeverity = playing && !isWarmBeaconVictory ? clamp((34 - v.warmth) / 34, 0, 1) : 0;
     const frostEl = this.els.vignetteFrost;
-    this.toggleClass(frostEl, 'active', frostSeverity > 0.04 || (playing && v.freezing));
+    this.toggleClass(frostEl, 'active', !isWarmBeaconVictory && (frostSeverity > 0.04 || (playing && v.freezing)));
     if (frostEl) {
-      const opacity = playing ? (v.freezing ? Math.max(0.62, frostSeverity) : frostSeverity * 0.65) : 0;
+      const opacity = playing && !isWarmBeaconVictory ? (v.freezing ? Math.max(0.62, frostSeverity) : frostSeverity * 0.65) : 0;
       frostEl.style.opacity = opacity.toFixed(2);
     }
 
@@ -1721,7 +1815,15 @@ export class UIManager {
     // Continue Save button (shown whenever hasSaveData is true or localStorage save exists)
     const localSave = detectLocalSaveSummary();
     const hasSave = Boolean(snapshot.hasSaveData || this.externalHasSaveData || localSave.hasSave);
-    const summary = snapshot.saveSummary || this.externalSaveSummary || localSave.summary || 'CONTINUE EXPEDITION';
+    const snapSummary =
+      snapshot.saveSummary && snapshot.saveSummary !== 'CONTINUE EXPEDITION'
+        ? snapshot.saveSummary
+        : '';
+    const extSummary =
+      this.externalSaveSummary && this.externalSaveSummary !== 'CONTINUE EXPEDITION'
+        ? this.externalSaveSummary
+        : '';
+    const summary = snapSummary || extSummary || localSave.summary || '继续上次远征';
     const saveSig = `${hasSave}#${summary}`;
     if (saveSig !== this.lastSaveSig) {
       this.lastSaveSig = saveSig;
@@ -1906,11 +2008,8 @@ export class UIManager {
     const { interaction, inventory } = snapshot;
     const hasTarget = interaction !== null;
     this.toggleClass(this.els.reticle, 'has-target', hasTarget);
-    this.toggleClass(
-      this.els.reticleWrap,
-      'bow-aiming',
-      inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.02
-    );
+    this.bowAiming = inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.05;
+    this.toggleClass(this.els.reticleWrap, 'bow-aiming', this.bowAiming);
 
     const showBow = inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.01;
     this.setDisplay(this.els.bowDrawRing, showBow);
@@ -1929,6 +2028,18 @@ export class UIManager {
 
     const promptEl = this.els.interactionPrompt;
     if (!interaction) {
+      this.setDisplay(promptEl, false);
+      return;
+    }
+
+    // Keep hunting sightline crystal clear while drawing bow (suppress passive resource/tree/water prompts!)
+    if (
+      this.bowAiming &&
+      (interaction.type === 'resource' ||
+        interaction.type === 'tree' ||
+        interaction.type === 'water' ||
+        interaction.type === 'rust_cache')
+    ) {
       this.setDisplay(promptEl, false);
       return;
     }
@@ -2178,7 +2289,8 @@ export class UIManager {
 
     const discEl = this.els.discoveryBanner;
     const summitShowing = this.els.summitVictoryBanner && this.els.summitVictoryBanner.style.display !== 'none';
-    if (activeDiscovery && !summitShowing) {
+    // Suppress discovery banner while drawing bow so hunting sightlines (10_bow_drawn_hunt.jpg) stay completely unobstructed!
+    if (activeDiscovery && !summitShowing && !this.bowAiming) {
       this.setDisplay(discEl, true);
       if (this.activeDiscoveryId !== activeDiscovery.id) {
         this.activeDiscoveryId = activeDiscovery.id;
@@ -2695,6 +2807,11 @@ export class UIManager {
       lm.position.x - snapshot.player.position.x,
       lm.position.z - snapshot.player.position.z
     );
+    const cleanStoryNote = (lm.storyNote || '').replace(/。””$/, '。”').trim();
+    const formattedStoryNote =
+      cleanStoryNote.includes('“') || cleanStoryNote.includes('”')
+        ? cleanStoryNote
+        : `“${cleanStoryNote}”`;
     if (lm.discovered) {
       const summitExtra =
         lm.id === 'frostspire_summit'
@@ -2713,7 +2830,7 @@ export class UIManager {
             <span class="mw-lm-badge discovered">${ICONS.check}<span>已勘察 · ${formatDistance(dist)}</span></span>
           </div>
           <p class="mw-lm-desc">${escapeHtml(lm.description)}</p>
-          <blockquote class="mw-lm-lore">“${escapeHtml(lm.storyNote)}”</blockquote>
+          <blockquote class="mw-lm-lore">${escapeHtml(formattedStoryNote)}</blockquote>
           ${summitExtra}
         </article>
       `;

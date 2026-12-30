@@ -360,14 +360,27 @@ export class TerrainSystem implements ITerrainSystem {
       fogU.uValleyMistDensity.value = lerp(fogU.uValleyMistDensity.value, mistDensity, lerpRate);
     }
 
+    const ambientTemp = (atmo as AtmosphereState & { ambientTempC?: number }).ambientTempC;
+    const estimatedSummerTemp =
+      ambientTemp !== undefined
+        ? ambientTemp
+        : atmo.weather === 'snow'
+          ? 0.0
+          : 14.5 - Math.max(0, rain) * 6.0 - (isNight ? 5.5 : 0.0);
+    const isSnowWeather = atmo.weather === 'snow' ? 1.0 : 0.0;
+
     if (this.mainUniforms) {
       this.mainUniforms.uWetness.value = wetness;
       this.mainUniforms.uRainIntensity.value = rain;
+      this.mainUniforms.uAmbientTempC.value = estimatedSummerTemp;
+      this.mainUniforms.uSnowWeather.value = isSnowWeather;
       this.mainUniforms.uTime.value = elapsed;
     }
     if (this.distantUniforms) {
       this.distantUniforms.uWetness.value = wetness * 0.65;
       this.distantUniforms.uRainIntensity.value = rain * 0.45;
+      this.distantUniforms.uAmbientTempC.value = estimatedSummerTemp;
+      this.distantUniforms.uSnowWeather.value = isSnowWeather;
       this.distantUniforms.uTime.value = elapsed;
     }
   }
@@ -577,12 +590,12 @@ export class TerrainSystem implements ITerrainSystem {
     }
     this.distantMeshes.length = 0;
     if (this.mainUniforms) {
-      this.mainUniforms.uDetailCaustics.value.dispose();
+      this.mainUniforms.uDetailNoise.value.dispose();
       this.mainUniforms.uTerrainAoRough.value.dispose();
       this.mainUniforms = null;
     }
     if (this.distantUniforms) {
-      this.distantUniforms.uDetailCaustics.value.dispose();
+      this.distantUniforms.uDetailNoise.value.dispose();
       this.distantUniforms.uTerrainAoRough.value.dispose();
       this.distantUniforms = null;
     }
@@ -853,7 +866,7 @@ export class TerrainSystem implements ITerrainSystem {
       const horn1 = Math.exp(-Math.pow(Math.hypot(x - -75.5, z - -85.5) / 7.8, 2)) * 6.4;   // NW spire
       const horn2 = Math.exp(-Math.pow(Math.hypot(x - -52.5, z - -84.5) / 7.2, 2)) * 5.8;   // NNE spire
       const horn3 = Math.exp(-Math.pow(Math.hypot(x - -75.0, z - -69.0) / 7.0, 2)) * 4.8;   // SW granite buttress
-      const horn4 = Math.exp(-Math.pow(Math.hypot(x - -54.5, z - -74.2) / 5.6, 2)) * 3.9;   // NE jagged crag outcrop
+      const horn4 = Math.exp(-Math.pow(Math.hypot(x - -54.5, z - -75.8) / 5.2, 2)) * 2.2;   // NE jagged crag (tucked clear of SE lake sightline!)
 
       // Wind-sculpted alpine snow cornice lip along the upper ridge crest (leeward snow drift overhang!)
       const corniceBand =
@@ -883,16 +896,32 @@ export class TerrainSystem implements ITerrainSystem {
       h = lerp(h, Math.max(h, strataStepped), peakInfluence);
     }
 
-    // Sculpt a genuinely flat, stable wind-carved granite/snow viewing plateau across Frostspire Summit (-64, -78)
-    // AND the SE panoramic overlook apron around (-62, -74) so standing up here NEVER triggers CLIFF_SLIDE_SLOPE!
-    const dxPlat = x - -62.8;
-    const dzPlat = z - -75.8;
-    // Broad, stable flat plateau covering (-64,-78), (-62,-74), beacon brazier & SE panorama lip cleanly!
-    const platAlongSe = dxPlat * 0.64 + dzPlat * 0.77;
-    const platAcrossNe = dxPlat * 0.77 - dzPlat * 0.64;
-    const platDist = Math.hypot(platAlongSe / 7.4, platAcrossNe / 6.4);
-    const plateauCore = 1.0 - smootherstep(0.88, 1.88, platDist);
-    h = lerp(h, 33.95 + microDetail * 0.035, plateauCore * 0.998);
+    // Sculpt a smooth, seamless wind-carved granite/snow viewing plateau across Frostspire Summit (-64, -78)
+    // flowing organically out to the left-foreground beacon/banner lip (-58.0, -74.0) with ZERO cliff notches,
+    // while the center-right SE overlook face drops cleanly away to reveal the ENTIRE sparkling Mirrorwater Tarn!
+    const dxPlat = x - -63.0;
+    const dzPlat = z - -76.2;
+    const platAlongSe = dxPlat * 0.66 + dzPlat * 0.75;
+    const platAcrossNe = dxPlat * 0.75 - dzPlat * 0.66;
+    const platDist = Math.hypot(platAlongSe / 5.2, platAcrossNe / 4.4);
+    const mainPlateauCore = 1.0 - smootherstep(0.95, 1.80, platDist);
+
+    // Smooth left-foreground stone lip supporting the brazier (-58.0, -74.0) & banner mast (-58.4, -72.4)
+    // joined seamlessly via smooth-maximum (ZERO sharp triangular seam or floating pole!)
+    const dBeaconPad = Math.hypot((x - -58.2) / 2.35, (z - -73.2) / 2.35);
+    const beaconPadCore = 1.0 - smootherstep(0.92, 1.55, dBeaconPad);
+    const plateauCore = clamp(mainPlateauCore + beaconPadCore * (1.0 - mainPlateauCore * 0.85), 0, 1);
+    h = lerp(h, 33.95 + microDetail * 0.018, plateauCore * 0.998);
+
+    // Gently lower the SE shoulder directly ahead of (-62, -74) toward Mirrorwater Tarn so the lake opens up wide below!
+    const seDir = (x - -60.0) * 0.76 + (z - -72.0) * 0.65;
+    const sePerp = (x - -60.0) * 0.65 - (z - -72.0) * 0.76;
+    if (seDir > 2.2 && seDir < 24.0 && Math.abs(sePerp) < 11.0) {
+      const cutAlong = smootherstep(2.2, 6.5, seDir) * (1.0 - smootherstep(16.0, 24.0, seDir));
+      const cutAcross = 1.0 - smootherstep(3.5, 10.5, Math.abs(sePerp));
+      const cutMask = cutAlong * cutAcross * (1.0 - plateauCore);
+      h -= cutMask * 6.8;
+    }
 
     // Sculpt a smooth, genuinely walkable granite ridge ascent from valley floor up to Frostspire Summit!
     let minTrailDist = 999;
@@ -917,13 +946,12 @@ export class TerrainSystem implements ITerrainSystem {
       accumLen += segLen;
     }
 
-    // Apply smooth walkable granite trail AFTER plateau ONLY outside the flat summit core (dSummit > 6.5)
-    // so the ascent path meets the flat viewing plateau smoothly without ever carving a steep dip into it!
-    if (minTrailDist < 14.5 && dSummit > 5.8) {
+    // Apply smooth walkable granite trail strictly OUTSIDE the flat summit viewing plateau (zero dip carved into plateau lip!)
+    if (minTrailDist < 14.5 && plateauCore < 0.25) {
       const clampedT = clamp(bestTrailT, 0, 1);
       const easedT = clampedT > 0.82 ? lerp(clampedT, 1.0, smootherstep(0.82, 1.0, clampedT) * 0.55) : clampedT;
       const trailY = lerp(4.2, 33.95, easedT) + microDetail * 0.04;
-      const plateauGuard = smootherstep(5.8, 11.5, dSummit);
+      const plateauGuard = smootherstep(5.8, 11.5, dSummit) * (1.0 - plateauCore);
       const trailCarve = (1.0 - smootherstep(4.0, 13.0, minTrailDist)) * smootherstep(0.0, 0.12, clampedT) * plateauGuard;
       h = lerp(h, trailY, clamp(trailCarve * 1.12, 0, 1));
     }
@@ -1251,8 +1279,17 @@ export class TerrainSystem implements ITerrainSystem {
   private computeSnowWeight(y: number, slope: number, x: number, z: number, distantBoost: number): number {
     const minGate = distantBoost > 0.5 ? 38.0 : 19.5;
     if (y < minGate) return 0;
+    // Keep the immediate SE overlook flank below the summit crest wind-scoured clear so Mirrorwater Tarn is never veiled by snow!
+    let seClearLift = 0;
+    if (distantBoost < 0.5) {
+      const seD = (x - -60.0) * 0.76 + (z - -72.0) * 0.65;
+      const seP = (x - -60.0) * 0.65 - (z - -72.0) * 0.76;
+      if (seD > 3.5 && seD < 22.0 && Math.abs(seP) < 9.5) {
+        seClearLift = (1.0 - smoothstep(6.0, 9.5, Math.abs(seP))) * smoothstep(3.5, 6.5, seD) * 6.5;
+      }
+    }
     const driftNoise = warpedFbm2D(x * 0.045, z * 0.045, 3, 0.45, 5151);
-    const snowLine = distantBoost > 1.5 ? 72.0 : 22.5 - distantBoost * 10.0;
+    const snowLine = distantBoost > 1.5 ? 72.0 : 22.5 - distantBoost * 10.0 + seClearLift;
     const dynamicSnowLine = snowLine + driftNoise * (distantBoost > 1.5 ? 18.0 : 3.8);
     // Steep granite spires shed snow off sheer faces, holding crisp snow in couloirs & alpine cornices!
     const slopeHold = 1.0 - smoothstep(0.74, 1.32, slope);
@@ -1298,13 +1335,13 @@ export class TerrainSystem implements ITerrainSystem {
     );
 
     // 3. Fractured alpine granite rock on steep cliffs, bluffs & Frostspire dark granite outcrops!
-    const slopeRock = smoothstep(0.40, 0.78, slope + fine * 0.08);
+    const slopeRock = smoothstep(0.46, 0.84, slope + fine * 0.08);
     const summitOutcropNoise = ridgedFbm2D(x * 0.11, z * 0.11, 3, 2.1, 0.5, 6555);
     const summitRock =
-      smoothstep(21.0, 29.5, y) *
-      (smoothstep(0.18, 0.50, slope) * 0.78 + smoothstep(0.48, 0.78, summitOutcropNoise) * 0.65);
+      smoothstep(23.2, 30.0, y) *
+      (smoothstep(0.26, 0.58, slope) * 0.76 + smoothstep(0.52, 0.82, summitOutcropNoise) * 0.62);
     const spawnGraniteEdge =
-      Math.exp(-Math.pow(Math.hypot(x - -22, z - 31) / 5.5, 2)) * smoothstep(0.22, 0.55, slope) * 0.75;
+      Math.exp(-Math.pow(Math.hypot(x - -22, z - 31) / 4.8, 2)) * smoothstep(0.32, 0.62, slope) * 0.68;
     const rock = clamp(Math.max(slopeRock, summitRock, spawnGraniteEdge) * (1.0 - snow * 0.72), 0, 1);
 
     const nonRockSnow = clamp(1.0 - snow - rock, 0, 1);

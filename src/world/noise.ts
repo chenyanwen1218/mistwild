@@ -201,8 +201,9 @@ interface SolarKeyframe {
 
 /**
  * Calibrated Alpine summer solar arc:
- * - Morning (07:27): Rises from East-Southeast (+X, +Z) so warm golden cross-light sweeps across
- *   Spawn Overlook & Mirrorwater Tarn from the right/side — NEVER shining from North (-Z) into spawn lens!
+ * - Morning (06:45-07:45): Rises in the East-Northeast (+0.88X, +0.36Y, -0.22Z) so warm golden side-frontal
+ *   cross-light illuminates the jagged Dolomite peaks, sunlit meadow, and grazing deer with crisp grounded shadows
+ *   (NEVER shining from behind the camera lens or causing nuclear whiteout!).
  * - Noon (12:30): High crisp Alpine sun in South.
  * - Late Afternoon (16:57, Frostspire Summit): West-Northwest raking sculpted alpine relief.
  * - Golden Hour (17:15-18:15): Low (7-10 deg, ~0.15 rad) in West-Northwest (-X, -Z), visible ahead-left
@@ -211,12 +212,13 @@ interface SolarKeyframe {
  */
 const SOLAR_KEYFRAMES: ReadonlyArray<SolarKeyframe> = [
   { hour: 0.0, compassDeg: 25.0, elevRad: -0.34 },
-  { hour: 4.8, compassDeg: 102.0, elevRad: -0.20 },
-  { hour: 5.6, compassDeg: 112.0, elevRad: 0.02 },
-  { hour: 6.3, compassDeg: 115.0, elevRad: 0.14 },
-  { hour: 7.45, compassDeg: 114.0, elevRad: 0.35 },
-  { hour: 9.5, compassDeg: 142.0, elevRad: 0.66 },
-  { hour: 12.5, compassDeg: 195.0, elevRad: 1.00 },
+  { hour: 4.8, compassDeg: 58.0, elevRad: -0.20 },
+  { hour: 5.6, compassDeg: 66.5, elevRad: 0.04 },
+  { hour: 6.3, compassDeg: 72.0, elevRad: 0.23 },
+  { hour: 6.75, compassDeg: 75.5, elevRad: 0.335 },
+  { hour: 7.45, compassDeg: 76.5, elevRad: 0.37 },
+  { hour: 9.5, compassDeg: 128.0, elevRad: 0.66 },
+  { hour: 12.5, compassDeg: 192.0, elevRad: 1.00 },
   { hour: 15.0, compassDeg: 268.0, elevRad: 0.58 },
   { hour: 16.2, compassDeg: 298.0, elevRad: 0.30 },
   { hour: 16.95, compassDeg: 322.0, elevRad: 0.21 },
@@ -266,21 +268,22 @@ export function computeCalibratedSolarState(hours: number): CalibratedSolarState
 }
 
 /**
- * Calibrated luminous Alpine full/gibbous Moon direction anchored in the North-Northeast sky
- * directly above the snow-capped Dolomites peaks in `08_night_campfire_lake.jpg`!
+ * Calibrated luminous Alpine full/gibbous Moon direction positioned cleanly in unobstructed
+ * starry night sky well clear of the top compass HUD bar in `08_night_campfire_lake.jpg`,
+ * overlooking Mirrorwater Tarn so the glowing silver lunar disc and its organic liquid reflection align 100%!
  * Shared by SkyWeatherSystem (sky dome + moonlight) and WaterSystem (silver lunar lake reflection)
  * so the visible moon in the sky and its shimmering reflection on Mirrorwater Tarn align 100%!
  */
 export function computeCalibratedMoonDirection(hours: number): { x: number; y: number; z: number } {
   const h = ((hours % 24) + 24) % 24;
-  // Gentle natural overnight drift centered around 22:00 so moon sits right above the NNE snow peaks
+  // Gentle natural overnight drift centered around 22:00 keeping the moon cleanly clear of the compass HUD bar
   const rel = h >= 16 ? h - 22.0 : h + 2.0;
-  const driftX = Math.sin(rel * 0.22) * 0.055;
-  const driftY = Math.sin(rel * 0.16) * 0.022;
+  const driftX = Math.sin(rel * 0.22) * 0.024;
+  const driftY = Math.sin(rel * 0.16) * 0.010;
 
-  const mx = 0.255 + driftX;
-  const my = 0.305 + driftY;
-  const mz = -0.918;
+  const mx = 0.805 + driftX;
+  const my = 0.270 + driftY;
+  const mz = -0.525;
   const invLen = 1 / Math.max(Math.hypot(mx, my, mz), 1e-6);
   return { x: mx * invLen, y: my * invLen, z: mz * invLen };
 }

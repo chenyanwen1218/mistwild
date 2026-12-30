@@ -1367,7 +1367,7 @@ export class MinimapRenderer {
     };
 
     const cairn = lmPos('overlook_cairn', { x: -14, z: 36 });
-    const tarn = lmPos('mirrorwater_tarn', { x: 8, z: 14 });
+    const tarn = lmPos('mirrorwater_tarn', { x: 4.5, z: 16.5 });
     const camp = lmPos('surveyor_ruin', { x: 34, z: -38 });
     const stones = lmPos('standing_stones', { x: -58, z: -20 });
     const summit = lmPos('frostspire_summit', { x: -64, z: -78 });

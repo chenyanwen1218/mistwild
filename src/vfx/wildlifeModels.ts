@@ -44,6 +44,12 @@ export interface DeerRig {
   neckRestPos: THREE.Vector3;
   headRestPos: THREE.Vector3;
   deadRoll: number;
+  /** Seconds remaining before an unharvested deer corpse despawns (120s). */
+  corpseTimer: number;
+  /** Tracks transition from alive -> dead so grounded collapse animation triggers cleanly once. */
+  wasDead: boolean;
+  /** 0..1 smooth grounded collapse progress when shot. */
+  collapseProgress: number;
 }
 
 export interface BirdRig {
@@ -69,6 +75,12 @@ export interface BirdRig {
   tumbleRotX: number;
   tumbleRotZ: number;
   hitRadius: number;
+  /** Seconds remaining before an unharvested grounded bird corpse despawns (120s). */
+  corpseTimer: number;
+  wasDead: boolean;
+  fallTargetX: number;
+  fallTargetZ: number;
+  hasFallTarget: boolean;
 }
 
 export interface FishRig {
@@ -143,7 +155,8 @@ export interface FishInstancedSchool {
   ownedMaterials: THREE.MeshStandardMaterial[];
 }
 
-export const MAX_FISH_SLOTS = 12; // 8 living Mirrorwater Tarn trout + up to 4 simultaneous floating dead fish!
+export const LIVING_FISH_COUNT = 16; // 16 visible alpine lake trout (including drowned-pine & shallow schools!)
+export const MAX_FISH_SLOTS = 20; // 16 living Mirrorwater Tarn trout + up to 4 simultaneous floating dead fish!
 
 // Reusable scratch objects (zero per-frame GC)
 const _tmpMat4 = new THREE.Matrix4();
@@ -492,15 +505,16 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   furRoughness.repeat.set(2, 2);
   furRoughness.needsUpdate = true;
 
-  // 4. Soft grounded contact shadow texture beneath deer hooves
+  // 4. Soft grounded contact shadow texture beneath deer hooves (natural deep forest-earth AO falloff!)
   const shCanvas = document.createElement('canvas');
   shCanvas.width = 128;
   shCanvas.height = 128;
   const sctx = shCanvas.getContext('2d')!;
-  const sg = sctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-  sg.addColorStop(0, 'rgba(0,0,0,0.62)');
-  sg.addColorStop(0.48, 'rgba(0,0,0,0.30)');
-  sg.addColorStop(1, 'rgba(0,0,0,0)');
+  const sg = sctx.createRadialGradient(64, 64, 8, 64, 64, 62);
+  sg.addColorStop(0, 'rgba(6, 10, 6, 0.78)');
+  sg.addColorStop(0.36, 'rgba(10, 15, 10, 0.48)');
+  sg.addColorStop(0.70, 'rgba(12, 18, 12, 0.18)');
+  sg.addColorStop(1, 'rgba(12, 18, 12, 0)');
   sctx.fillStyle = sg;
   sctx.fillRect(0, 0, 128, 128);
   const contactShadowTex = new THREE.CanvasTexture(shCanvas);
@@ -573,19 +587,24 @@ export function createDeerSharedPalette(): DeerSharedPalette {
 }
 
 /**
- * Shared 1-Draw-Call InstancedMesh for ALL 6 deer soft grounded contact shadows!
+ * Shared 1-Draw-Call InstancedMesh for ALL 6 deer grounded contact shadows!
+ * Anchored to terrain slope with polygonOffset so deer look firmly planted on meadow grass!
  */
 export function createDeerContactShadowSystem(
   count: number,
   palette: DeerSharedPalette
 ): DeerContactShadowSystem {
-  const geo = new THREE.PlaneGeometry(1.05, 1.85);
+  const geo = new THREE.PlaneGeometry(1.54, 2.40);
   geo.rotateX(-Math.PI / 2);
   const mat = new THREE.MeshBasicMaterial({
+    color: 0x0f1710,
     map: palette.contactShadowTex,
     transparent: true,
-    opacity: 0.44,
+    opacity: 0.64,
     depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
   });
   const mesh = new THREE.InstancedMesh(geo, mat, count);
   mesh.frustumCulled = false;
@@ -593,6 +612,7 @@ export function createDeerContactShadowSystem(
   mesh.receiveShadow = false;
   mesh.renderOrder = 1;
   const dummy = new THREE.Object3D();
+  dummy.rotation.order = 'YXZ';
   dummy.scale.setScalar(0.001);
   dummy.updateMatrix();
   for (let i = 0; i < count; i++) {
@@ -1235,6 +1255,9 @@ export function createAlpineDeer(
     neckRestPos,
     headRestPos,
     deadRoll: 0,
+    corpseTimer: 0,
+    wasDead: false,
+    collapseProgress: 0,
   };
 
   return { group: root, rig };
@@ -1530,6 +1553,11 @@ export function createMountainBirdRig(
     tumbleRotX: 0,
     tumbleRotZ: 0,
     hitRadius: isEagle ? 0.95 : 0.72,
+    corpseTimer: 0,
+    wasDead: false,
+    fallTargetX: startX,
+    fallTargetZ: startZ,
+    hasFallTarget: false,
   };
 }
 
@@ -1538,18 +1566,18 @@ export function createMountainBirdRig(
 // ============================================================================
 
 function buildTroutBodyGeometry(isBrook: boolean): THREE.BufferGeometry {
-  const dorsalCol: [number, number, number] = isBrook ? [0.22, 0.30, 0.22] : [0.26, 0.34, 0.32];
-  const lateralCol: [number, number, number] = isBrook ? [0.84, 0.56, 0.46] : [0.68, 0.76, 0.76];
-  // Bright pearlescent creamy-silver belly so belly-up floating dead trout stand out clearly on the lake!
-  const bellyCol: [number, number, number] = [0.94, 0.95, 0.90];
-  const finCol: [number, number, number] = [0.58, 0.32, 0.22];
+  // High-contrast iridescent Alpine Brook & Rainbow Lake Trout coloring so darting fish stand out clearly underwater!
+  const dorsalCol: [number, number, number] = isBrook ? [0.18, 0.34, 0.26] : [0.22, 0.40, 0.38];
+  const lateralCol: [number, number, number] = isBrook ? [0.96, 0.56, 0.44] : [0.84, 0.94, 0.94];
+  const bellyCol: [number, number, number] = [0.98, 0.98, 0.92];
+  const finCol: [number, number, number] = [0.92, 0.44, 0.24];
 
   const stations: Array<{ z: number; rx: number; ryTop: number; ryBot: number }> = [
-    { z: 0.30, rx: 0.018, ryTop: 0.022, ryBot: 0.024 },
-    { z: 0.21, rx: 0.058, ryTop: 0.074, ryBot: 0.068 },
-    { z: 0.06, rx: 0.080, ryTop: 0.108, ryBot: 0.096 },
-    { z: -0.09, rx: 0.066, ryTop: 0.090, ryBot: 0.078 },
-    { z: -0.23, rx: 0.028, ryTop: 0.044, ryBot: 0.042 },
+    { z: 0.32, rx: 0.020, ryTop: 0.026, ryBot: 0.026 },
+    { z: 0.22, rx: 0.064, ryTop: 0.082, ryBot: 0.074 },
+    { z: 0.06, rx: 0.090, ryTop: 0.118, ryBot: 0.104 },
+    { z: -0.09, rx: 0.074, ryTop: 0.098, ryBot: 0.086 },
+    { z: -0.24, rx: 0.030, ryTop: 0.048, ryBot: 0.046 },
   ];
   const circ = 10;
   const positions: number[] = [];
@@ -1572,21 +1600,27 @@ function buildTroutBodyGeometry(isBrook: boolean): THREE.BufferGeometry {
       let r: number;
       let g: number;
       let b: number;
-      if (cosA > 0.35) {
+      if (cosA > 0.38) {
         r = dorsalCol[0];
         g = dorsalCol[1];
         b = dorsalCol[2];
-      } else if (cosA < -0.35) {
+      } else if (cosA < -0.32) {
         r = bellyCol[0];
         g = bellyCol[1];
         b = bellyCol[2];
       } else {
-        const lat = 1.0 - Math.abs(cosA) / 0.35;
-        r = THREE.MathUtils.lerp(dorsalCol[0], lateralCol[0], 0.4 + lat * 0.6);
-        g = THREE.MathUtils.lerp(dorsalCol[1], lateralCol[1], 0.4 + lat * 0.6);
-        b = THREE.MathUtils.lerp(dorsalCol[2], lateralCol[2], 0.4 + lat * 0.6);
+        const lat = 1.0 - Math.abs(cosA) / 0.38;
+        r = THREE.MathUtils.lerp(dorsalCol[0], lateralCol[0], 0.45 + lat * 0.55);
+        g = THREE.MathUtils.lerp(dorsalCol[1], lateralCol[1], 0.45 + lat * 0.55);
+        b = THREE.MathUtils.lerp(dorsalCol[2], lateralCol[2], 0.45 + lat * 0.55);
+        // Crisp bright iridescent lateral shimmer stripe along trout flank!
+        if (Math.abs(cosA + 0.02) < 0.14) {
+          r = Math.min(1.0, r * 1.18);
+          g = Math.min(1.0, g * 1.18);
+          b = Math.min(1.0, b * 1.15);
+        }
       }
-      const spot = Math.sin(s.z * 52.0) * Math.sin(cosA * 16.0) > 0.62 && cosA > -0.15 ? 0.45 : 1.0;
+      const spot = Math.sin(s.z * 48.0) * Math.sin(cosA * 15.0) > 0.58 && cosA > -0.18 ? 0.42 : 1.0;
       colors.push(r * spot, g * spot, b * spot);
     }
   }
@@ -1604,45 +1638,45 @@ function buildTroutBodyGeometry(isBrook: boolean): THREE.BufferGeometry {
 
   const fusiform = geoFromArrays(positions, colors, uvs, indices);
 
-  const dorsalFin = new THREE.ConeGeometry(0.045, 0.13, 4);
-  dorsalFin.scale(0.22, 1.0, 1.6);
+  const dorsalFin = new THREE.ConeGeometry(0.052, 0.15, 4);
+  dorsalFin.scale(0.22, 1.0, 1.65);
   dorsalFin.rotateX(-0.28);
-  dorsalFin.translate(0, 0.13, 0.01);
+  dorsalFin.translate(0, 0.145, 0.01);
   paintGeometryColor(dorsalFin, () => finCol);
 
-  const pectL = new THREE.ConeGeometry(0.03, 0.11, 4);
-  pectL.scale(0.25, 1.0, 1.2);
+  const pectL = new THREE.ConeGeometry(0.036, 0.12, 4);
+  pectL.scale(0.25, 1.0, 1.25);
   pectL.rotateZ(1.25);
   pectL.rotateY(0.35);
-  pectL.translate(-0.075, -0.04, 0.12);
+  pectL.translate(-0.085, -0.04, 0.13);
   paintGeometryColor(pectL, () => finCol);
 
-  const pectR = new THREE.ConeGeometry(0.03, 0.11, 4);
-  pectR.scale(0.25, 1.0, 1.2);
+  const pectR = new THREE.ConeGeometry(0.036, 0.12, 4);
+  pectR.scale(0.25, 1.0, 1.25);
   pectR.rotateZ(-1.25);
   pectR.rotateY(-0.35);
-  pectR.translate(0.075, -0.04, 0.12);
+  pectR.translate(0.085, -0.04, 0.13);
   paintGeometryColor(pectR, () => finCol);
 
   return mergeColoredGeometries([fusiform, dorsalFin, pectL, pectR]);
 }
 
 function buildTroutTailGeometry(): THREE.BufferGeometry {
-  const dorsalCol: [number, number, number] = [0.24, 0.32, 0.26];
-  const finCol: [number, number, number] = [0.60, 0.34, 0.24];
+  const dorsalCol: [number, number, number] = [0.24, 0.38, 0.30];
+  const finCol: [number, number, number] = [0.92, 0.46, 0.26];
   const tailFinGeo = new THREE.BufferGeometry();
   const tPos = [
-    0, 0.03, 0.0,
-    0, 0.118, -0.17,
-    0, 0.0, -0.095,
-    0, -0.118, -0.17,
-    0, -0.03, 0.0,
+    0, 0.035, 0.0,
+    0, 0.132, -0.18,
+    0, 0.0, -0.10,
+    0, -0.132, -0.18,
+    0, -0.035, 0.0,
   ];
   const tCol = [
     dorsalCol[0], dorsalCol[1], dorsalCol[2],
-    finCol[0] * 1.15, finCol[1] * 1.15, finCol[2] * 1.15,
-    finCol[0] * 0.9, finCol[1] * 0.9, finCol[2] * 0.9,
-    finCol[0] * 1.1, finCol[1] * 1.1, finCol[2] * 1.1,
+    finCol[0] * 1.12, finCol[1] * 1.12, finCol[2] * 1.12,
+    finCol[0] * 0.95, finCol[1] * 0.95, finCol[2] * 0.95,
+    finCol[0] * 1.08, finCol[1] * 1.08, finCol[2] * 1.08,
     dorsalCol[0], dorsalCol[1], dorsalCol[2],
   ];
   tailFinGeo.setAttribute('position', new THREE.Float32BufferAttribute(tPos, 3));
@@ -1654,8 +1688,9 @@ function buildTroutTailGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Builds the 2-Draw-Call InstancedMesh school for ALL 8 living Mirrorwater Tarn trout + up to 4 floating dead fish!
- * Down from 16 Draw Calls -> EXACTLY 2 Draw Calls (body + GPU-wagging caudal tail)!
+ * Builds the 2-Draw-Call InstancedMesh school for ALL 16 living Mirrorwater Tarn trout + up to 4 floating dead fish!
+ * Down from 32 Draw Calls -> EXACTLY 2 Draw Calls (body + GPU-wagging caudal tail)!
+ * Enhanced iridescent underwater scale sheen so darting alpine trout are clearly visible in `11_underwater_drowned_pines.jpg`!
  */
 export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstancedSchool {
   const bodyGeo = buildTroutBodyGeometry(true);
@@ -1669,9 +1704,11 @@ export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstan
   const bodyMaterial = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     vertexColors: true,
-    roughness: 0.28,
-    metalness: 0.16,
-    envMapIntensity: 1.25,
+    roughness: 0.24,
+    metalness: 0.18,
+    emissive: new THREE.Color(0x2f5450),
+    emissiveIntensity: 0.48,
+    envMapIntensity: 1.35,
     side: THREE.DoubleSide,
   });
 
@@ -1679,10 +1716,25 @@ export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstan
     color: 0xffffff,
     vertexColors: true,
     roughness: 0.28,
-    metalness: 0.16,
+    metalness: 0.14,
+    emissive: new THREE.Color(0x2f4d46),
+    emissiveIntensity: 0.40,
     envMapIntensity: 1.25,
     side: THREE.DoubleSide,
   });
+
+  // Subtle iridescent underwater scale Fresnel shimmer so darting trout catch light visibly beneath Mirrorwater Tarn!
+  bodyMaterial.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      /* glsl */ `
+        float fishRim = pow(1.0 - clamp(dot(normalize(vViewPosition), normal), 0.0, 1.0), 2.2);
+        outgoingLight += vec3(0.28, 0.46, 0.44) * fishRim * 0.58;
+        #include <opaque_fragment>
+      `
+    );
+  };
+  bodyMaterial.customProgramCacheKey = () => 'alpine_trout_iridescent_body_v4';
 
   // GPU caudal tail oscillation in fish-local space before instanceMatrix places fish!
   tailMaterial.onBeforeCompile = (shader) => {
@@ -1693,11 +1745,11 @@ export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstan
         /* glsl */ `
           vec3 transformed = vec3(position);
           float wagScale = clamp(-position.z / 0.16, 0.0, 1.0);
-          transformed.x += aTailWag * wagScale * 0.14;
+          transformed.x += aTailWag * wagScale * 0.16;
         `
       );
   };
-  tailMaterial.customProgramCacheKey = () => 'alpine_trout_instanced_tail_v3';
+  tailMaterial.customProgramCacheKey = () => 'alpine_trout_instanced_tail_v4';
 
   const bodyInstanced = new THREE.InstancedMesh(bodyGeo, bodyMaterial, maxSlots);
   bodyInstanced.frustumCulled = false;
@@ -1707,10 +1759,10 @@ export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstan
   tailInstanced.frustumCulled = false;
   tailInstanced.castShadow = false;
 
-  // Subtle brook-rust vs rainbow-silver tint variation across trout slots
+  // Crisp alpine brook-crimson vs rainbow-silver tint variation across trout slots
   for (let i = 0; i < maxSlots; i++) {
-    if (i % 2 === 0) _tmpColor.setRGB(1.0, 0.96, 0.94);
-    else _tmpColor.setRGB(0.92, 0.98, 1.0);
+    if (i % 2 === 0) _tmpColor.setRGB(1.0, 0.97, 0.93);
+    else _tmpColor.setRGB(0.94, 1.0, 1.0);
     bodyInstanced.setColorAt(i, _tmpColor);
     tailInstanced.setColorAt(i, _tmpColor);
     bodyInstanced.setMatrixAt(i, _hiddenMat4);
@@ -1731,40 +1783,96 @@ export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstan
   };
 }
 
+/**
+ * Spawns living Mirrorwater Tarn trout across 3 distinct schools:
+ *  - School 1 (slots 0..5):  Deep underwater drowned-pine school around (11..22, 3..9) at depth -0.68..-1.42m (`11_underwater_drowned_pines.jpg`!)
+ *  - School 2 (slots 6..11): Clear south-shore shallows (5..28, 3..10) at depth -0.26..-0.78m (`03_lake_shore.jpg`!)
+ *  - School 3 (slots 12..15): Central & north lake including north drowned pine (15.2, -28.4) at depth -0.34..-1.18m!
+ */
 export function createLakeFishRig(
   entity: WildlifeEntity,
   slotIndex: number,
+  terrain: ITerrainSystem,
   rng: () => number
 ): FishRig {
-  const shallowAngle = (slotIndex / 8) * Math.PI * 2 + rng() * 0.45;
-  const shallowDist = 0.45 + rng() * 0.32;
-  const centerX = WORLD_CONFIG.LAKE_CENTER.x + Math.cos(shallowAngle) * WORLD_CONFIG.LAKE_RADIUS_X * shallowDist;
-  const centerZ = WORLD_CONFIG.LAKE_CENTER.z + Math.sin(shallowAngle) * WORLD_CONFIG.LAKE_RADIUS_Z * shallowDist;
-  const depthOffset = -(0.14 + rng() * 0.24);
-  const orbitRadiusX = 2.4 + rng() * 3.8;
-  const orbitRadiusZ = 1.8 + rng() * 3.0;
-  const swimPhase = rng() * Math.PI * 2;
+  let centerX: number;
+  let centerZ: number;
+  let orbitRadiusX: number;
+  let orbitRadiusZ: number;
+  let depthOffset: number;
 
+  if (slotIndex < 6) {
+    // School 1: Underwater Drowned Pines zone (right around submerged pines x = 11..22, z = 2.5..8.5!) — unmistakable in `11_underwater_drowned_pines.jpg`!
+    const drownedHubs: Array<[number, number]> = [
+      [14.0, 6.6],
+      [17.6, 4.8],
+      [11.4, 4.4],
+      [20.6, 5.2],
+      [15.8, 3.6],
+      [13.2, 5.4],
+    ];
+    const hub = drownedHubs[slotIndex % drownedHubs.length];
+    centerX = hub[0] + (rng() - 0.5) * 1.2;
+    centerZ = hub[1] + (rng() - 0.5) * 1.0;
+    orbitRadiusX = 1.3 + rng() * 1.8;
+    orbitRadiusZ = 1.1 + rng() * 1.5;
+    depthOffset = -(0.78 + rng() * 0.58);
+  } else if (slotIndex < 12) {
+    // School 2: Southern & southwestern clear shallows (visible from shore in `03_lake_shore.jpg` & wading!)
+    const frac = (slotIndex - 6) / 5;
+    centerX = 8.5 + frac * 18.0 + (rng() - 0.5) * 2.5;
+    centerZ = 3.2 + Math.sin(frac * Math.PI) * 3.0 + (rng() - 0.5) * 1.6;
+    orbitRadiusX = 1.8 + rng() * 2.2;
+    orbitRadiusZ = 1.4 + rng() * 1.8;
+    depthOffset = -(0.30 + rng() * 0.46);
+  } else {
+    // School 3: Deep central & eastern drowned-pine basin (including submerged pine at 41.2, 2.4!)
+    const basinHubs: Array<[number, number]> = [
+      [40.5, 1.5],
+      [28.0, 2.5],
+      [22.0, -6.0],
+      [36.0, -12.0],
+    ];
+    const hub = basinHubs[(slotIndex - 12) % basinHubs.length];
+    centerX = hub[0] + (rng() - 0.5) * 3.0;
+    centerZ = hub[1] + (rng() - 0.5) * 2.5;
+    orbitRadiusX = 2.0 + rng() * 2.8;
+    orbitRadiusZ = 1.8 + rng() * 2.4;
+    depthOffset = -(0.58 + rng() * 0.82);
+  }
+
+  // Ensure center is genuinely inside navigable water (>= 0.45m deep)
+  if (terrain.getWaterDepth(centerX, centerZ) < 0.45) {
+    centerX = THREE.MathUtils.lerp(centerX, WORLD_CONFIG.LAKE_CENTER.x, 0.35);
+    centerZ = THREE.MathUtils.lerp(centerZ, WORLD_CONFIG.LAKE_CENTER.z, 0.35);
+  }
+
+  const swimPhase = rng() * Math.PI * 2;
   const x = centerX + Math.cos(swimPhase) * orbitRadiusX;
   const z = centerZ + Math.sin(swimPhase) * orbitRadiusZ;
-  const y = WORLD_CONFIG.LAKE_LEVEL + depthOffset;
+  const bedY = terrain.getHeight(x, z);
+  const clampedY = THREE.MathUtils.clamp(
+    WORLD_CONFIG.LAKE_LEVEL + depthOffset,
+    Math.min(WORLD_CONFIG.LAKE_LEVEL - 0.22, bedY + 0.28),
+    WORLD_CONFIG.LAKE_LEVEL - 0.20
+  );
 
   entity.x = x;
-  entity.y = y;
+  entity.y = clampedY;
   entity.z = z;
   entity.rotationY = -swimPhase;
 
   return {
     slotIndex,
-    bodyScale: 1.05 + rng() * 0.28,
+    bodyScale: 1.36 + rng() * 0.34,
     orbitRadiusX,
     orbitRadiusZ,
     centerX,
     centerZ,
     depthOffset,
-    swimSpeed: 0.48 + rng() * 0.40,
+    swimSpeed: 0.52 + rng() * 0.44,
     swimPhase,
-    nextRippleTimer: 3.0 + rng() * 5.5,
+    nextRippleTimer: 2.8 + rng() * 5.5,
     spookTimer: 0,
     deadFloatTimer: 0,
     isFloatingDead: false,
@@ -1922,18 +2030,32 @@ export function updateDeerRuntime(
     palette.coatUniforms.uDeerRimStrength.value = atmo.isNight ? 0.22 : 0.30;
   }
 
-  rig.root.visible = e.state !== 'harvested';
-  if (e.state === 'harvested') return;
+  rig.root.visible = !(e.harvested || e.state === 'harvested');
+  if (e.harvested || e.state === 'harvested') return;
 
   const emitSound = ctx?.onWildlifeSound;
-  const summitFallback: Vec3 = { x: -64, y: 34, z: -78 };
+  const summitFallback: Vec3 = { x: -57.6, y: 33.95, z: -73.9 };
 
   if (e.state === 'dead') {
+    // Persist corpse visibly on grass until player walks up & presses [E] (120s despawn safeguard if unharvested!)
+    rig.wasDead = true;
+    if (rig.corpseTimer <= 0) {
+      rig.corpseTimer = 120.0;
+    } else {
+      rig.corpseTimer -= dt;
+      if (rig.corpseTimer <= 0) {
+        e.harvested = true;
+        e.state = 'harvested';
+        rig.root.visible = false;
+        return;
+      }
+    }
+
     const gy = Math.max(MIN_DEER_GROUND_Y, terrain.getHeight(e.x, e.z));
+    // Keep downed deer corpse cleanly on dry grass bank (never drifting into deep water!)
     if (
       terrain.getWaterDepth(e.x, e.z) > 0.002 ||
-      terrain.getLakeSignedDistance(e.x, e.z) < MIN_DEER_LAKE_SDF ||
-      terrain.getLakeDistance(e.x, e.z) < MIN_DEER_LAKE_SDF ||
+      terrain.getLakeSignedDistance(e.x, e.z) < 1.45 ||
       gy < MIN_DEER_GROUND_Y
     ) {
       const safe = findNearestDryDeerSpot(terrain, e.x, e.z);
@@ -1943,21 +2065,41 @@ export function updateDeerRuntime(
     } else {
       e.y = gy;
     }
+
+    // Natural grounded side-rest collapse pose on alpine grass (no floating, no stiff 90-deg pole flip!)
+    rig.collapseProgress = Math.min(1.0, rig.collapseProgress + dt * 2.4);
     const norm = terrain.getNormal(e.x, e.z);
-    rig.root.position.set(e.x, e.y + 0.14 * rig.baseScale, e.z);
+    rig.root.visible = true;
+    rig.root.position.set(e.x, e.y + 0.02 * rig.baseScale, e.z);
     rig.root.rotation.y = e.rotationY;
-    rig.root.rotation.x = THREE.MathUtils.clamp(-norm.z * 0.40, -0.32, 0.32);
-    rig.root.rotation.z = THREE.MathUtils.clamp(norm.x * 0.40, -0.32, 0.32);
-    rig.deadRoll += (1.44 - rig.deadRoll) * Math.min(1, dt * 4.5);
+    rig.root.rotation.x = THREE.MathUtils.clamp(-norm.z * 0.42, -0.32, 0.32);
+    rig.root.rotation.z = THREE.MathUtils.clamp(norm.x * 0.42, -0.32, 0.32);
+
+    rig.deadRoll += (1.38 - rig.deadRoll) * Math.min(1, dt * 4.2);
     rig.bodyGroup.rotation.z = rig.deadRoll;
-    rig.bones[1].rotation.x += (0.28 - rig.bones[1].rotation.x) * Math.min(1, dt * 3.5);
+    // Rest flank cleanly ON the grass surface (exact vertical balance for rolled torso + gentle settle)
+    const rollLift = (1.0 - Math.cos(rig.deadRoll)) * 0.115 * rig.baseScale;
+    const settleBob = Math.sin(rig.collapseProgress * Math.PI) * 0.07 * rig.baseScale;
+    rig.root.position.y = e.y + (0.085 + rollLift) * rig.baseScale + settleBob;
+
+    // Relax neck, head & folded legs naturally on the meadow grass
+    const neckBone = rig.bones[1];
+    const headBone = rig.bones[2];
+    neckBone.rotation.x += (0.34 - neckBone.rotation.x) * Math.min(1, dt * 3.8);
+    neckBone.rotation.z += (-0.18 - neckBone.rotation.z) * Math.min(1, dt * 3.8);
+    headBone.rotation.x += (0.22 - headBone.rotation.x) * Math.min(1, dt * 3.8);
+    headBone.rotation.z += (0.14 - headBone.rotation.z) * Math.min(1, dt * 3.8);
     for (const leg of rig.legs) {
-      leg.upperBone.rotation.x += ((leg.isFront ? 0.35 : -0.35) - leg.upperBone.rotation.x) * Math.min(1, dt * 3.5);
-      leg.lowerBone.rotation.x += (0.45 - leg.lowerBone.rotation.x) * Math.min(1, dt * 3.5);
+      const targetUp = leg.isFront ? 0.48 : -0.32;
+      const targetLow = leg.isFront ? 0.65 : 0.42;
+      leg.upperBone.rotation.x += (targetUp - leg.upperBone.rotation.x) * Math.min(1, dt * 3.8);
+      leg.lowerBone.rotation.x += (targetLow - leg.lowerBone.rotation.x) * Math.min(1, dt * 3.8);
     }
     return;
   }
 
+  rig.wasDead = false;
+  rig.collapseProgress = 0;
   rig.deadRoll = 0;
   rig.bodyGroup.rotation.z = 0;
   rig.root.rotation.x = 0;
@@ -2379,23 +2521,62 @@ export function updateBirdRuntime(
   if (rig.startleSoundCooldown > 0) rig.startleSoundCooldown = Math.max(0, rig.startleSoundCooldown - dt);
   const emitSound = ctx?.onWildlifeSound;
 
-  if (e.state === 'harvested') return;
+  if (e.harvested || e.state === 'harvested') return;
 
   if (e.state === 'dead') {
-    const gy = terrain.getHeight(e.x, e.z) + 0.08;
-    if (e.y > gy + 0.02) {
-      e.y = Math.max(gy, e.y - 5.2 * dt);
+    rig.wasDead = true;
+    if (!rig.hasFallTarget) {
+      rig.hasFallTarget = true;
+      // If shot over Mirrorwater Tarn water, gently glide to nearest dry grassy bank so player can walk up & press [E]!
+      if (terrain.getWaterDepth(e.x, e.z) > 0.01 || terrain.getLakeSignedDistance(e.x, e.z) < 0.8) {
+        const safe = findNearestDryDeerSpot(terrain, e.x, e.z);
+        rig.fallTargetX = safe.x;
+        rig.fallTargetZ = safe.z;
+      } else {
+        rig.fallTargetX = e.x;
+        rig.fallTargetZ = e.z;
+      }
+    }
+
+    const targetGroundY = Math.max(
+      terrain.getHeight(rig.fallTargetX, rig.fallTargetZ),
+      terrain.getWaterDepth(rig.fallTargetX, rig.fallTargetZ) > 0.01 ? MIN_DEER_GROUND_Y : -50
+    ) + 0.08;
+
+    if (e.y > targetGroundY + 0.03) {
+      // Glide smoothly onto dry grass while tumbling gently down!
+      const glide = Math.min(1, dt * 3.4);
+      e.x += (rig.fallTargetX - e.x) * glide;
+      e.z += (rig.fallTargetZ - e.z) * glide;
+      e.y = Math.max(targetGroundY, e.y - 6.4 * dt);
       rig.tumbleRotZ += dt * 3.1;
-      rig.tumbleRotX += dt * 2.3;
-      rig.currentFlapAngle = Math.sin(elapsed * 16.0) * 0.32 - 0.2;
+      rig.tumbleRotX += dt * 2.2;
+      rig.currentFlapAngle = Math.sin(elapsed * 15.0) * 0.26 - 0.32;
     } else {
-      e.y = gy;
-      rig.tumbleRotX = 0.2;
-      rig.tumbleRotZ = 1.48;
-      rig.currentFlapAngle = -0.30;
+      // Settled visibly on the grass with folded wings until player presses [E] to harvest (120s despawn safeguard!)
+      e.x = rig.fallTargetX;
+      e.z = rig.fallTargetZ;
+      e.y = terrain.getHeight(e.x, e.z) + 0.08;
+      rig.tumbleRotX = 0.18;
+      rig.tumbleRotZ = 1.46;
+      rig.currentFlapAngle = -0.66;
+
+      if (rig.corpseTimer <= 0) {
+        rig.corpseTimer = 120.0;
+      } else {
+        rig.corpseTimer -= dt;
+        if (rig.corpseTimer <= 0) {
+          e.harvested = true;
+          e.state = 'harvested';
+        }
+      }
     }
     return;
   }
+
+  rig.wasDead = false;
+  rig.hasFallTarget = false;
+  rig.corpseTimer = 0;
 
   if (e.health < rig.lastHealth) {
     rig.lastHealth = e.health;
@@ -2505,7 +2686,7 @@ export function syncBirdInstanceMatrices(
   const flapArr = flock.wingFlapAttr.array as Float32Array;
   for (let i = 0; i < flock.count; i++) {
     const wr = runtimes[i];
-    if (!wr || !wr.bird || wr.entity.state === 'harvested') {
+    if (!wr || !wr.bird || wr.entity.harvested || wr.entity.state === 'harvested') {
       flock.bodyInstanced.setMatrixAt(i, _hiddenMat4);
       flock.wingsInstanced.setMatrixAt(i, _hiddenMat4);
       flapArr[i] = 0;
@@ -2514,7 +2695,7 @@ export function syncBirdInstanceMatrices(
     const e = wr.entity;
     const rig = wr.bird;
     _tmpPos.set(e.x, e.y, e.z);
-    _tmpScale.setScalar(rig.scale);
+    _tmpScale.setScalar(rig.scale * (e.state === 'dead' ? 1.15 : 1.0));
     if (e.state === 'dead') {
       _tmpEuler.set(rig.tumbleRotX, e.rotationY, rig.tumbleRotZ, 'YXZ');
     } else {
@@ -2595,16 +2776,16 @@ export function updateFishRuntime(
     return;
   }
 
-  // Living swimming trout
+  // Living swimming trout (strictly submerged below surface & above lakebed; lively around drowned pines!)
   const distP = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
-  const playerNearWater = distP < 4.8 && playerPos.y < WORLD_CONFIG.LAKE_LEVEL + 1.4;
-  if (playerNearWater) {
-    rig.spookTimer = 1.8;
+  const playerRightInWater = playerPos.y < WORLD_CONFIG.LAKE_LEVEL - 0.12 && distP < 3.1;
+  if (playerRightInWater) {
+    rig.spookTimer = 1.5;
   } else if (rig.spookTimer > 0) {
     rig.spookTimer = Math.max(0, rig.spookTimer - dt);
   }
 
-  const spookBoost = rig.spookTimer > 0 ? 3.1 : 1.0;
+  const spookBoost = rig.spookTimer > 0 ? 2.6 : 1.0;
   rig.swimPhase += dt * rig.swimSpeed * spookBoost;
 
   let nx = rig.centerX + Math.cos(rig.swimPhase) * rig.orbitRadiusX;
@@ -2613,17 +2794,17 @@ export function updateFishRuntime(
   if (rig.spookTimer > 0 && distP > 0.05) {
     const awayX = (e.x - playerPos.x) / distP;
     const awayZ = (e.z - playerPos.z) / distP;
-    const dartX = nx + awayX * dt * 3.8;
-    const dartZ = nz + awayZ * dt * 3.8;
-    if (terrain.getWaterDepth(dartX, dartZ) >= 0.24) {
+    const dartX = nx + awayX * dt * 2.6;
+    const dartZ = nz + awayZ * dt * 2.6;
+    if (terrain.getWaterDepth(dartX, dartZ) >= 0.30) {
       nx = dartX;
       nz = dartZ;
     }
   }
 
-  if (terrain.getWaterDepth(nx, nz) < 0.22) {
-    rig.centerX += (WORLD_CONFIG.LAKE_CENTER.x - rig.centerX) * dt * 1.6;
-    rig.centerZ += (WORLD_CONFIG.LAKE_CENTER.z - rig.centerZ) * dt * 1.6;
+  if (terrain.getWaterDepth(nx, nz) < 0.36) {
+    rig.centerX += (WORLD_CONFIG.LAKE_CENTER.x - rig.centerX) * dt * 1.4;
+    rig.centerZ += (WORLD_CONFIG.LAKE_CENTER.z - rig.centerZ) * dt * 1.4;
     nx = e.x;
     nz = e.z;
   }
@@ -2632,20 +2813,27 @@ export function updateFishRuntime(
   const vz = nz - e.z;
   e.x = nx;
   e.z = nz;
-  e.y = WORLD_CONFIG.LAKE_LEVEL + rig.depthOffset + Math.sin(elapsed * 2.2 + rig.swimPhase) * 0.05;
+  const bedY = terrain.getHeight(nx, nz);
+  const maxSwimY = WORLD_CONFIG.LAKE_LEVEL - 0.18;
+  const minSwimY = Math.min(maxSwimY, bedY + 0.26);
+  e.y = THREE.MathUtils.clamp(
+    WORLD_CONFIG.LAKE_LEVEL + rig.depthOffset + Math.sin(elapsed * 2.4 + rig.swimPhase) * 0.08,
+    minSwimY,
+    maxSwimY
+  );
   if (Math.hypot(vx, vz) > 0.0005) {
     e.rotationY = Math.atan2(vx, vz);
   }
   e.velocityX = vx / Math.max(dt, 0.001);
   e.velocityZ = vz / Math.max(dt, 0.001);
-  e.animPhase += dt * 9.2 * spookBoost;
+  e.animPhase += dt * 10.5 * spookBoost;
 
-  rig.tailWagAngle = Math.sin(e.animPhase * 1.9) * 0.92;
+  rig.tailWagAngle = Math.sin(e.animPhase * 2.0) * 0.98;
 
   rig.nextRippleTimer -= dt;
   if (rig.nextRippleTimer <= 0) {
     rig.nextRippleTimer = 6.5 + Math.random() * 8.5;
-    if (distP < 32) {
+    if (distP < 32 && e.y > WORLD_CONFIG.LAKE_LEVEL - 0.55) {
       onFishRipple({ x: e.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.02, z: e.z });
     }
   }
@@ -2668,7 +2856,7 @@ export function syncFishInstanceMatrices(
         break;
       }
     }
-    if (!active || !active.fish || active.entity.state === 'harvested') {
+    if (!active || !active.fish || active.entity.harvested || active.entity.state === 'harvested') {
       school.bodyInstanced.setMatrixAt(slot, _hiddenMat4);
       school.tailInstanced.setMatrixAt(slot, _hiddenMat4);
       wagArr[slot] = 0;

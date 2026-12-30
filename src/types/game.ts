@@ -323,6 +323,8 @@ export interface GameSnapshot {
   clothing?: Record<string, boolean>;
   colorGrade?: number;
   hasSaveData?: boolean;
+  saveSummary?: string;
+  summitBeaconLit?: boolean;
   vitals: SurvivalVitals;
   inventory: InventoryState;
   player: PlayerTransform;
@@ -391,7 +393,7 @@ export const DEFAULT_LANDMARKS: LandmarkInfo[] = [
     englishName: 'Mirrorwater Tarn',
     description: '冰川融水汇聚而成的高山湖泊，清澈见底，冷冽刺骨却蕴藏生机。',
     storyNote: '湖底横卧着数根数百年前倾倒的古松，游鱼在清澈的折射光斑间穿梭。',
-    position: { x: 8, y: 0.2, z: 14 },
+    position: { x: 4.5, y: 1.4, z: 16.5 },
     radius: 18,
     discovered: false,
   },
@@ -477,6 +479,7 @@ export interface IUICallbacks {
   onStartGame: () => void;
   onContinueSave?: () => void;
   onResumeGame: () => void;
+  onPauseGame?: () => void;
   onReturnToTitle?: () => void;
   onOpenCrafting: () => void;
   onCloseCrafting: () => void;

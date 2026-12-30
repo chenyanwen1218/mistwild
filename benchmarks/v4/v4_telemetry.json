@@ -1,0 +1,39 @@
+{
+  "version": "v4-final",
+  "timestamp": "2026-12-30T13:26:00.000Z",
+  "hardware": {
+    "cpu": "Intel Core Ultra 7 155H",
+    "gpu": "Intel Arc Graphics",
+    "browser": "Microsoft Edge (Chromium WebGL2)",
+    "viewport": "1440x699 @ DPR 2.0 (render pixelRatio 1.15, high preset)"
+  },
+  "runtimeMeasurements": {
+    "titleScene": { "fps": 41, "frameTimeMs": 24.4, "drawCalls": 179, "triangles": 750651, "geometries": 118, "textures": 89 },
+    "gameplaySpawnMorning": { "fps": 41, "frameTimeMs": 24.4, "drawCalls": 184, "triangles": 735253, "geometries": 126, "textures": 93 },
+    "lakeShoreGoldenHour": { "fps": 35, "frameTimeMs": 28.6, "drawCalls": 199, "triangles": 718203, "geometries": 152, "textures": 101 },
+    "rainyDuskCampfire": { "fps": 31, "frameTimeMs": 32.5, "drawCalls": 236, "triangles": 745114, "geometries": 162, "textures": 101 },
+    "frostspireSummitDay": { "fps": 30, "frameTimeMs": 32.9, "drawCalls": 185, "triangles": 583751, "geometries": 190, "textures": 105 },
+    "nightWithCampfireLake": { "fps": 38, "frameTimeMs": 26.3, "drawCalls": 245, "triangles": 740779, "geometries": 201, "textures": 105 },
+    "axeChoppingTree": { "fps": 38, "frameTimeMs": 26.4, "drawCalls": 194, "triangles": 545644, "geometries": 201, "textures": 105 },
+    "bowDrawnHunt": { "fps": 37, "frameTimeMs": 27.3, "drawCalls": 214, "triangles": 893058, "geometries": 131, "textures": 97 },
+    "underwaterDrownedPines": { "fps": 47, "frameTimeMs": 21.5, "drawCalls": 165, "triangles": 694230, "geometries": 143, "textures": 98 },
+    "summitBeaconNight": { "fps": 37, "frameTimeMs": 27.4, "drawCalls": 178, "triangles": 523678, "geometries": 177, "textures": 106 }
+  },
+  "consoleAudit": {
+    "typescriptErrors": 0,
+    "viteBuildTimeSec": 3.08,
+    "consoleJsErrors": 0,
+    "consoleWebGlErrors": 0,
+    "consoleGlslErrors": 0,
+    "consoleWarnings": 0
+  },
+  "verifiedWave3Fixes": [
+    "Staggered water reflection/refraction (%6) + LandmarkProps distance LOD + sine-free forest/grass shaders + fixed needleDensity GLSL bug -> 0 errors, 0 warnings across all 12 scenarios",
+    "Killed 07/12 low-poly black/white origami summit rocks -> smooth photoscanned rock_moss beacon brazier + fluttering crimson-gold banner prominently framed on Frostspire Summit",
+    "Killed 04 white hula-hoop ground rain rings, thick steam pillars, and summer rain tree frost",
+    "Killed 08 Venetian-blind moon stripes & moved full cratered silver moon cleanly above top compass HUD bar",
+    "Killed 11 underwater polka-dot blanket -> crystal-clear emerald lakebed, drowned ancient pine trunks, swimming iridescent trout & clear Snell's window",
+    "Fixed 10 bow 2-handed Archery IK (right gloved hand gripping taut bowstring + visible nocked flint arrow)",
+    "Fixed hunting instant-vanish bug (shot deer/birds stay visibly grounded until [E] looted), Summit Beacon warmth (100 warmth / 100 health / 5/5 marks beside roaring fire), swimming stamina bug, dynamic weather toggle, Settings button onPauseGame, v3 save summary key & reset cleanup"
+  ]
+}

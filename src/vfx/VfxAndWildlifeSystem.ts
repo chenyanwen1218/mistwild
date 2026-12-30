@@ -25,6 +25,7 @@ import {
   DeerSharedPalette,
   FishInstancedSchool,
   FishRig,
+  LIVING_FISH_COUNT,
   MAX_FISH_SLOTS,
   WildlifeRuntime,
   WildlifeUpdateContext,
@@ -91,7 +92,9 @@ export class VfxAndWildlifeSystem {
   private campfires = new Map<string, CampfireInstanceVisual>();
   private summitBeaconVisual: CampfireInstanceVisual | null = null;
   private summitBeaconLit = false;
-  private summitBeaconPos: Vec3 = { x: -64, y: 34.0, z: -78 };
+  private summitBeaconPos: Vec3 = { x: -57.6, y: 33.95, z: -73.9 };
+  private summitBeaconPosExplicit = false;
+  private summitSyncTimer = 0;
   private torchLit = false;
   private externalWildlifeSoundCallback:
     | ((sound: 'deer_step' | 'bird_startle', x: number, y: number, z: number, volume?: number) => void)
@@ -153,7 +156,11 @@ export class VfxAndWildlifeSystem {
     this.group.add(this.campfiresGroup, this.wildlifeGroup, this.reflectionHiddenGroup);
   }
 
-  public init(terrain: ITerrainSystem, assets: LoadedAssets): void {
+  public init(
+    terrain: ITerrainSystem,
+    assets: LoadedAssets,
+    landmarkProps?: { summitBeaconPos?: Vec3 } | null
+  ): void {
     this.terrain = terrain;
     this.assets = assets;
     this.clearAllSceneObjects();
@@ -170,11 +177,23 @@ export class VfxAndWildlifeSystem {
     this.summitBeaconLit = false;
     this.torchLit = false;
 
-    // Resolve exact Frostspire Summit Beacon brazier ground position (aligned with LandmarkProps stone brazier at -60.8, -77.4!)
+    // Resolve exact Frostspire Summit Beacon brazier ground position!
+    // Priority: explicit landmarkProps.summitBeaconPos -> moved DEFAULT_LANDMARKS position -> LandmarkProps brazier (-57.6, -73.9)
     const summitLm = DEFAULT_LANDMARKS.find((l) => l.id === 'frostspire_summit');
-    const sx = summitLm && Math.hypot(summitLm.position.x - -64, summitLm.position.z - -78) < 4.5 ? -60.8 : (summitLm ? summitLm.position.x : -60.8);
-    const sz = summitLm && Math.hypot(summitLm.position.x - -64, summitLm.position.z - -78) < 4.5 ? -77.4 : (summitLm ? summitLm.position.z : -77.4);
-    this.summitBeaconPos = { x: sx, y: terrain.getHeight(sx, sz), z: sz };
+    const lmMoved = summitLm && Math.hypot(summitLm.position.x - -64, summitLm.position.z - -78) > 0.45;
+    const lpPos = landmarkProps?.summitBeaconPos;
+    const bx = lpPos
+      ? lpPos.x
+      : lmMoved
+      ? summitLm.position.x
+      : -57.6;
+    const bz = lpPos
+      ? lpPos.z
+      : lmMoved
+      ? summitLm.position.z
+      : -73.9;
+    this.summitBeaconPosExplicit = Boolean(lpPos || lmMoved);
+    this.summitBeaconPos = { x: bx, y: terrain.getHeight(bx, bz), z: bz };
 
     this.smokeTex = assets.particles?.smoke || createSoftSmokeTexture();
     this.sparkTex = assets.particles?.spark || this.createFallbackSparkTexture();
@@ -189,6 +208,37 @@ export class VfxAndWildlifeSystem {
 
     this.spawnWildlifeEcosystem(terrain);
     this.initialWildlifeSnapshots = this.wildlife.map((w) => ({ ...w }));
+  }
+
+  public setSummitBeaconPos(pos: Vec3): void {
+    this.summitBeaconPosExplicit = true;
+    const x = pos.x;
+    const z = pos.z;
+    const y = this.terrain ? this.terrain.getHeight(x, z) : pos.y;
+    this.summitBeaconPos = { x, y, z };
+    if (this.summitBeaconVisual) {
+      this.summitBeaconVisual.group.position.set(x, y, z);
+    }
+  }
+
+  /**
+   * Auto-syncs Frostspire Summit Beacon coordinates from any sibling `LandmarkProps` object in the scene graph
+   * (so even without explicit GameEngine wiring, the 5m fire lands dead-center inside the repositioned stone brazier!).
+   */
+  private tryAutoSyncSummitFromScene(): void {
+    const parent = this.group.parent;
+    if (!parent) return;
+    for (let i = 0; i < parent.children.length; i++) {
+      const child = parent.children[i] as THREE.Object3D & { summitBeaconPos?: Vec3 };
+      const sp = child.summitBeaconPos;
+      if (sp && Number.isFinite(sp.x) && Number.isFinite(sp.z)) {
+        const distFromDefault = Math.hypot(sp.x - -64, sp.z - -78);
+        if (distFromDefault > 0.45 && Math.hypot(sp.x - this.summitBeaconPos.x, sp.z - this.summitBeaconPos.z) > 0.25) {
+          this.setSummitBeaconPos(sp);
+        }
+        break;
+      }
+    }
   }
 
   /**
@@ -291,8 +341,8 @@ export class VfxAndWildlifeSystem {
     if (this.summitBeaconLit && this.summitBeaconVisual) {
       const p = this.summitBeaconVisual.group.position;
       sources.push({
-        pos: { x: p.x, y: p.y + 2.6, z: p.z },
-        intensity: 2.4,
+        pos: { x: p.x, y: p.y + 2.35, z: p.z },
+        intensity: 1.15,
       });
     }
     return sources;
@@ -423,17 +473,18 @@ export class VfxAndWildlifeSystem {
     syncBirdInstanceMatrices(this.birdFlock, this.birdRuntimes);
 
     // -----------------------------------------------------------------------
-    // 3. EIGHT ALPINE LAKE TROUT + FLOATING DEAD FISH SLOTS — 2 INSTANCED MESHES (2 DC!)
+    // 3. SIXTEEN VISIBLE ALPINE LAKE TROUT + FLOATING DEAD FISH SLOTS — 2 INSTANCED MESHES (2 DC!)
+    // Includes dedicated deep drowned-pine underwater school + clear south-shore shallows school!
     // -----------------------------------------------------------------------
     this.fishSchool = createFishInstancedSchool(MAX_FISH_SLOTS);
     this.wildlifeGroup.add(this.fishSchool.bodyInstanced, this.fishSchool.tailInstanced);
 
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < LIVING_FISH_COUNT; i++) {
       const entity: WildlifeEntity = {
         id: `wildlife_fish_${i + 1}`,
         species: 'fish',
         x: WORLD_CONFIG.LAKE_CENTER.x,
-        y: WORLD_CONFIG.LAKE_LEVEL - 0.22,
+        y: WORLD_CONFIG.LAKE_LEVEL - 0.55,
         z: WORLD_CONFIG.LAKE_CENTER.z,
         rotationY: rng() * Math.PI * 2,
         state: 'wandering',
@@ -444,7 +495,7 @@ export class VfxAndWildlifeSystem {
         animPhase: rng() * Math.PI * 2,
         harvested: false,
       };
-      const rig = createLakeFishRig(entity, i, rng);
+      const rig = createLakeFishRig(entity, i, terrain, rng);
       const wr: WildlifeRuntime = { entity, fish: rig };
       this.wildlife.push(entity);
       this.wildlifeRuntimes.push(wr);
@@ -470,7 +521,8 @@ export class VfxAndWildlifeSystem {
       if (s.type !== 'campfire') continue;
       existingIds.add(s.id);
       const distToSummit = Math.hypot(s.x - sx, s.z - sz);
-      if (s.lit && s.fuel > 0 && distToSummit < 13.5) {
+      const distToCanonicalSummit = Math.hypot(s.x - -64, s.z - -78);
+      if (s.lit && s.fuel > 0 && (distToSummit < 13.5 || distToCanonicalSummit < 12.0)) {
         litCampfireNearSummit = true;
       }
       if (!this.campfires.has(s.id)) {
@@ -623,9 +675,9 @@ export class VfxAndWildlifeSystem {
       fz = THREE.MathUtils.lerp(fz, WORLD_CONFIG.LAKE_CENTER.z, 0.14);
     }
 
-    // Find a free fish slot in [8..MAX_FISH_SLOTS-1] (slots 0..7 belong to the 8 living trout!)
+    // Find a free fish slot in [LIVING_FISH_COUNT..MAX_FISH_SLOTS-1] (slots 0..LIVING_FISH_COUNT-1 belong to living trout!)
     let chosenSlot = -1;
-    for (let slot = 8; slot < MAX_FISH_SLOTS; slot++) {
+    for (let slot = LIVING_FISH_COUNT; slot < MAX_FISH_SLOTS; slot++) {
       const occupied = this.fishRuntimes.some(
         (r) => r.fish && r.fish.slotIndex === slot && !r.entity.harvested
       );
@@ -636,7 +688,9 @@ export class VfxAndWildlifeSystem {
     }
     if (chosenSlot === -1) {
       // Recycle oldest floating dead fish slot if all 4 are full
-      const oldest = this.fishRuntimes.find((r) => r.fish && r.fish.slotIndex >= 8 && r.entity.state === 'dead');
+      const oldest = this.fishRuntimes.find(
+        (r) => r.fish && r.fish.slotIndex >= LIVING_FISH_COUNT && r.entity.state === 'dead'
+      );
       if (oldest && oldest.fish) {
         chosenSlot = oldest.fish.slotIndex;
         oldest.entity.harvested = true;
@@ -705,6 +759,122 @@ export class VfxAndWildlifeSystem {
     return out;
   }
 
+  /**
+   * Returns all active, non-harvested deer solid colliders (living & downed corpses)
+   * so `PhysicsController.setWildlifeColliders()` prevents players from walking through deer!
+   */
+  public getWildlifeColliders(): Array<{
+    id: string;
+    species: 'deer';
+    x: number;
+    y: number;
+    z: number;
+    radius: number;
+    height: number;
+    state: WildlifeEntity['state'];
+    harvested: boolean;
+  }> {
+    const out: Array<{
+      id: string;
+      species: 'deer';
+      x: number;
+      y: number;
+      z: number;
+      radius: number;
+      height: number;
+      state: WildlifeEntity['state'];
+      harvested: boolean;
+    }> = [];
+    for (let i = 0; i < this.wildlifeRuntimes.length; i++) {
+      const wr = this.wildlifeRuntimes[i];
+      if (!wr.deer) continue;
+      const e = wr.entity;
+      if (e.harvested || e.state === 'harvested') continue;
+      const isDead = e.state === 'dead';
+      const sc = wr.deer.baseScale;
+      out.push({
+        id: e.id,
+        species: 'deer',
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        radius: (isDead ? 0.64 : 0.56) * sc,
+        height: (isDead ? 0.52 : 1.42) * sc,
+        state: e.state,
+        harvested: false,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Returns all currently downed, unharvested deer & bird corpses resting on the grass waiting for `[E]` loot!
+   */
+  public getHarvestableWildlife(): WildlifeEntity[] {
+    const out: WildlifeEntity[] = [];
+    for (let i = 0; i < this.wildlife.length; i++) {
+      const w = this.wildlife[i];
+      if ((w.species === 'deer' || w.species === 'bird') && w.state === 'dead' && !w.harvested) {
+        out.push(w);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Kills a deer, bird, or fish WITHOUT immediately hiding it!
+   * - Deer: collapses naturally onto its side on the grass & stays visibly present (`state = 'dead', harvested = false`) for 120s until player walks up & presses `[E]` to harvest!
+   * - Bird: glides down onto dry grass & stays visibly present (`state = 'dead', harvested = false`) for 120s until player presses `[E]`!
+   * - Fish: floats belly-up on Mirrorwater Tarn surface for 20s until player wades up & presses `[E]`!
+   */
+  public killWildlife(id: string): WildlifeEntity | null {
+    const entity = this.wildlife.find((w) => w.id === id);
+    if (!entity) return null;
+    const rt = this.wildlifeRuntimes.find((r) => r.entity.id === id);
+
+    if (entity.species === 'fish') {
+      return this.killFish(id);
+    }
+
+    entity.health = 0;
+    entity.state = 'dead';
+    entity.harvested = false;
+    entity.velocityX = 0;
+    entity.velocityZ = 0;
+
+    if (entity.species === 'deer' && rt?.deer) {
+      rt.deer.wasDead = true;
+      rt.deer.corpseTimer = 120.0;
+      rt.deer.collapseProgress = 0;
+      rt.deer.deadRoll = 0;
+      rt.deer.root.visible = true;
+      if (this.terrain) {
+        const gy = Math.max(0.48, this.terrain.getHeight(entity.x, entity.z));
+        if (this.terrain.getWaterDepth(entity.x, entity.z) > 0.002 || this.terrain.getLakeSignedDistance(entity.x, entity.z) < 1.45) {
+          const safe = findNearestDryDeerSpot(this.terrain, entity.x, entity.z);
+          entity.x = safe.x;
+          entity.z = safe.z;
+          entity.y = this.terrain.getHeight(safe.x, safe.z);
+        } else {
+          entity.y = gy;
+        }
+        rt.deer.root.position.set(entity.x, entity.y + 0.08 * rt.deer.baseScale, entity.z);
+      }
+    } else if (entity.species === 'bird' && rt?.bird) {
+      rt.bird.wasDead = true;
+      rt.bird.corpseTimer = 120.0;
+      rt.bird.hasFallTarget = false;
+      rt.bird.startleTimer = 0;
+    }
+    return entity;
+  }
+
+  /**
+   * Harvests (loots) a downed wildlife entity when the player walks up and presses `[E]`!
+   * CRITICAL FIX (R3 Reviewer B): If called on a STILL-LIVING deer, bird, or fish (e.g. an arrow kill path),
+   * DO NOT vanish it! Instead transition it to a visible dead corpse on the ground (or floating dead fish)
+   * so the player can genuinely walk up and press `[E]` to harvest it!
+   */
   public harvestWildlife(id: string): void {
     const entity = this.wildlife.find((w) => w.id === id);
     if (!entity) return;
@@ -720,25 +890,31 @@ export class VfxAndWildlifeSystem {
         rt.fish.deadFloatTimer = 0;
         if (this.fishSchool) syncFishInstanceMatrices(this.fishSchool, this.fishRuntimes);
       } else {
-        // Lake fish was shot directly via harvestWildlife(id)! Spawn water splash burst + floating belly-up dead fish for 20s!
-        const splashPos: Vec3 = { x: entity.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.035, z: entity.z };
-        entity.harvested = true;
-        entity.state = 'harvested';
-        if (rt?.fish) {
-          rt.fish.isFloatingDead = false;
-          rt.fish.deadFloatTimer = 0;
-        }
-        this.spawnFloatingDeadFish(splashPos);
+        // Living fish was shot via harvestWildlife(id)! Spawn water splash burst + floating belly-up dead fish for 20s!
+        this.killFish(id);
       }
       return;
     }
 
+    // CRITICAL CORPSE PERSISTENCE FIX:
+    // If animal is still alive (shot via legacy arrow-hit call), kill it cleanly onto the ground WITHOUT hiding it!
+    if (entity.state !== 'dead' && entity.health > 0) {
+      this.killWildlife(id);
+      return;
+    }
+
+    // Player walked up to the dead corpse and pressed [E] to harvest!
     entity.harvested = true;
     entity.state = 'harvested';
 
-    if (rt?.deer) rt.deer.root.visible = false;
+    if (rt?.deer) {
+      rt.deer.corpseTimer = 0;
+      rt.deer.root.visible = false;
+    }
     if (rt?.bird) {
-      if (entity.y > 1) this.weatherVfx?.spawnSmokeBurst({ x: entity.x, y: entity.y, z: entity.z });
+      rt.bird.corpseTimer = 0;
+      if (entity.y > 1.2) this.weatherVfx?.spawnSmokeBurst({ x: entity.x, y: entity.y, z: entity.z });
+      if (this.birdFlock) syncBirdInstanceMatrices(this.birdFlock, this.birdRuntimes);
     }
   }
 
@@ -759,18 +935,23 @@ export class VfxAndWildlifeSystem {
 
     if (options?.summitBeaconPos) {
       const rawSp = options.summitBeaconPos;
-      // Snap onto LandmarkProps stone brazier (-60.8, -77.4) when passed the canonical Frostspire Summit (-64, -78) coord!
-      const isDefaultSummit = Math.hypot(rawSp.x - -64, rawSp.z - -78) < 4.5;
-      const sp = isDefaultSummit ? { x: -60.8, y: rawSp.y, z: -77.4 } : rawSp;
-      if (Math.hypot(sp.x - this.summitBeaconPos.x, sp.z - this.summitBeaconPos.z) > 0.5) {
-        this.summitBeaconPos = {
-          x: sp.x,
-          y: this.terrain.getHeight(sp.x, sp.z),
-          z: sp.z,
-        };
-        if (this.summitBeaconVisual) {
-          this.summitBeaconVisual.group.position.set(this.summitBeaconPos.x, this.summitBeaconPos.y, this.summitBeaconPos.z);
+      // Trust exact custom summit brazier coordinates (e.g. -57.6, -73.9 or -62.8, -76.5) directly!
+      const isCanonicalDefault = Math.hypot(rawSp.x - -64, rawSp.z - -78) < 0.25;
+      if (!isCanonicalDefault) {
+        this.summitBeaconPosExplicit = true;
+        const sp = { x: rawSp.x, y: this.terrain.getHeight(rawSp.x, rawSp.z), z: rawSp.z };
+        if (Math.hypot(sp.x - this.summitBeaconPos.x, sp.z - this.summitBeaconPos.z) > 0.25) {
+          this.summitBeaconPos = { x: sp.x, y: sp.y, z: sp.z };
+          if (this.summitBeaconVisual) {
+            this.summitBeaconVisual.group.position.set(this.summitBeaconPos.x, this.summitBeaconPos.y, this.summitBeaconPos.z);
+          }
         }
+      }
+    } else if (!this.summitBeaconPosExplicit) {
+      this.summitSyncTimer -= dt;
+      if (this.summitSyncTimer <= 0) {
+        this.summitSyncTimer = 0.5;
+        this.tryAutoSyncSummitFromScene();
       }
     }
 
@@ -844,6 +1025,14 @@ export class VfxAndWildlifeSystem {
     for (let i = 0; i < this.wildlifeRuntimes.length; i++) {
       const wr = this.wildlifeRuntimes[i];
       if (wr.deer) {
+        // Auto-detect external arrow kill (w.state = 'dead' or health <= 0) -> persist visibly on grass waiting for [E]!
+        if (!wr.entity.harvested) {
+          if ((wr.entity.state === 'dead' || wr.entity.health <= 0) && !wr.deer.wasDead) {
+            this.killWildlife(wr.entity.id);
+          } else if (wr.entity.harvested && wr.entity.state !== 'harvested') {
+            wr.entity.state = 'harvested';
+          }
+        }
         updateDeerRuntime(
           wr,
           dt,
@@ -857,6 +1046,14 @@ export class VfxAndWildlifeSystem {
           this.deerPalette
         );
       } else if (wr.bird) {
+        // Auto-detect external arrow kill -> bird glides onto grass & persists visibly waiting for [E]!
+        if (!wr.entity.harvested) {
+          if ((wr.entity.state === 'dead' || wr.entity.health <= 0) && !wr.bird.wasDead) {
+            this.killWildlife(wr.entity.id);
+          } else if (wr.entity.harvested && wr.entity.state !== 'harvested') {
+            wr.entity.state = 'harvested';
+          }
+        }
         updateBirdRuntime(wr, dt, elapsed, atmo, playerPos, this.terrain, ctx);
       } else if (wr.fish) {
         // Auto-detect external transition of living fish to 'dead' -> trigger splash + 20s belly-up float!
@@ -867,23 +1064,40 @@ export class VfxAndWildlifeSystem {
       }
     }
 
-    // Sync instanced contact shadows for all 6 deer (1 DC total!)
+    // Sync instanced contact shadows for all 6 deer (1 DC total!) — slope-aligned & anchored cleanly to meadow grass!
     if (this.deerContactShadows) {
       const cs = this.deerContactShadows;
+      const csMat = cs.mesh.material as THREE.MeshBasicMaterial;
+      const isOvercastOrNight = atmo.isNight || atmo.rainIntensity > 0.25 || atmo.cloudCover > 0.72;
+      csMat.opacity = atmo.isNight ? 0.46 : isOvercastOrNight ? 0.56 : 0.68;
+
       let shadowIdx = 0;
       for (let i = 0; i < this.wildlifeRuntimes.length && shadowIdx < cs.count; i++) {
         const wr = this.wildlifeRuntimes[i];
         if (!wr.deer) continue;
         const e = wr.entity;
         const rig = wr.deer;
-        if (e.state === 'dead' || e.state === 'harvested' || !rig.root.visible) {
+        if (e.state === 'harvested' || e.harvested || !rig.root.visible) {
           cs.dummy.position.set(0, -100, 0);
+          cs.dummy.rotation.set(0, 0, 0);
           cs.dummy.scale.setScalar(0.001);
         } else {
           const gy = this.terrain.getHeight(e.x, e.z);
-          cs.dummy.position.set(e.x, gy + 0.042, e.z);
-          cs.dummy.rotation.set(0, e.rotationY, 0);
-          cs.dummy.scale.set(rig.baseScale, 1, rig.baseScale);
+          const fwdX = Math.sin(e.rotationY) * 0.56;
+          const fwdZ = Math.cos(e.rotationY) * 0.56;
+          const hFront = this.terrain.getHeight(e.x + fwdX, e.z + fwdZ);
+          const hBack = this.terrain.getHeight(e.x - fwdX, e.z - fwdZ);
+          const leftX = Math.cos(e.rotationY) * 0.42;
+          const leftZ = -Math.sin(e.rotationY) * 0.42;
+          const hLeft = this.terrain.getHeight(e.x - leftX, e.z - leftZ);
+          const hRight = this.terrain.getHeight(e.x + leftX, e.z + leftZ);
+          const pitch = THREE.MathUtils.clamp((hBack - hFront) * 0.48, -0.28, 0.28);
+          const roll = THREE.MathUtils.clamp((hRight - hLeft) * 0.48, -0.28, 0.28);
+          const deadScaleX = e.state === 'dead' ? 1.32 : 1.0;
+          const deadScaleZ = e.state === 'dead' ? 1.18 : 1.0;
+          cs.dummy.position.set(e.x, gy + 0.058, e.z);
+          cs.dummy.rotation.set(pitch, e.rotationY, roll, 'YXZ');
+          cs.dummy.scale.set(rig.baseScale * deadScaleX, 1, rig.baseScale * deadScaleZ);
         }
         cs.dummy.updateMatrix();
         cs.mesh.setMatrixAt(shadowIdx++, cs.dummy.matrix);
@@ -963,11 +1177,11 @@ export class VfxAndWildlifeSystem {
     this.setHiddenInReflection(false);
     this.weatherVfx?.clearAll();
 
-    // Remove any spawned floating dead fish beyond the initial 8 trout
-    this.fishRuntimes = this.fishRuntimes.filter((r) => r.fish && r.fish.slotIndex < 8);
+    // Remove any spawned floating dead fish beyond the initial living trout count
+    this.fishRuntimes = this.fishRuntimes.filter((r) => r.fish && r.fish.slotIndex < LIVING_FISH_COUNT);
     this.wildlife = this.wildlife.filter((w) => !w.id.startsWith('wildlife_fish_float_'));
 
-    // Restore all 6 deer, 9 birds, and 8 trout to pristine dry-land / soaring / swimming starting state!
+    // Restore all 6 deer, 9 birds, and 16 trout to pristine dry-land / soaring / swimming starting state!
     for (let i = 0; i < this.wildlife.length; i++) {
       const snap = this.initialWildlifeSnapshots[i];
       if (snap) {
@@ -983,6 +1197,9 @@ export class VfxAndWildlifeSystem {
             wr.deer.root.rotation.set(0, snap.rotationY, 0);
             wr.deer.bodyGroup.rotation.set(0, 0, 0);
             wr.deer.deadRoll = 0;
+            wr.deer.corpseTimer = 0;
+            wr.deer.wasDead = false;
+            wr.deer.collapseProgress = 0;
             wr.deer.bones[0].position.y = 0;
             wr.deer.bones[0].rotation.set(0, 0, 0);
             wr.deer.bones[1].rotation.set(0, 0, 0);
@@ -1003,6 +1220,11 @@ export class VfxAndWildlifeSystem {
             wr.bird.orbitAltitude = wr.bird.baseAltitude;
             wr.bird.tumbleRotX = 0;
             wr.bird.tumbleRotZ = 0;
+            wr.bird.currentFlapAngle = 0.15;
+            wr.bird.bankAngle = 0;
+            wr.bird.corpseTimer = 0;
+            wr.bird.wasDead = false;
+            wr.bird.hasFallTarget = false;
           } else if (wr.entity.species === 'fish' && wr.fish) {
             wr.entity.state = 'wandering';
             wr.entity.x = snap.x;

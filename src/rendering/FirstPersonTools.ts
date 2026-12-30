@@ -164,7 +164,7 @@ function createProceduralTexture(
   return tex;
 }
 
-// Rich dark oiled saddle-leather fallback texture (readable grain, never dark mud!)
+// Rich dark oiled saddle-leather fallback texture (deep pebbled grain & crease contrast, never flat!)
 function createDarkSaddleLeatherFallback(): THREE.CanvasTexture {
   const size = 256;
   let seed = 6137;
@@ -175,15 +175,28 @@ function createDarkSaddleLeatherFallback(): THREE.CanvasTexture {
   return createProceduralTexture(
     size,
     (ctx) => {
-      ctx.fillStyle = '#876247';
+      ctx.fillStyle = '#7a543b';
       ctx.fillRect(0, 0, size, size);
-      for (let i = 0; i < 820; i++) {
+      for (let i = 0; i < 1150; i++) {
         const x = rand() * size;
         const y = rand() * size;
-        const r = 1.4 + rand() * 4.0;
+        const r = 1.2 + rand() * 3.8;
         ctx.fillStyle =
-          rand() > 0.5 ? 'rgba(92,62,42,0.28)' : 'rgba(182,138,102,0.22)';
+          rand() > 0.48 ? 'rgba(64,40,26,0.34)' : 'rgba(186,142,104,0.26)';
         ctx.fillRect(x, y, r, r);
+      }
+      // Subtle worn leather grain creases & scuff lines
+      for (let i = 0; i < 65; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const len = 6 + rand() * 18;
+        const ang = rand() * Math.PI;
+        ctx.strokeStyle = rand() > 0.5 ? 'rgba(52,32,20,0.32)' : 'rgba(198,156,118,0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+        ctx.stroke();
       }
     },
     true
@@ -249,21 +262,39 @@ function createWeatheredSkinTextures(): {
   return { albedo, bump };
 }
 
-// Rugged alpine expedition dark waxed wool / ribbed knit fallback
-function createAlpineClothFallback(baseHex: string, weaveHex: string): THREE.CanvasTexture {
+// Rugged alpine expedition dark waxed wool / high-contrast ribbed knit fallback
+function createAlpineClothFallback(
+  baseHex: string,
+  weaveHex: string,
+  ribbedKnit = false
+): THREE.CanvasTexture {
   const size = 256;
   return createProceduralTexture(
     size,
     (ctx) => {
       ctx.fillStyle = baseHex;
       ctx.fillRect(0, 0, size, size);
-      for (let y = 0; y < size; y += 4) {
-        ctx.fillStyle = y % 8 === 0 ? weaveHex : 'rgba(255,255,255,0.05)';
-        ctx.fillRect(0, y, size, 2);
-      }
-      for (let x = 0; x < size; x += 4) {
-        ctx.fillStyle = x % 8 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(28,26,22,0.14)';
-        ctx.fillRect(x, 0, 2, size);
+      if (ribbedKnit) {
+        // High-contrast alpine ribbed knit wales for crisp close-up wool cuffs
+        for (let x = 0; x < size; x += 6) {
+          ctx.fillStyle = 'rgba(28,22,16,0.28)';
+          ctx.fillRect(x, 0, 2, size);
+          ctx.fillStyle = 'rgba(255,246,230,0.14)';
+          ctx.fillRect(x + 2, 0, 2, size);
+        }
+        for (let y = 0; y < size; y += 5) {
+          ctx.fillStyle = y % 10 === 0 ? weaveHex : 'rgba(32,26,20,0.16)';
+          ctx.fillRect(0, y, size, 2);
+        }
+      } else {
+        for (let y = 0; y < size; y += 4) {
+          ctx.fillStyle = y % 8 === 0 ? weaveHex : 'rgba(255,255,255,0.06)';
+          ctx.fillRect(0, y, size, 2);
+        }
+        for (let x = 0; x < size; x += 4) {
+          ctx.fillStyle = x % 8 === 0 ? 'rgba(255,255,255,0.07)' : 'rgba(22,20,18,0.22)';
+          ctx.fillRect(x, 0, 2, size);
+        }
       }
     },
     true
@@ -486,38 +517,68 @@ function buildMergedHandGeometries(
   tipsGeo: THREE.BufferGeometry;
 } {
   const colSleeve = new THREE.Color(1.0, 1.0, 1.0);
-  const colWool = new THREE.Color(1.0, 0.98, 0.94);
-  const colLeatherPalm = new THREE.Color(1.05, 0.96, 0.88);
-  const colLeatherGuard = new THREE.Color(0.84, 0.74, 0.64);
-  const colLeatherFinger = new THREE.Color(0.96, 0.88, 0.78);
-  const colStitch = new THREE.Color(1.95, 1.82, 1.62);
-  const colBuckle = new THREE.Color(1.30, 1.15, 1.00);
+  const colWool = new THREE.Color(1.02, 0.98, 0.92);
+  const colWoolRibDark = new THREE.Color(0.66, 0.61, 0.54);
+  const colCuffStitch = new THREE.Color(1.85, 1.68, 1.42);
+  const colLeatherPalm = new THREE.Color(1.06, 0.94, 0.82);
+  const colLeatherGuard = new THREE.Color(0.76, 0.65, 0.54);
+  const colLeatherFinger = new THREE.Color(0.94, 0.84, 0.72);
+  const colSeamGroove = new THREE.Color(0.42, 0.34, 0.28);
+  const colStitch = new THREE.Color(2.35, 2.04, 1.62);
+  const colBuckle = new THREE.Color(1.38, 1.20, 1.02);
 
-  // 1. Dark waxed wool alpine coat sleeve with integrated turned-back cuff (1 seamless DC — ZERO z-fighting!)
+  // 1. Dark waxed wool alpine coat sleeve with integrated turned-back cuff + double-stitched hem piping (1 DC)
   const sleevePieces: MergePieceSpec[] = [
     { geometry: createSculptedSleeveGeometry(dir), color: colSleeve },
+    // Double-stitched turned-back coat cuff hem piping where sleeve meets wool cuff
+    {
+      geometry: ensureUv1(new THREE.TorusGeometry(0.052, 0.0032, 4, 14)),
+      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.048, 0, 0, 0, 1.08, 0.94, 1.0),
+      color: colCuffStitch,
+    },
+    {
+      geometry: ensureUv1(new THREE.TorusGeometry(0.054, 0.0026, 4, 14)),
+      matrix: makeTransformMatrix(dir * 0.002, -0.001, 0.058, 0, 0, 0, 1.09, 0.95, 1.0),
+      color: new THREE.Color(0.58, 0.62, 0.58),
+    },
   ];
   const sleeveGeo = mergeTransformedGeometries(sleevePieces, true);
   for (const p of sleevePieces) p.geometry.dispose();
 
-  // 2. Ribbed oatmeal wool inner storm cuff emerging cleanly from inside the turned-back coat cuff (1 DC!)
+  // 2. High-contrast ribbed oatmeal wool inner storm cuff with deep knit grooves & rolled piping (1 DC!)
   const woolCuffPieces: MergePieceSpec[] = [
     {
-      geometry: ensureUv1(new THREE.CylinderGeometry(0.041, 0.045, 0.052, 12)),
-      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.018, Math.PI * 0.5, 0, 0),
+      geometry: ensureUv1(new THREE.CylinderGeometry(0.041, 0.045, 0.054, 14)),
+      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.017, Math.PI * 0.5, 0, 0),
       color: colWool,
     },
-    // Soft rolled knit edge collar right where the wool cuff meets the leather glove wrist
+    // Recessed dark rib shadow collars for unmistakable close-up wool knit depth
     {
-      geometry: ensureUv1(new THREE.TorusGeometry(0.040, 0.0048, 5, 12)),
-      matrix: makeTransformMatrix(0, 0.001, -0.006, 0, 0, 0, 1.05, 0.92, 1.0),
-      color: new THREE.Color(0.90, 0.85, 0.77),
+      geometry: ensureUv1(new THREE.TorusGeometry(0.0432, 0.0028, 4, 14)),
+      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.012, 0, 0, 0, 1.04, 0.92, 1.0),
+      color: colWoolRibDark,
+    },
+    {
+      geometry: ensureUv1(new THREE.TorusGeometry(0.0448, 0.0028, 4, 14)),
+      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.028, 0, 0, 0, 1.04, 0.92, 1.0),
+      color: colWoolRibDark,
+    },
+    // Crisp braided oatmeal knit edge collar right where the wool cuff meets the leather glove wrist
+    {
+      geometry: ensureUv1(new THREE.TorusGeometry(0.040, 0.0052, 6, 14)),
+      matrix: makeTransformMatrix(0, 0.001, -0.007, 0, 0, 0, 1.05, 0.92, 1.0),
+      color: new THREE.Color(1.12, 1.05, 0.94),
+    },
+    {
+      geometry: ensureUv1(new THREE.TorusGeometry(0.0415, 0.0042, 5, 14)),
+      matrix: makeTransformMatrix(dir * 0.001, 0.0, 0.040, 0, 0, 0, 1.04, 0.92, 1.0),
+      color: new THREE.Color(0.94, 0.88, 0.78),
     },
   ];
   const woolCuffGeo = mergeTransformedGeometries(woolCuffPieces, true);
   for (const p of woolCuffPieces) p.geometry.dispose();
 
-  // 3. Stitched dark saddle-leather palm + dorsal knuckle guard + wrist gauntlet + buckle + sleek curled fingers (1 merged DC)
+  // 3. Stitched dark saddle-leather palm + dorsal knuckle guard + wrist gauntlet + crisp waxed stitching + fingers (1 merged DC)
   const glovePieces: MergePieceSpec[] = [];
   const tipPieces: MergePieceSpec[] = [];
 
@@ -529,12 +590,12 @@ function buildMergedHandGeometries(
 
   // Smooth tapered leather wrist gauntlet emerging seamlessly out of the ribbed oatmeal cuff
   glovePieces.push({
-    geometry: ensureUv1(new THREE.CylinderGeometry(0.033, 0.039, 0.026, 10)),
+    geometry: ensureUv1(new THREE.CylinderGeometry(0.033, 0.039, 0.028, 12)),
     matrix: makeTransformMatrix(0, -0.001, 0.004, Math.PI * 0.5, 0, 0),
     color: colLeatherGuard,
   });
   glovePieces.push({
-    geometry: ensureUv1(new THREE.TorusGeometry(0.036, 0.0028, 4, 8)),
+    geometry: ensureUv1(new THREE.TorusGeometry(0.0365, 0.0030, 5, 10)),
     matrix: makeTransformMatrix(dir * 0.035, 0.004, 0.004, 0, Math.PI * 0.5, 0, 1.25, 0.9, 0.72),
     color: colBuckle,
   });
@@ -546,19 +607,32 @@ function buildMergedHandGeometries(
     const sx = gPos.getX(i);
     const sy = gPos.getY(i);
     const sz = gPos.getZ(i);
-    const dome = Math.max(0, sy) * 0.0085;
-    gPos.setXYZ(i, sx * 0.035, dome, -0.040 + sz * 0.032);
+    const dome = Math.max(0, sy) * 0.0090;
+    gPos.setXYZ(i, sx * 0.0355, dome, -0.040 + sz * 0.032);
   }
   gPos.needsUpdate = true;
   guardGeo.computeVertexNormals();
   ensureUv1(guardGeo);
   glovePieces.push({ geometry: guardGeo, color: colLeatherGuard });
 
-  // Waxed saddle stitching along dorsal glove seam
-  for (let i = 0; i < 5; i++) {
+  // Recessed dark leather seam groove + crisp bright waxed linen saddle stitching along dorsal glove & wrist!
+  glovePieces.push({
+    geometry: ensureUv1(new THREE.BoxGeometry(0.052, 0.0024, 0.0044)),
+    matrix: makeTransformMatrix(0, 0.0220, -0.064),
+    color: colSeamGroove,
+  });
+  for (let i = 0; i < 6; i++) {
     glovePieces.push({
-      geometry: new THREE.CapsuleGeometry(0.0016, 0.005, 1, 4),
-      matrix: makeTransformMatrix(-0.022 + i * 0.011, 0.0225, -0.064, Math.PI * 0.5, 0, 0),
+      geometry: ensureUv1(new THREE.CapsuleGeometry(0.0018, 0.0052, 1, 5)),
+      matrix: makeTransformMatrix(-0.024 + i * 0.0096, 0.0236, -0.064, Math.PI * 0.5, 0, 0),
+      color: colStitch,
+    });
+  }
+  for (let i = 0; i < 5; i++) {
+    const ang = (-0.45 + i * 0.225) * Math.PI;
+    glovePieces.push({
+      geometry: ensureUv1(new THREE.CapsuleGeometry(0.0014, 0.0042, 1, 4)),
+      matrix: makeTransformMatrix(Math.cos(ang) * 0.036, Math.sin(ang) * 0.032 + 0.002, 0.011, 0, 0, ang),
       color: colStitch,
     });
   }
@@ -647,6 +721,228 @@ function buildMergedHandGeometries(
   for (const p of tipPieces) p.geometry.dispose();
 
   return { sleeveGeo, woolCuffGeo, gloveGeo, tipsGeo };
+}
+
+/**
+ * Builds visible worn first-person clothing cuff overlays for each arm (1 merged DC each, hidden when unworn!):
+ * - furBracerGeo: plush winter fur-trimmed rawhide leather bracer (fur_wrap — 皮草护腕)
+ * - deerCloakGeo: warm buckskin suede cuff + creamy deerhide shearling collar + buckskin fringe (deer_cloak — 鹿皮披肩)
+ * - ponchoCuffGeo: flared waxed dark-green oilskin storm cuff drape (alpine_poncho — 防雨斗篷)
+ * Layered cleanly along Z with guaranteed radial clearance so all 3 garments combine with ZERO z-fighting!
+ */
+function buildWornClothingCuffGeometries(dir: number): {
+  furBracerGeo: THREE.BufferGeometry;
+  deerCloakGeo: THREE.BufferGeometry;
+  ponchoCuffGeo: THREE.BufferGeometry;
+} {
+  const buildCuffTube = (
+    zStart: number,
+    zEnd: number,
+    rStart: number,
+    rEnd: number,
+    segsZ = 6,
+    segsR = 14,
+    flareProfile?: (t: number) => number
+  ): THREE.BufferGeometry => {
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    for (let iy = 0; iy <= segsZ; iy++) {
+      const t = iy / segsZ;
+      const z = THREE.MathUtils.lerp(zStart, zEnd, t);
+      const baseR = THREE.MathUtils.lerp(rStart, rEnd, flareProfile ? flareProfile(t) : t);
+      for (let ix = 0; ix <= segsR; ix++) {
+        const u = ix / segsR;
+        const ang = u * Math.PI * 2;
+        const px = dir * (0.002 + t * 0.012) + Math.cos(ang) * baseR * 1.07;
+        const py = -0.002 - t * 0.010 + Math.sin(ang) * baseR * 0.94;
+        positions.push(px, py, z);
+        uvs.push(u * 2.2, t * 2.0);
+      }
+    }
+    const stride = segsR + 1;
+    for (let iy = 0; iy < segsZ; iy++) {
+      for (let ix = 0; ix < segsR; ix++) {
+        const a = iy * stride + ix;
+        const b = a + 1;
+        const c = (iy + 1) * stride + ix;
+        const d = c + 1;
+        indices.push(a, c, b);
+        indices.push(b, c, d);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    ensureUv1(geo);
+    return geo;
+  };
+
+  // 1. FUR-WRAPPED LEATHER BRACER (fur_wrap — 皮草护腕): plush scalloped alpine fur collar + cross-laced hide bracer!
+  const furPieces: MergePieceSpec[] = [];
+  const colHideBracer = new THREE.Color(0.64, 0.45, 0.30);
+  const colHideEdge = new THREE.Color(0.44, 0.30, 0.20);
+  const colCord = new THREE.Color(1.45, 1.22, 0.92);
+  const colHorn = new THREE.Color(1.65, 1.42, 1.12);
+  const furTones = [
+    new THREE.Color(0.42, 0.30, 0.21), // deep sable root
+    new THREE.Color(0.76, 0.58, 0.40), // warm russet-brown fur
+    new THREE.Color(1.22, 1.06, 0.86), // cream-frosted fur tip
+  ];
+
+  // Tapered stitched rawhide bracer body sitting cleanly around wrist-to-cuff (z in [+0.014, +0.092])
+  furPieces.push({
+    geometry: buildCuffTube(0.012, 0.094, 0.046, 0.058),
+    color: colHideBracer,
+  });
+  // Reinforced bracer leather edge binding rings
+  furPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.047, 0.0042, 5, 14)),
+    matrix: makeTransformMatrix(0, 0, 0.016, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colHideEdge,
+  });
+  furPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.057, 0.0044, 5, 14)),
+    matrix: makeTransformMatrix(dir * 0.006, -0.005, 0.088, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colHideEdge,
+  });
+
+  // Plush two-tier alpine fur collar around the wrist junction (14 sculpted organic fur tufts!)
+  for (let ring = 0; ring < 2; ring++) {
+    const count = ring === 0 ? 10 : 8;
+    const zBase = ring === 0 ? 0.024 : 0.048;
+    const rBase = ring === 0 ? 0.048 : 0.053;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + ring * 0.32;
+      const rx = dir * 0.002 + Math.cos(ang) * rBase * 1.08;
+      const ry = -0.002 + Math.sin(ang) * rBase * 0.94;
+      const jitter = Math.sin(i * 2.7 + ring * 1.9) * 0.0045;
+      const tuftScale = 0.85 + 0.25 * Math.cos(i * 3.1 + ring);
+      furPieces.push({
+        geometry: ensureUv1(new THREE.SphereGeometry(0.0145 * tuftScale, 6, 5)),
+        matrix: makeTransformMatrix(
+          rx,
+          ry,
+          zBase + jitter,
+          Math.sin(ang) * 0.25,
+          0,
+          -Math.cos(ang) * 0.25,
+          1.05,
+          0.92,
+          1.48
+        ),
+        color: furTones[(i + ring) % furTones.length],
+      });
+    }
+  }
+
+  // Criss-cross rawhide lacing cords & carved horn clasp toggle on outer dorsal forearm
+  for (let s = 0; s < 3; s++) {
+    const lz = 0.024 + s * 0.022;
+    furPieces.push({
+      geometry: ensureUv1(new THREE.CapsuleGeometry(0.0024, 0.032, 2, 5)),
+      matrix: makeTransformMatrix(dir * 0.020, 0.049, lz, 0.25, dir * 0.55, dir * 0.72),
+      color: colCord,
+    });
+    furPieces.push({
+      geometry: ensureUv1(new THREE.CapsuleGeometry(0.0024, 0.032, 2, 5)),
+      matrix: makeTransformMatrix(dir * 0.022, 0.048, lz, -0.25, -dir * 0.55, -dir * 0.72),
+      color: colCord,
+    });
+  }
+  furPieces.push({
+    geometry: ensureUv1(new THREE.CapsuleGeometry(0.0052, 0.022, 2, 6)),
+    matrix: makeTransformMatrix(dir * 0.032, 0.052, 0.056, Math.PI * 0.5, 0, dir * 0.2),
+    color: colHorn,
+  });
+
+  // 2. WARM DEERHIDE CLOAK / SUEDE CUFF (deer_cloak — 鹿皮披肩): golden-tan buckskin cuff + cream shearling + fringe!
+  const deerPieces: MergePieceSpec[] = [];
+  const colBuckskin = new THREE.Color(0.94, 0.72, 0.46);
+  const colSuedeTrim = new THREE.Color(0.62, 0.44, 0.28);
+  const colShearlingCream = new THREE.Color(1.48, 1.34, 1.12);
+  const colShearlingFawn = new THREE.Color(1.08, 0.88, 0.66);
+
+  deerPieces.push({
+    geometry: buildCuffTube(0.034, 0.128, 0.053, 0.066),
+    color: colBuckskin,
+  });
+  // Stitched buckskin hem trim rings
+  deerPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.055, 0.0045, 5, 14)),
+    matrix: makeTransformMatrix(dir * 0.002, -0.002, 0.036, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colSuedeTrim,
+  });
+  deerPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.064, 0.0048, 5, 14)),
+    matrix: makeTransformMatrix(dir * 0.010, -0.009, 0.120, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colSuedeTrim,
+  });
+  // Creamy deerhide shearling wool lining ring peeking warmly around cuff lip
+  for (let i = 0; i < 10; i++) {
+    const ang = (i / 10) * Math.PI * 2;
+    const rx = dir * 0.002 + Math.cos(ang) * 0.054 * 1.08;
+    const ry = -0.002 + Math.sin(ang) * 0.054 * 0.94;
+    deerPieces.push({
+      geometry: ensureUv1(new THREE.SphereGeometry(0.0135, 6, 5)),
+      matrix: makeTransformMatrix(rx, ry, 0.044 + Math.sin(i * 2.3) * 0.003, 0, 0, 0, 1.1, 0.95, 1.35),
+      color: i % 2 === 0 ? colShearlingCream : colShearlingFawn,
+    });
+  }
+  // Hand-cut buckskin suede fringe tassels hanging along outer forearm edge
+  for (let f = 0; f < 5; f++) {
+    const fz = 0.068 + f * 0.012;
+    const fr = 0.060 + f * 0.0018;
+    deerPieces.push({
+      geometry: ensureUv1(new THREE.BoxGeometry(0.0042, 0.028, 0.0058)),
+      matrix: makeTransformMatrix(dir * (fr + 0.004), -0.012, fz, 0.08 * (f - 2), 0, -dir * 0.24),
+      color: f % 2 === 0 ? colBuckskin : colSuedeTrim,
+    });
+  }
+
+  // 3. WAXED DARK-GREEN ALPINE PONCHO CUFF (alpine_poncho — 防雨斗篷): flared waxed oilskin storm bell & brass snap!
+  const ponchoPieces: MergePieceSpec[] = [];
+  const colOilskin = new THREE.Color(0.30, 0.50, 0.36);
+  const colOilskinHem = new THREE.Color(0.18, 0.30, 0.22);
+  const colBrassSnap = new THREE.Color(1.45, 1.20, 0.72);
+
+  ponchoPieces.push({
+    geometry: buildCuffTube(0.072, 0.240, 0.066, 0.090, 7, 14, (t) => Math.pow(t, 0.85)),
+    color: colOilskin,
+  });
+  // Double-stitched waxed rain-storm cuff hem
+  ponchoPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.068, 0.0046, 5, 14)),
+    matrix: makeTransformMatrix(dir * 0.004, -0.004, 0.078, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colOilskinHem,
+  });
+  ponchoPieces.push({
+    geometry: ensureUv1(new THREE.TorusGeometry(0.088, 0.0052, 5, 14)),
+    matrix: makeTransformMatrix(dir * 0.014, -0.011, 0.228, 0, 0, 0, 1.08, 0.94, 1.0),
+    color: colOilskinHem,
+  });
+  // Antique brass rain-flap snap fastener on outer forearm cuff
+  ponchoPieces.push({
+    geometry: ensureUv1(new THREE.SphereGeometry(0.0075, 6, 5)),
+    matrix: makeTransformMatrix(dir * 0.072, 0.016, 0.126, 0, 0, 0, 0.5, 1.0, 1.0),
+    color: colBrassSnap,
+  });
+  ponchoPieces.push({
+    geometry: ensureUv1(new THREE.SphereGeometry(0.0068, 6, 5)),
+    matrix: makeTransformMatrix(dir * 0.078, 0.010, 0.172, 0, 0, 0, 0.5, 1.0, 1.0),
+    color: colBrassSnap,
+  });
+
+  const furBracerGeo = mergeTransformedGeometries(furPieces, true);
+  const deerCloakGeo = mergeTransformedGeometries(deerPieces, true);
+  const ponchoCuffGeo = mergeTransformedGeometries(ponchoPieces, true);
+  for (const p of furPieces) p.geometry.dispose();
+  for (const p of deerPieces) p.geometry.dispose();
+  for (const p of ponchoPieces) p.geometry.dispose();
+
+  return { furBracerGeo, deerCloakGeo, ponchoCuffGeo };
 }
 
 /**
@@ -910,17 +1206,17 @@ function createRecurveLimbGeometry(signY: number): THREE.BufferGeometry {
 function createFeatherVaneGeometry(): THREE.BufferGeometry {
   const shape = new THREE.Shape();
   shape.moveTo(0, 0);
-  shape.quadraticCurveTo(0.014, 0.012, 0.018, 0.045);
-  shape.lineTo(0.015, 0.068);
-  shape.lineTo(0.017, 0.080);
-  shape.quadraticCurveTo(0.009, 0.088, 0.002, 0.085);
+  shape.quadraticCurveTo(0.022, 0.014, 0.026, 0.048);
+  shape.lineTo(0.022, 0.072);
+  shape.lineTo(0.025, 0.084);
+  shape.quadraticCurveTo(0.012, 0.092, 0.003, 0.088);
   shape.lineTo(0, 0);
   const geo = new THREE.ShapeGeometry(shape, 6);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
-    const z = Math.sin((x / 0.02) * Math.PI) * 0.0025;
+    const z = Math.sin((x / 0.028) * Math.PI) * 0.0032;
     pos.setXYZ(i, z, x, y);
   }
   pos.needsUpdate = true;
@@ -957,6 +1253,9 @@ interface MergedHandRig {
   armRoot: THREE.Group;
   sleeveMesh: THREE.Mesh;
   woolCuffMesh: THREE.Mesh;
+  furBracerMesh: THREE.Mesh;
+  deerCloakCuffMesh: THREE.Mesh;
+  ponchoCuffMesh: THREE.Mesh;
   restGloveMesh: THREE.Mesh;
   restTipsMesh: THREE.Mesh;
   gripGloveMesh: THREE.Mesh;
@@ -1016,6 +1315,13 @@ export class FirstPersonTools {
 
   private canteenRig = new THREE.Group();
 
+  // Visible worn clothing state (deer_cloak / fur_wrap / alpine_poncho)
+  private wornClothing: { deer_cloak: boolean; fur_wrap: boolean; alpine_poncho: boolean } = {
+    deer_cloak: false,
+    fur_wrap: false,
+    alpine_poncho: false,
+  };
+
   // Dedicated Layer 1 lighting (ZERO world lighting pollution!)
   private fpKeyLight: THREE.DirectionalLight;
   private fpRimLight: THREE.PointLight;
@@ -1026,8 +1332,12 @@ export class FirstPersonTools {
   private sleeveMat: THREE.MeshStandardMaterial;
   private woolCuffMat: THREE.MeshStandardMaterial;
   private gloveLeatherMat: THREE.MeshStandardMaterial;
+  private furBracerMat: THREE.MeshStandardMaterial;
+  private deerCloakMat: THREE.MeshStandardMaterial;
+  private ponchoCuffMat: THREE.MeshStandardMaterial;
   private skinMat: THREE.MeshStandardMaterial;
   private woodHaftMat: THREE.MeshStandardMaterial;
+  private arrowShaftMat: THREE.MeshStandardMaterial;
   private bowLaminateMat: THREE.MeshStandardMaterial;
   private charredWoodMat: THREE.MeshStandardMaterial;
   private flintBladeMat: THREE.MeshStandardMaterial;
@@ -1045,9 +1355,27 @@ export class FirstPersonTools {
   };
   private torchSparkPositions: Float32Array;
 
-  // Reusable scratch vectors (ZERO per-frame GC)
+  // Reusable scratch vectors/quaternions for exact 2-handed Archery IK (ZERO per-frame GC!)
   private readonly _upperNockLocal = new THREE.Vector3();
   private readonly _lowerNockLocal = new THREE.Vector3();
+  private readonly _bowShelfLocal = new THREE.Vector3(0.028, 0.048, 0.010);
+  private readonly _bowNockLocal = new THREE.Vector3();
+  private readonly _bowAimDir = new THREE.Vector3();
+  private readonly _nockWorldPos = new THREE.Vector3();
+  private readonly _arrowShelfWorldPos = new THREE.Vector3();
+  private readonly _arrowDirVec = new THREE.Vector3();
+  private readonly _arrowUpOrtho = new THREE.Vector3();
+  private readonly _arrowRightOrtho = new THREE.Vector3();
+  private readonly _arrowBasisMat = new THREE.Matrix4();
+  private readonly _rightTargetQuat = new THREE.Quaternion();
+  private readonly _rightTargetEuler = new THREE.Euler();
+  private readonly _rightPinchOffset = new THREE.Vector3();
+  private readonly _rightIkWristPos = new THREE.Vector3();
+  private readonly _bowArrowMatUp = new THREE.Vector3(0, 1, 0);
+  private readonly _bowArrowMatRight = new THREE.Vector3(1, 0, 0);
+  private readonly _bowArrowMatFwd = new THREE.Vector3(0, 0, 1);
+  // Exact local socket between curled thumb & index/middle fingers on right hand
+  private readonly _rightPinchLocal = new THREE.Vector3(-0.014, -0.018, -0.074);
 
   constructor() {
     this.fpScene = new THREE.Scene();
@@ -1061,8 +1389,8 @@ export class FirstPersonTools {
     // Build rich, dark, tactile alpine expedition PBR materials
     const woodTex = createHoneyWoodFallback();
     const flintTex = createKnappedFlintFallback();
-    const coatCanvasTex = createAlpineClothFallback('#525d55', '#3c453f');
-    const woolCuffTex = createAlpineClothFallback('#b5a994', '#9c927e');
+    const coatCanvasTex = createAlpineClothFallback('#48554d', '#303933', false);
+    const woolCuffTex = createAlpineClothFallback('#b2a48e', '#8c7f6a', true);
     const leatherTex = createDarkSaddleLeatherFallback();
     const skinTex = createWeatheredSkinTextures();
     this.ownedFallbackTextures.push(
@@ -1086,22 +1414,48 @@ export class FirstPersonTools {
       side: THREE.DoubleSide,
     });
 
-    // 2. Ribbed oatmeal wool storm cuff (warm natural heather-oatmeal expedition knit)
+    // 2. Ribbed oatmeal wool storm cuff (high-contrast warm heather-oatmeal alpine knit)
     this.woolCuffMat = new THREE.MeshStandardMaterial({
       map: woolCuffTex,
       color: new THREE.Color(0xcfc4b0),
       vertexColors: true,
-      roughness: 0.96,
+      roughness: 0.95,
       metalness: 0.0,
     });
 
-    // 3. Oiled dark saddle-leather gloved hands (readable rich worn chestnut leather + dark burnished knuckle guard)
+    // 3. Oiled dark saddle-leather gloved hands (rich worn pebbled chestnut leather + crisp saddle stitching)
     this.gloveLeatherMat = new THREE.MeshStandardMaterial({
       map: leatherTex,
       color: new THREE.Color(0xd8c0aa),
       vertexColors: true,
-      roughness: 0.78,
+      roughness: 0.76,
       metalness: 0.03,
+    });
+
+    // 3b. Worn clothing cuff materials (fur_wrap bracer, deer_cloak buckskin/shearling, alpine_poncho waxed oilskin)
+    this.furBracerMat = new THREE.MeshStandardMaterial({
+      map: leatherTex,
+      color: new THREE.Color(0xf2dec8),
+      vertexColors: true,
+      roughness: 0.90,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    this.deerCloakMat = new THREE.MeshStandardMaterial({
+      map: leatherTex,
+      color: new THREE.Color(0xfaead2),
+      vertexColors: true,
+      roughness: 0.89,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    this.ponchoCuffMat = new THREE.MeshStandardMaterial({
+      map: coatCanvasTex,
+      color: new THREE.Color(0xc8d8cc),
+      vertexColors: true,
+      roughness: 0.54,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
     });
 
     // 4. Weathered alpine expedition tan-olive skin (natural rugged tone + subtle knuckle bump — NEVER pink plastic!)
@@ -1114,15 +1468,25 @@ export class FirstPersonTools {
       metalness: 0.0,
     });
 
-    // 5. Hand-carved hardwood haft & arrow cedar shaft
+    // 5. Hand-carved hardwood haft & crisp honey-cedar hunting arrow shaft
     this.woodHaftMat = new THREE.MeshStandardMaterial({
       map: woodTex.albedo,
       bumpMap: woodTex.bump,
-      bumpScale: 0.012,
+      bumpScale: 0.015,
       color: new THREE.Color(0xdcc09c),
       vertexColors: true,
-      roughness: 0.76,
+      roughness: 0.74,
       metalness: 0.0,
+    });
+    this.arrowShaftMat = new THREE.MeshStandardMaterial({
+      map: woodTex.albedo,
+      bumpMap: woodTex.bump,
+      bumpScale: 0.008,
+      color: new THREE.Color(0xf0cfa0),
+      vertexColors: true,
+      roughness: 0.56,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
     });
 
     // 6. Laminated yew/ash recurve bow limbs (vertexColors separates horn nocks, leather grip & cord loops in 1 DC!)
@@ -1163,18 +1527,18 @@ export class FirstPersonTools {
       metalness: 0.72,
     });
 
-    // 10. Braided rawhide / sinew lashing cord
+    // 10. Dark oiled rawhide / sinew lashing cord (deep weathered alpine hide contrast!)
     this.rawhideLashingMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xccb18c),
+      color: new THREE.Color(0x96724f),
       vertexColors: true,
-      roughness: 0.88,
+      roughness: 0.86,
       metalness: 0.0,
     });
 
     // 11. Thick braided 3D hemp bowstring & cord
     this.hempCordMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xd6cab2),
-      roughness: 0.88,
+      color: new THREE.Color(0xe2d6be),
+      roughness: 0.84,
       metalness: 0.0,
     });
 
@@ -1311,30 +1675,63 @@ export class FirstPersonTools {
       mat.needsUpdate = true;
     };
 
-    // Dark waxed alpine wool coat sleeve -> deep spruce-charcoal over cloth PBR
-    applyPbr(this.sleeveMat, assets.tools?.cloth, 0x6e7d73, 1.25, true);
-    // Ribbed oatmeal wool storm cuff -> warm muted oatmeal knit over cloth PBR
-    applyPbr(this.woolCuffMat, assets.tools?.cloth, 0xc2b6a2, 1.30, true);
-    // Dark oiled saddle-leather gloved hands -> rich worn chestnut leather over leather PBR
-    applyPbr(this.gloveLeatherMat, assets.tools?.leather, 0xd0baa4, 1.25, true);
+    // Dark waxed alpine wool coat sleeve -> deeper spruce-charcoal cloth PBR with rich weave contrast
+    applyPbr(this.sleeveMat, assets.tools?.cloth, 0x5e6e64, 1.50, true);
+    // Ribbed oatmeal wool storm cuff -> warm muted oatmeal knit with deep tactile knit normal contrast
+    applyPbr(this.woolCuffMat, assets.tools?.cloth, 0xbcaa92, 1.68, true);
+    // Dark oiled saddle-leather gloved hands -> rich burnished chestnut leather + deeper grain contrast
+    applyPbr(this.gloveLeatherMat, assets.tools?.leather, 0xc49f84, 1.58, true);
 
-    // Rawhide lashings -> weathered buckskin over leather normal/roughness
+    // Worn clothing cuff PBR materials (fur bracer, deerhide cloak cuff, waxed oilskin poncho cuff)
     if (assets.tools?.leather) {
+      this.furBracerMat.map = assets.tools.leather.albedo;
+      this.furBracerMat.normalMap = assets.tools.leather.normal;
+      this.furBracerMat.normalScale = new THREE.Vector2(1.60, 1.60);
+      this.furBracerMat.roughnessMap = assets.tools.leather.roughness;
+      this.furBracerMat.aoMap = assets.tools.leather.ao ?? null;
+      this.furBracerMat.color.setHex(0xe4cfb6);
+      this.furBracerMat.needsUpdate = true;
+
+      this.deerCloakMat.map = assets.tools.leather.albedo;
+      this.deerCloakMat.normalMap = assets.tools.leather.normal;
+      this.deerCloakMat.normalScale = new THREE.Vector2(1.45, 1.45);
+      this.deerCloakMat.roughnessMap = assets.tools.leather.roughness;
+      this.deerCloakMat.aoMap = assets.tools.leather.ao ?? null;
+      this.deerCloakMat.color.setHex(0xf5e2c8);
+      this.deerCloakMat.needsUpdate = true;
+    }
+    if (assets.tools?.cloth) {
+      this.ponchoCuffMat.map = assets.tools.cloth.albedo;
+      this.ponchoCuffMat.normalMap = assets.tools.cloth.normal;
+      this.ponchoCuffMat.normalScale = new THREE.Vector2(1.40, 1.40);
+      this.ponchoCuffMat.roughnessMap = assets.tools.cloth.roughness;
+      this.ponchoCuffMat.aoMap = assets.tools.cloth.ao ?? null;
+      this.ponchoCuffMat.color.setHex(0xa6bea8);
+      this.ponchoCuffMat.roughness = 0.52;
+      this.ponchoCuffMat.needsUpdate = true;
+    }
+
+    // Rawhide lashings -> deep smoked buckskin leather with bold grain normal contrast for close-up axe craft!
+    if (assets.tools?.leather) {
+      this.rawhideLashingMat.map = assets.tools.leather.albedo;
       this.rawhideLashingMat.normalMap = assets.tools.leather.normal;
-      this.rawhideLashingMat.normalScale = new THREE.Vector2(1.05, 1.05);
+      this.rawhideLashingMat.normalScale = new THREE.Vector2(1.58, 1.58);
       this.rawhideLashingMat.roughnessMap = assets.tools.leather.roughness;
-      this.rawhideLashingMat.color.setHex(0xcab08c);
+      this.rawhideLashingMat.aoMap = assets.tools.leather.ao ?? null;
+      this.rawhideLashingMat.color.setHex(0x9b7450);
       this.rawhideLashingMat.needsUpdate = true;
     }
 
-    // Wooden handaxe haft, arrow shaft & canteen collar -> genuine 1K Poly Haven rough_wood PBR
-    applyPbr(this.woodHaftMat, assets.wood, 0xd8be9a, 1.15, true);
+    // Wooden handaxe haft & canteen collar -> genuine 1K Poly Haven rough_wood PBR
+    applyPbr(this.woodHaftMat, assets.wood, 0xd2b48e, 1.32, true);
+    // Honey-cedar hunting arrow shaft -> crisp bright birch-cedar PBR (stands out clearly against sky & meadow!)
+    applyPbr(this.arrowShaftMat, assets.wood, 0xf0cfa0, 0.85, false);
     // Laminated recurve bow limbs -> warm hand-rubbed yew/ash over wood PBR
-    applyPbr(this.bowLaminateMat, assets.wood, 0xd0a87a, 1.00, true);
+    applyPbr(this.bowLaminateMat, assets.wood, 0xd6ac7c, 1.15, true);
     // Charred pine torch staff -> dark weathered pine over wood PBR
     applyPbr(this.charredWoodMat, assets.wood, 0x846852, 1.35, true);
     // Knapped dark alpine flint blade -> 512px knapped flint PBR
-    applyPbr(this.flintBladeMat, assets.tools?.flint, 0xd4deea, 1.45, true);
+    applyPbr(this.flintBladeMat, assets.tools?.flint, 0xd4deea, 1.55, true);
     // Forged iron buckle & bow grip pins -> 512px forged iron PBR
     applyPbr(this.ironAccentMat, assets.tools?.iron, 0xceb8a0, 0.85, true);
 
@@ -1349,6 +1746,71 @@ export class FirstPersonTools {
       tex.dispose();
     }
     this.ownedFallbackTextures.length = 0;
+    this.applyClothingMaterials();
+  }
+
+  /**
+   * Updates visible first-person forearm & cuff clothing visuals when the player crafts & wears
+   * `deer_cloak` (鹿皮披肩), `fur_wrap` (皮草护腕), or `alpine_poncho` (防雨斗篷).
+   */
+  public setClothingVisuals(clothing: Record<string, boolean>): void {
+    if (!clothing) return;
+    this.wornClothing.deer_cloak = Boolean(clothing.deer_cloak);
+    this.wornClothing.fur_wrap = Boolean(clothing.fur_wrap);
+    this.wornClothing.alpine_poncho = Boolean(clothing.alpine_poncho);
+    this.applyClothingMaterials();
+    this.applyClothingVisuals();
+  }
+
+  private applyClothingVisuals(): void {
+    if (!this.rightHand || !this.leftHand) return;
+    const showFur = this.wornClothing.fur_wrap;
+    const showDeer = this.wornClothing.deer_cloak;
+    const showPoncho = this.wornClothing.alpine_poncho;
+
+    this.rightHand.furBracerMesh.visible = showFur;
+    this.leftHand.furBracerMesh.visible = showFur;
+    this.rightHand.deerCloakCuffMesh.visible = showDeer;
+    this.leftHand.deerCloakCuffMesh.visible = showDeer;
+    this.rightHand.ponchoCuffMesh.visible = showPoncho;
+    this.leftHand.ponchoCuffMesh.visible = showPoncho;
+  }
+
+  private applyClothingMaterials(): void {
+    const { deer_cloak, fur_wrap, alpine_poncho } = this.wornClothing;
+    if (this.assetsInitialized) {
+      if (alpine_poncho) {
+        // Waxed dark pine-green oilskin rain poncho cuff sheen!
+        this.sleeveMat.color.setHex(0x445e4c);
+        this.sleeveMat.roughness = 0.54;
+      } else if (deer_cloak) {
+        // Warm tan-brown deerhide mantle sleeve!
+        this.sleeveMat.color.setHex(0x8f6e50);
+        this.sleeveMat.roughness = 0.87;
+      } else if (fur_wrap) {
+        // Deep warm umber alpine coat complementing plush fur bracer!
+        this.sleeveMat.color.setHex(0x6e5847);
+        this.sleeveMat.roughness = 0.88;
+      } else {
+        this.sleeveMat.color.setHex(0x5e6e64);
+        this.sleeveMat.roughness = 0.91;
+      }
+    } else {
+      if (alpine_poncho) {
+        this.sleeveMat.color.setHex(0x7ca084);
+        this.sleeveMat.roughness = 0.54;
+      } else if (deer_cloak) {
+        this.sleeveMat.color.setHex(0xc8a47c);
+        this.sleeveMat.roughness = 0.87;
+      } else if (fur_wrap) {
+        this.sleeveMat.color.setHex(0xa8927e);
+        this.sleeveMat.roughness = 0.88;
+      } else {
+        this.sleeveMat.color.setHex(0x9ca8a0);
+        this.sleeveMat.roughness = 0.91;
+      }
+    }
+    this.sleeveMat.needsUpdate = true;
   }
 
   private createMergedHandRig(isRight: boolean): MergedHandRig {
@@ -1357,27 +1819,48 @@ export class FirstPersonTools {
 
     const restGeos = buildMergedHandGeometries(dir, 0.42);
     const gripGeos = buildMergedHandGeometries(dir, 0.88);
+    const clothingGeos = buildWornClothingCuffGeometries(dir);
 
-    // 1. Dark waxed wool alpine coat sleeve + storm cuff (1 DC)
+    // 1. Dark waxed wool alpine coat sleeve + double-stitched storm cuff (1 DC)
     const sleeveMesh = new THREE.Mesh(restGeos.sleeveGeo, this.sleeveMat);
-    // 2. Ribbed oatmeal wool inner storm cuff + cuff piping (1 DC)
+    // 2. Ribbed oatmeal wool inner storm cuff + high-contrast knit piping (1 DC)
     const woolCuffMesh = new THREE.Mesh(restGeos.woolCuffGeo, this.woolCuffMat);
-    // 3. Relaxed natural resting gloved hand (1 DC) + tucked weathered tips (1 DC)
+    // 3. Visible worn clothing cuffs (hidden when unworn -> 0 extra DC!)
+    const furBracerMesh = new THREE.Mesh(clothingGeos.furBracerGeo, this.furBracerMat);
+    const deerCloakCuffMesh = new THREE.Mesh(clothingGeos.deerCloakGeo, this.deerCloakMat);
+    const ponchoCuffMesh = new THREE.Mesh(clothingGeos.ponchoCuffGeo, this.ponchoCuffMat);
+    furBracerMesh.visible = this.wornClothing.fur_wrap;
+    deerCloakCuffMesh.visible = this.wornClothing.deer_cloak;
+    ponchoCuffMesh.visible = this.wornClothing.alpine_poncho;
+    // 4. Relaxed natural resting gloved hand (1 DC) + tucked weathered tips (1 DC)
     const restGloveMesh = new THREE.Mesh(restGeos.gloveGeo, this.gloveLeatherMat);
     const restTipsMesh = new THREE.Mesh(restGeos.tipsGeo, this.skinMat);
-    // 4. Firm tool-grip gloved hand (1 DC) + gripping tips (1 DC)
+    // 5. Firm tool-grip gloved hand (1 DC) + gripping tips (1 DC)
     const gripGloveMesh = new THREE.Mesh(gripGeos.gloveGeo, this.gloveLeatherMat);
     const gripTipsMesh = new THREE.Mesh(gripGeos.tipsGeo, this.skinMat);
 
     gripGloveMesh.visible = false;
     gripTipsMesh.visible = false;
 
-    armRoot.add(sleeveMesh, woolCuffMesh, restGloveMesh, restTipsMesh, gripGloveMesh, gripTipsMesh);
+    armRoot.add(
+      sleeveMesh,
+      woolCuffMesh,
+      furBracerMesh,
+      deerCloakCuffMesh,
+      ponchoCuffMesh,
+      restGloveMesh,
+      restTipsMesh,
+      gripGloveMesh,
+      gripTipsMesh
+    );
 
     return {
       armRoot,
       sleeveMesh,
       woolCuffMesh,
+      furBracerMesh,
+      deerCloakCuffMesh,
+      ponchoCuffMesh,
       restGloveMesh,
       restTipsMesh,
       gripGloveMesh,
@@ -1402,12 +1885,12 @@ export class FirstPersonTools {
     const isTorch = slot === 'torch';
     const isCanteen = slot === 'canteen';
 
-    // Left hand grips bow; right hand grips axe/torch/canteen; both relaxed when empty-handed
-    const rightGripping = isAxe || isTorch || isCanteen || (isBow && this.smoothBowDraw > 0.18);
+    // Left hand grips bow; right hand pinches bowstring when drawing (d > 0.06) or holds axe/torch/canteen
+    const rightGripping = isAxe || isTorch || isCanteen || (isBow && this.smoothBowDraw > 0.06);
     const leftGripping = isBow;
 
     // Keep tips hidden on the lowered idle off-hand (tucked out of viewport) to save DC while looking 100% natural!
-    this.rightHand.setGripping(rightGripping, !isBow || this.smoothBowDraw > 0.18);
+    this.rightHand.setGripping(rightGripping, !isBow || this.smoothBowDraw > 0.08);
     this.leftHand.setGripping(leftGripping, slot === 'hands' || isBow);
 
     const torchActive = slot === 'torch' && this.torchFlameGroup.visible;
@@ -1416,15 +1899,15 @@ export class FirstPersonTools {
 
   /**
    * 1. Sculpted Knapped Flint & Hardwood Handaxe (3 merged Draw Calls!):
-   * Ergonomic carved wooden haft, criss-cross rawhide lashings & bi-convex knapped flint blade.
+   * Ergonomic carved wooden haft, tight weathered dark-rawhide & sinew cross-lashings & bi-convex knapped flint blade.
    */
   private buildHandaxe(): void {
     const woodPieces: MergePieceSpec[] = [
       { geometry: createCarvedHaftGeometry(), color: new THREE.Color(1.0, 0.96, 0.90) },
       {
-        geometry: ensureUv1(new THREE.CylinderGeometry(0.028, 0.022, 0.088, 8)),
-        matrix: makeTransformMatrix(0, 0.205, -0.056, -0.26, 0, 0),
-        color: new THREE.Color(0.88, 0.84, 0.78),
+        geometry: ensureUv1(new THREE.CylinderGeometry(0.030, 0.023, 0.096, 10)),
+        matrix: makeTransformMatrix(0, 0.206, -0.058, -0.26, 0, 0),
+        color: new THREE.Color(0.86, 0.80, 0.72),
       },
     ];
     const woodMesh = new THREE.Mesh(mergeTransformedGeometries(woodPieces, true), this.woodHaftMat);
@@ -1442,7 +1925,7 @@ export class FirstPersonTools {
       tiltX = 0
     ): THREE.BufferGeometry => {
       const pts: THREE.Vector3[] = [];
-      const steps = Math.max(12, Math.round(turns * 7));
+      const steps = Math.max(14, Math.round(turns * 8));
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const ang = t * turns * Math.PI * 2 * pitchSign;
@@ -1455,38 +1938,64 @@ export class FirstPersonTools {
       return geo;
     };
 
-    // Rawhide grip wrap, head X-lashings, throat bands & leather keeper rings (1 merged DC!)
-    const colRawhide = new THREE.Color(1.0, 0.94, 0.85);
-    const colKeeper = new THREE.Color(0.46, 0.36, 0.28);
+    // Tight weathered dark oiled rawhide grip binding, crisp criss-cross head lashings & dark leather keeper bands (1 merged DC!)
+    const colRawhideDark = new THREE.Color(0.68, 0.56, 0.44);
+    const colRawhideMid = new THREE.Color(1.04, 0.88, 0.70);
+    const colSinewPale = new THREE.Color(1.38, 1.18, 0.92);
+    const colKeeperDark = new THREE.Color(0.32, 0.23, 0.17);
     const lashingPieces: MergePieceSpec[] = [
-      { geometry: makeHelicalGeo(0.0205, 0.0036, 0.125, 5.5, 1, -0.025, 0.006, -0.18), color: colRawhide },
-      { geometry: makeHelicalGeo(0.033, 0.0048, 0.092, 3.0,  1, 0.196, -0.055, -0.22), color: colRawhide },
-      { geometry: makeHelicalGeo(0.034, 0.0048, 0.092, 3.0, -1, 0.196, -0.055, -0.22), color: colRawhide },
+      // Tight double-helix handle grip binding (crisp cord profile, zero chunky noodles!)
+      { geometry: makeHelicalGeo(0.0202, 0.0024, 0.130, 7.0,  1, -0.025, 0.006, -0.18), color: colRawhideMid },
+      { geometry: makeHelicalGeo(0.0208, 0.0018, 0.128, 6.5, -1, -0.025, 0.006, -0.18), color: colRawhideDark },
+      // Tight criss-cross rawhide & sinew head-lashing cords securing the knapped flint blade
+      { geometry: makeHelicalGeo(0.032, 0.0029, 0.096, 4.5,  1, 0.198, -0.056, -0.22), color: colRawhideMid },
+      { geometry: makeHelicalGeo(0.033, 0.0028, 0.096, 4.2, -1, 0.198, -0.056, -0.22), color: colRawhideDark },
+      { geometry: makeHelicalGeo(0.0345, 0.0017, 0.090, 3.5, 1, 0.198, -0.056, -0.22), color: colSinewPale },
     ];
-    for (const ky of [-0.090, 0.042]) {
+    // Dark leather keeper bands + waxed tan contrast collars on lower haft & throat
+    for (const ky of [-0.094, 0.038]) {
       lashingPieces.push({
-        geometry: ensureUv1(new THREE.TorusGeometry(0.0205, 0.0040, 5, 10)),
+        geometry: ensureUv1(new THREE.TorusGeometry(0.0205, 0.0034, 6, 12)),
         matrix: makeTransformMatrix(0, ky, ky < 0 ? 0.019 : -0.007, Math.PI * 0.5 - 0.18, 0, 0),
-        color: colKeeper,
+        color: colKeeperDark,
       });
-    }
-    for (let i = 0; i < 2; i++) {
       lashingPieces.push({
-        geometry: ensureUv1(new THREE.TorusGeometry(0.031 - i * 0.0015, 0.0042, 5, 10)),
-        matrix: makeTransformMatrix(-0.005, 0.164 + i * 0.022, -0.044 - i * 0.004, Math.PI * 0.5 - 0.22, 0, i % 2 === 0 ? 0.08 : -0.08),
-        color: colRawhide,
+        geometry: ensureUv1(new THREE.TorusGeometry(0.0208, 0.0016, 4, 10)),
+        matrix: makeTransformMatrix(0, ky + 0.005, ky < 0 ? 0.018 : -0.008, Math.PI * 0.5 - 0.18, 0, 0),
+        color: colSinewPale,
       });
     }
+    // Tight stacked throat lashing rings with alternating light/dark strand contrast
+    for (let i = 0; i < 4; i++) {
+      lashingPieces.push({
+        geometry: ensureUv1(new THREE.TorusGeometry(0.0295 - i * 0.0012, 0.0026, 5, 12)),
+        matrix: makeTransformMatrix(
+          -0.004,
+          0.160 + i * 0.013,
+          -0.043 - i * 0.0025,
+          Math.PI * 0.5 - 0.22,
+          0,
+          i % 2 === 0 ? 0.08 : -0.08
+        ),
+        color: i % 2 === 0 ? colRawhideMid : colRawhideDark,
+      });
+    }
+    // Stitched dark leather end-cap pommel grip collar on lower haft
+    lashingPieces.push({
+      geometry: ensureUv1(new THREE.CylinderGeometry(0.021, 0.022, 0.034, 10)),
+      matrix: makeTransformMatrix(0, -0.102, 0.022, -0.18, 0, 0),
+      color: colKeeperDark,
+    });
     const lashingMesh = new THREE.Mesh(mergeTransformedGeometries(lashingPieces, true), this.rawhideLashingMat);
     for (const p of lashingPieces) p.geometry.dispose();
     this.axeRig.add(lashingMesh);
 
-    // Bi-convex knapped alpine flint wedge blade + sharp chipped pale cutting bevel (1 merged DC!)
+    // Bi-convex knapped alpine flint wedge blade + crisp chipped pale cutting bevel (1 merged DC!)
     const bladeGeos = createKnappedFlintBladeGeometries();
-    const bladeMat = makeTransformMatrix(-0.014, 0.204, -0.060, 0.08, Math.PI * 0.34, 0.14);
+    const bladeMat = makeTransformMatrix(-0.014, 0.204, -0.060, 0.08, Math.PI * 0.34, 0.14, 1.06, 1.02, 1.05);
     const flintPieces: MergePieceSpec[] = [
-      { geometry: bladeGeos.body, matrix: bladeMat, color: new THREE.Color(0.72, 0.78, 0.88) },
-      { geometry: bladeGeos.bevel, matrix: bladeMat, color: new THREE.Color(2.15, 2.22, 2.34) },
+      { geometry: bladeGeos.body, matrix: bladeMat, color: new THREE.Color(0.68, 0.75, 0.86) },
+      { geometry: bladeGeos.bevel, matrix: bladeMat, color: new THREE.Color(2.25, 2.34, 2.48) },
     ];
     const flintMesh = new THREE.Mesh(mergeTransformedGeometries(flintPieces, true), this.flintBladeMat);
     bladeGeos.body.dispose();
@@ -1498,8 +2007,8 @@ export class FirstPersonTools {
   }
 
   /**
-   * 2. Sculpted Recurve Hunting Bow (5–7 merged Draw Calls!):
-   * Laminated recurve limbs flexing under draw tension, thick 3D braided hemp bowstring & fletched flint arrow.
+   * 2. Sculpted Recurve Hunting Bow (6 merged Draw Calls!):
+   * Laminated recurve limbs flexing under draw tension, thick 3D braided hemp bowstring & crisp nocked flint arrow.
    */
   private buildHuntingBow(): {
     upperLimb: THREE.Mesh;
@@ -1508,37 +2017,43 @@ export class FirstPersonTools {
     stringLowerMesh: THREE.Mesh;
     nockBead: THREE.Mesh;
   } {
-    // Riser + dark leather grip wrap + brass pins + horn arrow rest (1 merged DC!)
+    // Riser + dark leather grip wrap + brass pins + visible horn arrow rest shelf (1 merged DC!)
     const riserProfile = [
       new THREE.Vector2(0.018, -0.115),
-      new THREE.Vector2(0.024, -0.075),
+      new THREE.Vector2(0.025, -0.075),
       new THREE.Vector2(0.020, -0.025),
-      new THREE.Vector2(0.022,  0.035),
-      new THREE.Vector2(0.025,  0.078),
+      new THREE.Vector2(0.023,  0.035),
+      new THREE.Vector2(0.026,  0.078),
       new THREE.Vector2(0.017,  0.115),
     ];
     const riserGeo = new THREE.LatheGeometry(riserProfile, 10);
-    riserGeo.scale(1.15, 1.0, 0.86);
+    riserGeo.scale(1.18, 1.0, 0.88);
     ensureUv1(riserGeo);
 
     const riserPieces: MergePieceSpec[] = [
-      { geometry: riserGeo, color: new THREE.Color(1.0, 0.94, 0.86) },
+      { geometry: riserGeo, color: new THREE.Color(1.08, 0.96, 0.84) },
       {
-        geometry: ensureUv1(new THREE.CylinderGeometry(0.025, 0.026, 0.145, 10)),
-        matrix: makeTransformMatrix(0, 0, 0, 0, 0, 0, 1.18, 1.0, 0.92),
-        color: new THREE.Color(0.38, 0.28, 0.22),
+        geometry: ensureUv1(new THREE.CylinderGeometry(0.026, 0.027, 0.150, 10)),
+        matrix: makeTransformMatrix(0, 0, 0, 0, 0, 0, 1.20, 1.0, 0.92),
+        color: new THREE.Color(0.42, 0.31, 0.24),
+      },
+      // Prominent horn/wood arrow rest shelf on the visible +X inner side of the bow riser
+      {
+        geometry: ensureUv1(new THREE.BoxGeometry(0.036, 0.010, 0.018)),
+        matrix: makeTransformMatrix(0.024, 0.043, 0.008, 0, 0, -0.08),
+        color: new THREE.Color(1.48, 1.28, 1.04),
       },
       {
-        geometry: ensureUv1(new THREE.CapsuleGeometry(0.006, 0.036, 3, 6)),
-        matrix: makeTransformMatrix(0.022, 0.036, 0.012, Math.PI * 0.45, 0, 0),
-        color: new THREE.Color(1.35, 1.15, 0.96),
+        geometry: ensureUv1(new THREE.CapsuleGeometry(0.0055, 0.028, 3, 6)),
+        matrix: makeTransformMatrix(0.028, 0.050, 0.012, Math.PI * 0.48, 0, 0),
+        color: new THREE.Color(1.55, 1.32, 1.06),
       },
     ];
     for (const py of [-0.052, 0.052]) {
       riserPieces.push({
-        geometry: ensureUv1(new THREE.SphereGeometry(0.0055, 6, 5)),
-        matrix: makeTransformMatrix(0.027, py, 0),
-        color: new THREE.Color(1.55, 1.30, 1.00),
+        geometry: ensureUv1(new THREE.SphereGeometry(0.0058, 6, 5)),
+        matrix: makeTransformMatrix(0.028, py, 0),
+        color: new THREE.Color(1.65, 1.38, 1.06),
       });
     }
     const riserMesh = new THREE.Mesh(mergeTransformedGeometries(riserPieces, true), this.bowLaminateMat);
@@ -1549,16 +2064,16 @@ export class FirstPersonTools {
     const buildLimbMerged = (signY: number): THREE.Mesh => {
       const limbGeo = createRecurveLimbGeometry(signY);
       const pieces: MergePieceSpec[] = [
-        { geometry: limbGeo, color: new THREE.Color(1.0, 0.95, 0.88) },
+        { geometry: limbGeo, color: new THREE.Color(1.08, 1.00, 0.90) },
         {
-          geometry: ensureUv1(new THREE.CapsuleGeometry(0.011, 0.028, 3, 6)),
+          geometry: ensureUv1(new THREE.CapsuleGeometry(0.012, 0.030, 3, 6)),
           matrix: makeTransformMatrix(0, signY * 0.495, 0.042, signY * 0.35, 0, 0),
-          color: new THREE.Color(1.22, 1.04, 0.86),
+          color: new THREE.Color(1.28, 1.10, 0.90),
         },
         {
-          geometry: ensureUv1(new THREE.TorusGeometry(0.011, 0.0032, 4, 8)),
+          geometry: ensureUv1(new THREE.TorusGeometry(0.012, 0.0035, 4, 8)),
           matrix: makeTransformMatrix(0, signY * 0.492, 0.046, 0, 0, 0),
-          color: new THREE.Color(1.32, 1.24, 1.08),
+          color: new THREE.Color(1.40, 1.30, 1.12),
         },
       ];
       const merged = new THREE.Mesh(mergeTransformedGeometries(pieces, true), this.bowLaminateMat);
@@ -1572,52 +2087,68 @@ export class FirstPersonTools {
     lowerLimb.position.set(0, -0.105, 0);
     this.bowRig.add(upperLimb, lowerLimb);
 
-    // Thick braided 3D hemp bowstring segments (2 DC)
-    const stringSegGeo = ensureUv1(new THREE.CylinderGeometry(0.0036, 0.0036, 1.0, 6));
+    // Thick braided 3D hemp bowstring segments (2 DC — clearly visible taut cord!)
+    const stringSegGeo = ensureUv1(new THREE.CylinderGeometry(0.0042, 0.0042, 1.0, 6));
     const stringUpperMesh = new THREE.Mesh(stringSegGeo, this.hempCordMat);
     const stringLowerMesh = new THREE.Mesh(stringSegGeo, this.hempCordMat);
     const nockBead = new THREE.Mesh(
-      ensureUv1(new THREE.CapsuleGeometry(0.0052, 0.016, 3, 6)),
+      ensureUv1(new THREE.CapsuleGeometry(0.0062, 0.020, 3, 6)),
       this.rawhideLashingMat
     );
     this.bowRig.add(stringUpperMesh, stringLowerMesh, nockBead);
 
-    // Realistic Wooden Hunting Arrow with Curved Goose-Feather Fletching & Knapped Flint Broadhead (2 merged DC!)
+    // Crisp, Clearly Visible Hand-Crafted Cedar Hunting Arrow with Barred Goose-Feather Fletching & Knapped Flint Broadhead (2 merged DC!)
+    // Shaft spans z in [-0.34 (broadhead tip) .. +0.30 (nock end)] -> total length 0.64m, sturdy 13mm cedar shaft!
     const arrowWoodPieces: MergePieceSpec[] = [
       {
-        geometry: ensureUv1(new THREE.CylinderGeometry(0.0046, 0.0042, 0.56, 6)),
-        matrix: makeTransformMatrix(0, 0, 0, Math.PI * 0.5, 0, 0),
-        color: new THREE.Color(1.0, 0.92, 0.80),
+        geometry: ensureUv1(new THREE.CylinderGeometry(0.0066, 0.0054, 0.62, 8)),
+        matrix: makeTransformMatrix(0, 0, -0.01, Math.PI * 0.5, 0, 0),
+        color: new THREE.Color(1.18, 1.02, 0.80),
       },
+      // Tapered nock end notch at rear (+Z = +0.305)
       {
-        geometry: ensureUv1(new THREE.CylinderGeometry(0.0062, 0.0048, 0.022, 6)),
-        matrix: makeTransformMatrix(0, 0, 0.285, Math.PI * 0.5, 0, 0),
-        color: new THREE.Color(1.22, 1.08, 0.92),
+        geometry: ensureUv1(new THREE.CylinderGeometry(0.0074, 0.0060, 0.024, 8)),
+        matrix: makeTransformMatrix(0, 0, 0.298, Math.PI * 0.5, 0, 0),
+        color: new THREE.Color(1.35, 1.16, 0.92),
+      },
+      // Sinew arrowhead socket collar at front (-Z = -0.315)
+      {
+        geometry: ensureUv1(new THREE.CylinderGeometry(0.0086, 0.0066, 0.032, 8)),
+        matrix: makeTransformMatrix(0, 0, -0.315, Math.PI * 0.5, 0, 0),
+        color: new THREE.Color(0.45, 0.32, 0.22),
       },
     ];
-    for (let i = 0; i < 3; i++) {
+    // Warm red-ochre & sinew fletching binding wraps right ahead of the nock
+    for (let i = 0; i < 4; i++) {
       arrowWoodPieces.push({
-        geometry: ensureUv1(new THREE.TorusGeometry(0.0058, 0.0021, 4, 7)),
-        matrix: makeTransformMatrix(0, 0, -0.262 - i * 0.007),
-        color: new THREE.Color(1.28, 1.18, 1.00),
+        geometry: ensureUv1(new THREE.TorusGeometry(0.0074, 0.0024, 5, 8)),
+        matrix: makeTransformMatrix(0, 0, 0.278 - i * 0.010),
+        color: new THREE.Color(1.45, 1.18, 0.88),
       });
     }
+    // 3 distinct crisp barred goose-feather fletching vanes near nock (double-sided via arrowShaftMat!)
     const featherGeo = createFeatherVaneGeometry();
+    const featherColors = [
+      new THREE.Color(2.15, 2.04, 1.88), // cream quill
+      new THREE.Color(1.65, 1.48, 1.24), // barred alpine grouse buff
+      new THREE.Color(2.00, 1.90, 1.76), // cream vane
+    ];
     for (let i = 0; i < 3; i++) {
-      const ang = (i * Math.PI * 2) / 3;
-      const fM = makeTransformMatrix(0, 0, 0, 0, 0, ang).multiply(makeTransformMatrix(0, 0.005, 0.165));
-      arrowWoodPieces.push({ geometry: featherGeo, matrix: fM, color: new THREE.Color(1.85, 1.80, 1.70) });
+      const ang = (i * Math.PI * 2) / 3 + 0.35;
+      const fM = makeTransformMatrix(0, 0, 0, 0, 0, ang).multiply(makeTransformMatrix(0, 0.006, 0.195));
+      arrowWoodPieces.push({ geometry: featherGeo, matrix: fM, color: featherColors[i] });
     }
-    const arrowWoodMesh = new THREE.Mesh(mergeTransformedGeometries(arrowWoodPieces, true), this.woodHaftMat);
+    const arrowWoodMesh = new THREE.Mesh(mergeTransformedGeometries(arrowWoodPieces, true), this.arrowShaftMat);
     for (const p of arrowWoodPieces) p.geometry.dispose();
 
+    // Prominent, unmistakable dark knapped flint broadhead + pale chipped razor edge protruding ahead of bow riser!
     const headGeos = createKnappedFlintBladeGeometries();
-    const headMat = makeTransformMatrix(0, 0, -0.295, 0, Math.PI * 0.5, 0, 0.42, 0.58, 0.36);
+    const headMat = makeTransformMatrix(0, 0, -0.342, 0, Math.PI * 0.5, 0, 0.62, 0.78, 0.46);
     const arrowFlintMesh = new THREE.Mesh(
       mergeTransformedGeometries(
         [
-          { geometry: headGeos.body, matrix: headMat, color: new THREE.Color(0.76, 0.82, 0.90) },
-          { geometry: headGeos.bevel, matrix: headMat, color: new THREE.Color(2.05, 2.12, 2.24) },
+          { geometry: headGeos.body, matrix: headMat, color: new THREE.Color(0.64, 0.72, 0.84) },
+          { geometry: headGeos.bevel, matrix: headMat, color: new THREE.Color(2.25, 2.35, 2.50) },
         ],
         true
       ),
@@ -1627,16 +2158,16 @@ export class FirstPersonTools {
     headGeos.bevel.dispose();
 
     this.bowArrowGroup.add(arrowWoodMesh, arrowFlintMesh);
-    this.bowArrowGroup.position.set(0.016, 0.042, -0.18);
+    this.bowArrowGroup.position.set(0.026, 0.048, -0.15);
     this.bowArrowGroup.visible = false;
     this.bowRig.add(this.bowArrowGroup);
 
-    this.bowRig.position.set(0.010, 0.012, -0.065);
-    this.bowRig.rotation.set(0.05, -0.12, 0.07);
+    this.bowRig.position.set(0.018, 0.015, -0.066);
+    this.bowRig.rotation.set(0.04, 0.10, -0.04);
 
-    spanCordBetween(stringUpperMesh, 0, 0.598, 0.046, 0, 0.042, 0.072);
-    spanCordBetween(stringLowerMesh, 0, -0.598, 0.046, 0, 0.042, 0.072);
-    nockBead.position.set(0, 0.042, 0.072);
+    spanCordBetween(stringUpperMesh, 0, 0.598, 0.046, 0.020, 0.048, 0.082);
+    spanCordBetween(stringLowerMesh, 0, -0.598, 0.046, 0.020, 0.048, 0.082);
+    nockBead.position.set(0.020, 0.048, 0.082);
     nockBead.visible = false;
 
     return { upperLimb, lowerLimb, stringUpperMesh, stringLowerMesh, nockBead };
@@ -1913,7 +2444,7 @@ export class FirstPersonTools {
   }
 
   public setBowDraw(amount: number): void {
-    this.bowDraw = Math.max(0, Math.min(1, amount));
+    this.bowDraw = Number.isFinite(amount) ? Math.max(0, Math.min(1, amount)) : 0;
   }
 
   public setArrowCount(count: number): void {
@@ -2112,9 +2643,16 @@ export class FirstPersonTools {
     if (this.useTimer > 0) this.useTimer = Math.max(0, this.useTimer - dt * 1.85);
     if (this.placeTimer > 0) this.placeTimer = Math.max(0, this.placeTimer - dt * 2.2);
 
-    this.smoothBowDraw += (this.bowDraw - this.smoothBowDraw) * Math.min(1, dt * 12.5);
+    const bowDrawTarget = Number.isFinite(this.bowDraw) ? Math.max(0, Math.min(1, this.bowDraw)) : 0;
+    const drawRate = bowDrawTarget > this.smoothBowDraw ? 18.5 : 11.0;
+    this.smoothBowDraw += (bowDrawTarget - this.smoothBowDraw) * Math.min(1, dt * drawRate);
+    if (bowDrawTarget >= 0.70 && this.smoothBowDraw < 0.90) {
+      this.smoothBowDraw = THREE.MathUtils.lerp(this.smoothBowDraw, bowDrawTarget, Math.min(1, dt * 26.0));
+    }
+    if (!Number.isFinite(this.smoothBowDraw)) this.smoothBowDraw = 0;
+    const bowDrawAmt = Math.max(0, Math.min(1, this.smoothBowDraw));
 
-    // Natural breathing micro-sway & walk/sprint stride bob
+    // Natural breathing micro-sway & walk/sprint stride bob (steadied cleanly while drawing bow!)
     const speedNorm = Math.min(1, player.speed / 6.5);
     const bobAmp =
       player.grounded && player.speed > 0.15
@@ -2125,12 +2663,13 @@ export class FirstPersonTools {
             : 0.78
         : 0.0;
     const phase = player.bobPhase;
-    const bobX = Math.cos(phase) * 0.0085 * bobAmp;
-    const bobY = Math.abs(Math.sin(phase)) * -0.0095 * bobAmp;
-    const breathX = Math.sin(elapsed * 1.32) * 0.0020;
-    const breathY = Math.sin(elapsed * 1.84) * 0.0024;
-    const landDip = Math.max(0, player.landingImpact) * 0.032;
-    const leanOffset = player.lean * 0.014;
+    const bowBobSteady = this.equipped === 'bow' ? THREE.MathUtils.lerp(1.0, 0.22, bowDrawAmt) : 1.0;
+    const bobX = Math.cos(phase) * 0.0085 * bobAmp * bowBobSteady;
+    const bobY = Math.abs(Math.sin(phase)) * -0.0095 * bobAmp * bowBobSteady;
+    const breathX = Math.sin(elapsed * 1.32) * 0.0020 * (this.equipped === 'bow' ? 0.45 : 1.0);
+    const breathY = Math.sin(elapsed * 1.84) * 0.0024 * (this.equipped === 'bow' ? 0.45 : 1.0);
+    const landDip = Math.max(0, player.landingImpact) * 0.032 * bowBobSteady;
+    const leanOffset = player.lean * 0.014 * bowBobSteady;
 
     const joltX = Math.sin(elapsed * 58.0) * this.impactKick * 0.005;
     const joltY = Math.cos(elapsed * 47.0) * this.impactKick * 0.004;
@@ -2222,33 +2761,44 @@ export class FirstPersonTools {
         rRotZ += swingCurve * 0.72 * dirAlt;
       }
     } else if (this.equipped === 'bow') {
-      // Left hand holds recurve bow riser; right hand rests lowered until drawing bowstring
+      // =======================================================================
+      // AUTHENTIC 2-HANDED ARCHERY IK & CRISP NOCKED ARROW (Wave 3 Surgical Fix!)
+      // - Left hand holds recurve bow steady on left-center (x ≈ -0.22, y ≈ -0.16, z ≈ -0.52)
+      // - Right gloved hand smoothly tracks the exact 3D arrow nock point as bowDrawAmount 0 -> 1
+      //   drawing UP & INWARD toward the lower-right cheek/chest with pinched fingers on taut bowstring!
+      // =======================================================================
       leftVisible = true;
-      const d = this.smoothBowDraw;
+      const d = bowDrawAmt;
+      const aimT = THREE.MathUtils.smoothstep(d, 0.0, 1.0);
 
-      lX = -0.265 + d * 0.160;
-      lY = -0.215 + d * 0.110;
-      lZ = -0.535 + d * 0.045;
-      lRotX = -0.04 - d * 0.02;
-      lRotY = -0.22 + d * 0.18;
-      lRotZ = 0.06;
-
-      // Right hand rests gracefully lowered in natural relaxed pose, then rises cleanly to pinch bowstring!
-      rX = THREE.MathUtils.lerp(0.270, 0.14, d) - d * 0.19;
-      rY = THREE.MathUtils.lerp(-0.300, -0.175, d);
-      rZ = THREE.MathUtils.lerp(-0.455, -0.36, d) + d * 0.09;
-      rRotX = THREE.MathUtils.lerp(-0.35, -0.02, d);
-      rRotY = THREE.MathUtils.lerp(0.13, 0.36, d) - d * 0.22;
-      rRotZ = THREE.MathUtils.lerp(-0.14, -0.14, d);
+      lX = THREE.MathUtils.lerp(-0.255, -0.215, aimT);
+      lY = THREE.MathUtils.lerp(-0.235, -0.155, aimT);
+      lZ = THREE.MathUtils.lerp(-0.505, -0.530, aimT);
+      lRotX = THREE.MathUtils.lerp(-0.06, -0.01, aimT);
+      lRotY = THREE.MathUtils.lerp(-0.08, 0.34, aimT);
+      lRotZ = THREE.MathUtils.lerp(0.06, 0.11, aimT);
 
       if (this.swingTimer > 0) {
         const twang = Math.sin((1 - this.swingTimer) * Math.PI * 2.8) * this.swingTimer;
-        lZ += twang * 0.026;
-        lRotX += twang * 0.085;
-        rZ += this.swingTimer * 0.042;
+        lZ += twang * 0.022;
+        lRotX += twang * 0.075;
       }
 
-      const flex = d * 0.22;
+      // Position left hand BEFORE evaluating bowRig world transform so nockWorldPos is 100% exact!
+      const safeLX = Number.isFinite(lX) ? lX : -0.22;
+      const safeLY = Number.isFinite(lY) ? lY : -0.16;
+      const safeLZ = Number.isFinite(lZ) ? lZ : -0.52;
+      this.leftHand.armRoot.visible = true;
+      this.leftHand.armRoot.position.set(
+        safeLX + breathX,
+        Math.min(-0.04, safeLY + bobY + breathY + equipDrop - landDip),
+        Math.min(-0.28, safeLZ)
+      );
+      this.leftHand.armRoot.rotation.set(lRotX, lRotY, lRotZ - bobX * 0.5);
+
+      const flex = d * 0.25;
+      this.bowRig.position.set(0.018, 0.015, -0.066);
+      this.bowRig.rotation.set(0.04, THREE.MathUtils.lerp(0.10, 0.42, aimT), -0.04);
       this.bowUpperLimb.rotation.x = flex;
       this.bowLowerLimb.rotation.x = -flex;
 
@@ -2257,19 +2807,66 @@ export class FirstPersonTools {
       const lowerTipY = -0.105 - 0.494 * Math.cos(flex) + 0.046 * Math.sin(flex);
       const lowerTipZ = 0.494 * Math.sin(flex) + 0.046 * Math.cos(flex);
 
-      const nockY = 0.042;
-      const nockZ = 0.072 + d * 0.225;
+      const nockX = 0.022 + d * 0.006;
+      const nockY = 0.048 + d * 0.014;
+      const nockZ = 0.082 + d * 0.345;
 
-      spanCordBetween(this.bowStringUpperMesh, 0, upperTipY, upperTipZ, 0, nockY, nockZ);
-      spanCordBetween(this.bowStringLowerMesh, 0, lowerTipY, lowerTipZ, 0, nockY, nockZ);
+      spanCordBetween(this.bowStringUpperMesh, 0, upperTipY, upperTipZ, nockX, nockY, nockZ);
+      spanCordBetween(this.bowStringLowerMesh, 0, lowerTipY, lowerTipZ, nockX, nockY, nockZ);
 
-      const showArrow = this.arrowCount > 0 && d > 0.04;
+      const showArrow = this.arrowCount > 0 && d > 0.03;
       this.bowArrowGroup.visible = showArrow;
       this.bowNockBead.visible = showArrow;
-      if (showArrow) {
-        this.bowNockBead.position.set(0, nockY, nockZ);
-        this.bowArrowGroup.position.set(0.014, nockY, nockZ - 0.275);
-      }
+      this.bowNockBead.position.set(nockX, nockY, nockZ);
+
+      // Orient nocked cedar arrow along exact vector from bow arrow shelf -> bowstring nock
+      this._bowShelfLocal.set(0.028, 0.048, 0.010);
+      this._bowNockLocal.set(nockX, nockY, nockZ);
+      this._bowAimDir.subVectors(this._bowShelfLocal, this._bowNockLocal);
+      const arrowSpan = Math.max(0.06, this._bowAimDir.length());
+      this._bowAimDir.divideScalar(arrowSpan);
+      this.bowArrowGroup.position.set(nockX, nockY, nockZ).addScaledVector(this._bowAimDir, 0.296);
+      this._bowArrowMatFwd.copy(this._bowAimDir).negate();
+      this._bowArrowMatRight.crossVectors(this._bowArrowMatUp, this._bowArrowMatFwd);
+      if (this._bowArrowMatRight.lengthSq() < 1e-5) this._bowArrowMatRight.set(1, 0, 0);
+      this._bowArrowMatRight.normalize();
+      this._arrowUpOrtho.crossVectors(this._bowArrowMatFwd, this._bowArrowMatRight).normalize();
+      this._arrowBasisMat.makeBasis(this._bowArrowMatRight, this._arrowUpOrtho, this._bowArrowMatFwd);
+      this.bowArrowGroup.quaternion.setFromRotationMatrix(this._arrowBasisMat);
+
+      // Compute exact 3D camera-space bowstring nock point directly from bowRig world matrix
+      this.leftHand.armRoot.updateMatrixWorld(true);
+      this.bowRig.updateWorldMatrix(true, false);
+      this._nockWorldPos.copy(this._bowNockLocal).applyMatrix4(this.bowRig.matrixWorld);
+
+      // Smooth 2-handed Archery IK: right hand rises up & inward from resting pose to pinch taut bowstring & arrow nock!
+      const drawEngage = THREE.MathUtils.smoothstep(d, 0.02, 0.20);
+      const ikLock = THREE.MathUtils.smoothstep(d, 0.10, 0.28);
+
+      const ikRotX = THREE.MathUtils.lerp(-0.35, 0.26, drawEngage);
+      const ikRotY = THREE.MathUtils.lerp(0.13, 0.58, drawEngage);
+      const ikRotZ = THREE.MathUtils.lerp(-0.14, -0.12, drawEngage);
+
+      this._rightTargetEuler.set(ikRotX, ikRotY, ikRotZ);
+      this._rightTargetQuat.setFromEuler(this._rightTargetEuler);
+      this._rightPinchOffset.copy(this._rightPinchLocal).multiplyScalar(0.84).applyQuaternion(this._rightTargetQuat);
+      this._rightIkWristPos.copy(this._nockWorldPos).sub(this._rightPinchOffset);
+
+      // Spec-guided cheek/chest archery trajectory smoothly merging into exact 3D nock IK lock
+      const archeryWristX = THREE.MathUtils.lerp(0.165, 0.090, d);
+      const archeryWristY = THREE.MathUtils.lerp(-0.185, -0.078, d);
+      const archeryWristZ = THREE.MathUtils.lerp(-0.440, -0.305, d);
+
+      const riseX = THREE.MathUtils.lerp(0.270, archeryWristX, drawEngage);
+      const riseY = THREE.MathUtils.lerp(-0.290, archeryWristY, drawEngage);
+      const riseZ = THREE.MathUtils.lerp(-0.455, archeryWristZ, drawEngage);
+
+      rX = THREE.MathUtils.lerp(riseX, this._rightIkWristPos.x, ikLock);
+      rY = THREE.MathUtils.lerp(riseY, this._rightIkWristPos.y, ikLock);
+      rZ = THREE.MathUtils.lerp(riseZ, this._rightIkWristPos.z, ikLock);
+      rRotX = ikRotX;
+      rRotY = ikRotY;
+      rRotZ = ikRotZ;
     } else if (this.equipped === 'torch') {
       // Pine-Resin Torch held steadily in right foreground; left hand rests lowered in natural relaxed corner pose
       leftVisible = true;
@@ -2445,28 +3042,41 @@ export class FirstPersonTools {
       rRotZ += this.impactKick * 0.14;
     }
 
-    // Sprint tuck (lowers hands subtly further during full sprint!)
-    const sprintTuck = player.sprinting ? speedNorm * 0.055 : 0;
+    // Sprint tuck (lowered further during full sprint; suppressed when drawing bow!)
+    const isBowDrawing = this.equipped === 'bow' && bowDrawAmt > 0.04;
+    const sprintTuck = player.sprinting && !isBowDrawing ? speedNorm * 0.055 : 0;
 
-    // Apply final arm transforms cleanly
+    // Apply final arm transforms cleanly (with bow-draw IK clamp relief & full NaN safety!)
+    const rMaxY = isBowDrawing ? -0.035 : -0.06;
+    const rMaxZ = isBowDrawing ? -0.20 : -0.26;
+    const safeRX = Number.isFinite(rX) ? rX : 0.27;
+    const safeRY = Number.isFinite(rY) ? rY : -0.29;
+    const safeRZ = Number.isFinite(rZ) ? rZ : -0.455;
+    const safeRRX = Number.isFinite(rRotX) ? rRotX : -0.35;
+    const safeRRY = Number.isFinite(rRotY) ? rRotY : 0.13;
+    const safeRRZ = Number.isFinite(rRotZ) ? rRotZ : -0.14;
+
     this.rightHand.armRoot.position.set(
-      rX + bobX + breathX - leanOffset + joltX,
-      Math.min(-0.06, rY + bobY + breathY + equipDrop - landDip - sprintTuck + joltY),
-      Math.min(-0.26, rZ)
+      safeRX + (isBowDrawing ? 0 : bobX) + breathX - (isBowDrawing ? 0 : leanOffset) + joltX,
+      Math.min(rMaxY, safeRY + bobY + breathY + equipDrop - landDip - sprintTuck + joltY),
+      Math.min(rMaxZ, safeRZ)
     );
     this.rightHand.armRoot.rotation.set(
-      rRotX + Math.sin(phase) * 0.022 * bobAmp,
-      rRotY,
-      rRotZ - bobX * 1.2
+      safeRRX + Math.sin(phase) * 0.022 * bobAmp * (isBowDrawing ? 0.15 : 1.0),
+      safeRRY,
+      safeRRZ - bobX * 1.2
     );
 
     this.leftHand.armRoot.visible = leftVisible;
-    if (leftVisible) {
+    if (leftVisible && !isBowDrawing) {
       const lBobSign = -1;
+      const safeLX = Number.isFinite(lX) ? lX : -0.28;
+      const safeLY = Number.isFinite(lY) ? lY : -0.30;
+      const safeLZ = Number.isFinite(lZ) ? lZ : -0.46;
       this.leftHand.armRoot.position.set(
-        lX + bobX * lBobSign + breathX,
-        Math.min(-0.06, lY + bobY + breathY + equipDrop - landDip - sprintTuck),
-        Math.min(-0.28, lZ)
+        safeLX + bobX * lBobSign + breathX,
+        Math.min(-0.06, safeLY + bobY + breathY + equipDrop - landDip - sprintTuck),
+        Math.min(-0.28, safeLZ)
       );
       this.leftHand.armRoot.rotation.set(
         lRotX - Math.sin(phase) * 0.022 * bobAmp,

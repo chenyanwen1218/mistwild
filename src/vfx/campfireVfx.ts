@@ -408,7 +408,8 @@ function createGroundLightPool(
   poolRadius: number,
   structureX: number,
   structureZ: number,
-  terrain?: ITerrainSystem | null
+  terrain?: ITerrainSystem | null,
+  isSummitBeacon = false
 ): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
   const rings = 10;
   const segs = 28;
@@ -514,16 +515,17 @@ function createGroundLightPool(
         float flick2 = sin(ang * 4.0 + uTime * 5.4) * 0.08 + cos(ang * 7.0 - uTime * 3.8) * 0.05;
         float radialFalloff = pow(1.0 - normR, 1.78) * (0.84 + 0.24 * flick1 + flick2);
 
-        // Rich grounded amber-crimson hearth light pool (never pale washed yellow!)
-        float nightGain = 1.0 + uNightBoost * 0.54;
-        float rainGain = 1.0 + uRainDamp * 0.20;
-        vec3 innerWarm = vec3(2.35, 0.78, 0.16);
-        vec3 outerAmber = vec3(1.05, 0.30, 0.06);
+        // Rich grounded amber-crimson hearth light pool (never pale washed yellow or blown-out white on summit snow!)
+        float nightGain = 1.0 + uNightBoost * (uRadius > 5.5 ? 0.28 : 0.48);
+        float rainGain = 1.0 + uRainDamp * 0.18;
+        vec3 innerWarm = uRadius > 5.5 ? vec3(1.45, 0.52, 0.10) : vec3(2.15, 0.72, 0.14);
+        vec3 outerAmber = uRadius > 5.5 ? vec3(0.72, 0.21, 0.03) : vec3(0.95, 0.27, 0.05);
         vec3 lightCol = mix(innerWarm, outerAmber, smoothstep(0.12, 0.78, normR));
 
         float contactAO = (1.0 - smoothstep(0.30, min(1.18, uRadius * 0.28), dist)) * 0.62;
-        float warmAlpha = clamp(radialFalloff * (0.46 + 0.24 * uNightBoost) * uIntensity * nightGain * rainGain, 0.0, 0.82);
-        float totalAlpha = clamp(max(warmAlpha, contactAO), 0.0, 0.88);
+        float summitCap = uRadius > 5.5 ? 0.44 : 0.78;
+        float warmAlpha = clamp(radialFalloff * (0.42 + 0.22 * uNightBoost) * uIntensity * nightGain * rainGain, 0.0, summitCap);
+        float totalAlpha = clamp(max(warmAlpha, contactAO), 0.0, 0.86);
 
         float shadowMix = clamp(contactAO / max(totalAlpha, 0.001), 0.0, 1.0) * (1.0 - smoothstep(0.24, 0.92, dist));
         vec3 finalCol = mix(lightCol * (0.82 + 0.32 * uIntensity), vec3(0.025, 0.018, 0.015), shadowMix);
@@ -720,8 +722,9 @@ function createFireSparksSystem(
 }
 
 /**
- * Custom GLSL volumetric billowing smoke puff shader:
- * Warm-lit amber near flame base -> cool alpine silver-blue higher up!
+ * Custom GLSL delicate wispy woodsmoke shader:
+ * Translucent, feathery, warmly amber-lit right at the flame base -> cool alpine silver-blue drifting sideways!
+ * Strictly calibrated so campfire smoke NEVER forms thick opaque white marshmallow pillars blocking the crosshair.
  */
 function createSmokePuffMaterial(seed: number): {
   mat: THREE.ShaderMaterial;
@@ -733,12 +736,12 @@ function createSmokePuffMaterial(seed: number): {
       uSeed: uniformSeed,
       uTime: { value: 0 },
       uHeightNorm: { value: 0 },
-      uOpacity: { value: 0.2 },
+      uOpacity: { value: 0.14 },
       uWarmGlow: { value: 1.0 },
       uNightFactor: { value: 0.0 },
       uRainFactor: { value: 0.0 },
-      uBaseColor: { value: new THREE.Color(0.62, 0.66, 0.72) },
-      uFlameTint: { value: new THREE.Color(2.4, 0.85, 0.18) },
+      uBaseColor: { value: new THREE.Color(0.46, 0.52, 0.60) },
+      uFlameTint: { value: new THREE.Color(1.85, 0.72, 0.18) },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -778,17 +781,22 @@ function createSmokePuffMaterial(seed: number): {
         float r = length(p);
         if (r >= 1.0) discard;
 
-        float n = noise(vUv * 3.8 + vec2(uSeed * 4.3, -uTime * 0.45)) * 0.62
-                + noise(vUv * 7.6 - vec2(uTime * 0.32, uSeed * 2.7)) * 0.38;
-        float softDisc = pow(1.0 - r, 1.75);
-        float billow = smoothstep(0.18, 0.78, softDisc * (0.72 + 0.58 * n));
+        // Multi-octave wispy turbulence eroding edges into airy tendrils (ZERO thick marshmallow tube!)
+        float n1 = noise(vUv * 4.4 + vec2(uSeed * 4.3, -uTime * 0.55));
+        float n2 = noise(vUv * 9.2 - vec2(uTime * 0.42, uSeed * 2.9));
+        float n3 = noise(vUv * 15.0 + vec2(uTime * 0.28, -uSeed * 3.7));
+        float wispyNoise = n1 * 0.50 + n2 * 0.34 + n3 * 0.16;
+        float softDisc = pow(max(0.0, 1.0 - r), 2.15);
+        float billow = smoothstep(0.24, 0.86, softDisc * (0.38 + 0.92 * wispyNoise));
         float alpha = billow * uOpacity;
         if (alpha < 0.004) discard;
 
-        float warmMask = pow(clamp(1.0 - uHeightNorm * 2.4, 0.0, 1.0), 1.8) * uWarmGlow;
-        vec3 upperCol = uBaseColor * (1.0 - uNightFactor * 0.52);
-        vec3 warmCol = mix(upperCol, uFlameTint, clamp(warmMask * (0.66 + 0.42 * uNightFactor), 0.0, 1.0));
-        warmCol = mix(warmCol, vec3(0.78, 0.83, 0.89), uRainFactor * (1.0 - uHeightNorm * 0.5) * 0.25);
+        // Warm amber firelight kiss strictly near flame base -> subtle cool alpine silver-blue higher up!
+        float warmMask = pow(clamp(1.0 - uHeightNorm * 2.9, 0.0, 1.0), 1.9) * uWarmGlow;
+        vec3 upperCol = uBaseColor * (1.0 - uNightFactor * 0.44);
+        // Never turn smoke into bright opaque white in rain!
+        upperCol = mix(upperCol, vec3(0.46, 0.52, 0.60), uRainFactor * 0.22);
+        vec3 warmCol = mix(upperCol, uFlameTint, clamp(warmMask * (0.74 + 0.28 * uNightFactor), 0.0, 1.0));
 
         gl_FragColor = vec4(warmCol, alpha);
       }
@@ -802,7 +810,8 @@ function createSmokePuffMaterial(seed: number): {
 }
 
 /**
- * Rain-hit campfire hissing white steam wisps curling upward when atmo.rainIntensity > 0.3!
+ * Delicate wispy rain-hit campfire hiss steam curling sideways off the outer firepit stones
+ * when atmo.rainIntensity > 0.3! Strictly translucent so the roaring campfire & misty lake remain crystal clear.
  */
 function createRainSteamHissMaterial(seed: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -843,23 +852,25 @@ function createRainSteamHissMaterial(seed: number): THREE.ShaderMaterial {
       }
 
       void main() {
-        if (uIntensity <= 0.02) discard;
+        if (uIntensity <= 0.01) discard;
         vec2 p = (vUv - 0.5) * 2.0;
         float r = length(p);
         if (r >= 1.0) discard;
 
-        // Brisk curling sizzling steam wisps!
-        float n1 = noise(vUv * 4.2 + vec2(uSeed * 5.1 + sin(uTime * 3.1 + uSeed) * 0.35, -uTime * 1.45));
-        float n2 = noise(vUv * 8.4 - vec2(uTime * 1.1, uSeed * 3.3));
-        float wispy = smoothstep(0.18, 0.80, pow(1.0 - r, 1.55) * (0.68 + 0.62 * (n1 * 0.65 + n2 * 0.35)));
-        float fade = smoothstep(0.0, 0.18, uLife) * pow(max(0.0, 1.0 - uLife), 1.35);
+        // Feathery delicate wispy tendrils (ZERO opaque white marshmallow pillars!)
+        float n1 = noise(vUv * 4.8 + vec2(uSeed * 5.1 + sin(uTime * 3.1 + uSeed) * 0.45, -uTime * 1.65));
+        float n2 = noise(vUv * 10.2 - vec2(uTime * 1.25, uSeed * 3.3));
+        float n3 = noise(vUv * 16.0 + vec2(uTime * 0.9, uSeed * 1.7));
+        float turb = n1 * 0.48 + n2 * 0.34 + n3 * 0.18;
+        float wispy = smoothstep(0.28, 0.88, pow(max(0.0, 1.0 - r), 2.1) * (0.34 + 0.96 * turb));
+        float fade = smoothstep(0.0, 0.22, uLife) * pow(max(0.0, 1.0 - uLife), 1.55);
         float alpha = wispy * fade * uIntensity;
-        if (alpha < 0.006) discard;
+        if (alpha < 0.004) discard;
 
-        // Warm subtle amber firelight tint at base -> crisp bright sizzling white alpine steam!
-        vec3 steamWhite = mix(vec3(0.92, 0.96, 1.0), vec3(0.68, 0.75, 0.85), uNightFactor * 0.42);
-        vec3 baseKiss = vec3(1.45, 0.68, 0.22);
-        vec3 col = mix(steamWhite, baseKiss, pow(1.0 - uLife, 2.6) * (0.42 + 0.32 * uNightFactor));
+        // Warm amber-kissed base fading into soft translucent silver-blue mist (NEVER opaque white!)
+        vec3 coolMist = mix(vec3(0.68, 0.74, 0.82), vec3(0.42, 0.50, 0.62), clamp(uNightFactor * 0.55 + 0.25, 0.0, 1.0));
+        vec3 baseKiss = vec3(1.35, 0.56, 0.16);
+        vec3 col = mix(coolMist, baseKiss, pow(1.0 - uLife, 2.8) * (0.56 + 0.26 * uNightFactor));
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -871,7 +882,8 @@ function createRainSteamHissMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 /**
- * Creates the epic Frostspire Summit Beacon distant-visibility golden glow halo & towering warm fire pillar!
+ * Creates the epic Frostspire Summit Beacon distant-visibility warm amber-gold glow halo & subtle atmospheric plume.
+ * Carefully calibrated so standing close to the brazier NEVER washes the banner/snow into a flat white glare wall!
  */
 function createSummitBeaconAura(): {
   group: THREE.Group;
@@ -881,14 +893,15 @@ function createSummitBeaconAura(): {
   const group = new THREE.Group();
   group.name = 'FrostspireBeaconAura';
 
-  // 1. Wide warm glowing golden fire halo visible across Mirrorwater Tarn & the entire alpine valley!
-  const haloGeo = new THREE.PlaneGeometry(10.6, 10.6);
+  // 1. Tight warm translucent amber-gold corona hugging the 5m alpine flame tongues (NO opaque white haze!)
+  const haloGeo = new THREE.PlaneGeometry(6.4, 6.4);
   haloGeo.translate(0, 2.35, 0);
   const haloMat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uIntensity: { value: 0.0 },
       uNightFactor: { value: 0.0 },
+      uNearDim: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -902,17 +915,19 @@ function createSummitBeaconAura(): {
       uniform float uTime;
       uniform float uIntensity;
       uniform float uNightFactor;
+      uniform float uNearDim;
       void main() {
         if (uIntensity <= 0.01) discard;
-        vec2 p = (vUv - vec2(0.5, 0.38)) * vec2(2.0, 2.2);
+        vec2 p = (vUv - vec2(0.5, 0.42)) * vec2(2.0, 2.1);
         float r = length(p);
         if (r >= 1.0) discard;
-        float glow = pow(1.0 - r, 2.35);
-        float flick = 0.88 + 0.12 * sin(uTime * 8.4) * cos(uTime * 5.3);
-        vec3 core = vec3(4.4, 1.95, 0.48);
-        vec3 outer = vec3(1.75, 0.54, 0.12);
-        vec3 col = mix(core, outer, smoothstep(0.06, 0.74, r));
-        float alpha = glow * flick * uIntensity * (0.48 + 0.36 * uNightFactor);
+        float glow = pow(max(0.0, 1.0 - r), 2.85);
+        float flick = 0.90 + 0.10 * sin(uTime * 8.4) * cos(uTime * 5.3);
+        // Saturated rich amber-gold (low blue channel so AgX/ACES NEVER clips to flat white haze!)
+        vec3 core = vec3(1.45, 0.56, 0.10);
+        vec3 outer = vec3(0.68, 0.18, 0.025);
+        vec3 col = mix(core, outer, smoothstep(0.05, 0.72, r));
+        float alpha = clamp(glow * flick * uIntensity * (0.18 + 0.12 * uNightFactor) * uNearDim, 0.0, 0.30);
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -926,14 +941,15 @@ function createSummitBeaconAura(): {
   haloMesh.renderOrder = 3;
   group.add(haloMesh);
 
-  // 2. Towering warm golden atmospheric fire pillar rising 19.5m above Frostspire Summit (visible across the whole valley!)
-  const beamGeo = new THREE.PlaneGeometry(5.6, 19.5);
-  beamGeo.translate(0, 9.75, 0);
+  // 2. Slender warm amber-gold distant signal plume visible across Mirrorwater Tarn (subtle & translucent!)
+  const beamGeo = new THREE.PlaneGeometry(3.2, 16.5);
+  beamGeo.translate(0, 8.25, 0);
   const beamMat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uIntensity: { value: 0.0 },
       uNightFactor: { value: 0.0 },
+      uNearDim: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -947,15 +963,17 @@ function createSummitBeaconAura(): {
       uniform float uTime;
       uniform float uIntensity;
       uniform float uNightFactor;
+      uniform float uNearDim;
       void main() {
         if (uIntensity <= 0.01) discard;
         // Soft horizontal gaussian falloff (zero harsh vertical edges!)
-        float horiz = exp(-pow(abs(vUv.x - 0.5) * 4.0, 2.0));
+        float horiz = exp(-pow(abs(vUv.x - 0.5) * 4.6, 2.0));
         // Smooth vertical fade from blazing fire crown to soft golden atmospheric glow high into the stars
-        float vert = smoothstep(0.0, 0.14, vUv.y) * pow(1.0 - vUv.y, 1.55);
-        float shimmer = 0.84 + 0.16 * sin(vUv.y * 14.0 - uTime * 4.2) * cos(vUv.x * 8.0 + uTime * 2.1);
-        vec3 col = mix(vec3(3.8, 1.55, 0.34), vec3(1.55, 0.68, 0.22), vUv.y);
-        float alpha = horiz * vert * shimmer * uIntensity * (0.22 + 0.20 * uNightFactor);
+        float vert = smoothstep(0.0, 0.16, vUv.y) * pow(max(0.0, 1.0 - vUv.y), 1.75);
+        float shimmer = 0.86 + 0.14 * sin(vUv.y * 13.0 - uTime * 3.8) * cos(vUv.x * 7.0 + uTime * 2.1);
+        // Deep amber-gold tone (never washes out left screen!)
+        vec3 col = mix(vec3(1.32, 0.50, 0.09), vec3(0.54, 0.19, 0.03), vUv.y);
+        float alpha = clamp(horiz * vert * shimmer * uIntensity * (0.085 + 0.085 * uNightFactor) * uNearDim, 0.0, 0.16);
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -1000,13 +1018,14 @@ export function createCampfireVisual(
   const hearthLift = isSummitBeacon ? 0.78 : firePitModel ? 0.08 : 0.0;
 
   // 1. Soft terrain-hugging radial warm amber light-pool + contact AO decal on ground beneath fire!
-  const poolRadius = isSummitBeacon ? 10.4 : 4.4;
+  const poolRadius = isSummitBeacon ? 6.8 : 4.2;
   const lightPool = createGroundLightPool(
     structure.y,
     poolRadius,
     structure.x,
     structure.z,
-    terrain
+    terrain,
+    isSummitBeacon
   );
   group.add(lightPool.mesh);
 
@@ -1195,20 +1214,20 @@ export function createCampfireVisual(
   const sparkSys = createFireSparksSystem(sparkCount, sparkTex, sparkScale, sparkMaxPx);
   group.add(sparkSys.points);
 
-  // 7. Wind-bent rising woodsmoke column (warm-lit amber near flame base, silver-blue higher up!)
+  // 7. Delicate wind-drifted woodsmoke wisps (warm-lit amber near flame base, translucent silver-blue drifting sideways!)
   const smokeGroup = new THREE.Group();
-  smokeGroup.position.y = (isSummitBeacon ? 2.15 : 0.56) + hearthLift * 0.4;
+  smokeGroup.position.y = (isSummitBeacon ? 2.25 : 0.72) + hearthLift * 0.4;
   const smokePuffs: CampfireInstanceVisual['smokePuffs'] = [];
   const smokePlane = new THREE.PlaneGeometry(1, 1);
-  const puffCount = isSummitBeacon ? 12 : 8;
-  const smokeScale = isSummitBeacon ? 2.6 : 1.0;
+  const puffCount = isSummitBeacon ? 6 : 5;
+  const smokeScale = isSummitBeacon ? 1.55 : 0.72;
   for (let i = 0; i < puffCount; i++) {
     const seed = i * 1.37 + Math.random() * 3.1;
     const { mat, uniformSeed } = createSmokePuffMaterial(seed);
     const mesh = new THREE.Mesh(smokePlane, mat);
     mesh.frustumCulled = false;
     mesh.renderOrder = 2;
-    const maxAge = (3.1 + (i % 4) * 0.52) * (isSummitBeacon ? 1.65 : 1.0);
+    const maxAge = (2.6 + (i % 3) * 0.45) * (isSummitBeacon ? 1.45 : 1.0);
     const age = (i / puffCount) * maxAge;
     smokeGroup.add(mesh);
     smokePuffs.push({
@@ -1217,32 +1236,32 @@ export function createCampfireVisual(
       uniformSeed,
       age,
       maxAge,
-      driftX: (Math.random() - 0.5) * 0.24,
-      driftZ: (Math.random() - 0.5) * 0.24,
-      scaleBase: (0.58 + Math.random() * 0.40) * smokeScale,
+      driftX: (Math.random() - 0.5) * 0.26,
+      driftZ: (Math.random() - 0.5) * 0.26,
+      scaleBase: (0.34 + Math.random() * 0.24) * smokeScale,
       baseRot: Math.random() * Math.PI * 2,
     });
   }
   group.add(smokeGroup);
 
-  // 7b. Rain-hit steam hiss wisps curling briskly upward when atmo.rainIntensity > 0.3! (0 DC when dry!)
+  // 7b. Delicate rain-hit steam hiss wisps curling softly off the outer firepit stones when atmo.rainIntensity > 0.3! (0 DC when dry!)
   const steamHissGroup = new THREE.Group();
   steamHissGroup.name = 'CampfireRainSteamHiss';
-  steamHissGroup.position.y = (isSummitBeacon ? 1.15 : 0.28) + hearthLift * 0.42;
+  steamHissGroup.position.y = (isSummitBeacon ? 1.05 : 0.28) + hearthLift * 0.42;
   steamHissGroup.visible = false;
   const steamHissPuffs: CampfireInstanceVisual['steamHissPuffs'] = [];
-  const hissCount = isSummitBeacon ? 10 : 8;
-  const hissRimR = isSummitBeacon ? 0.92 : 0.42;
+  const hissCount = isSummitBeacon ? 5 : 4;
+  const hissRimR = isSummitBeacon ? 1.12 : 0.64;
   for (let i = 0; i < hissCount; i++) {
     const seed = i * 2.17 + Math.random() * 4.1;
     const mat = createRainSteamHissMaterial(seed);
     const mesh = new THREE.Mesh(smokePlane, mat);
     mesh.frustumCulled = false;
     mesh.visible = false;
-    mesh.renderOrder = 3;
-    const maxAge = 1.25 + Math.random() * 0.72;
+    mesh.renderOrder = 2;
+    const maxAge = 0.95 + Math.random() * 0.55;
     const age = (i / hissCount) * maxAge;
-    const angle = (i / hissCount) * Math.PI * 2 + Math.random() * 0.4;
+    const angle = (i / hissCount) * Math.PI * 2 + Math.random() * 0.5;
     steamHissGroup.add(mesh);
     steamHissPuffs.push({
       mesh,
@@ -1250,22 +1269,22 @@ export function createCampfireVisual(
       age,
       maxAge,
       angle,
-      radius: hissRimR * (0.45 + Math.random() * 0.55),
-      speed: (1.25 + Math.random() * 0.65) * (isSummitBeacon ? 2.2 : 1.0),
+      radius: hissRimR * (0.78 + Math.random() * 0.34),
+      speed: (0.85 + Math.random() * 0.45) * (isSummitBeacon ? 1.8 : 1.0),
       seed,
       baseRot: Math.random() * Math.PI * 2,
     });
   }
   group.add(steamHissGroup);
 
-  // 8. Dynamic flickering warm PointLight — castShadow = FALSE ALWAYS! (60 FPS!)
+  // 8. Dynamic flickering warm PointLight — Summit Beacon tamed to 38.0 (NO white glare wall!), castShadow = FALSE ALWAYS! (60 FPS!)
   const light = new THREE.PointLight(
-    isSummitBeacon ? 0xff8c38 : 0xff7e2c,
-    isSummitBeacon ? 105.0 : 22.0,
-    isSummitBeacon ? 74.0 : 24.0,
-    isSummitBeacon ? 1.40 : 1.65
+    isSummitBeacon ? 0xff7b26 : 0xff7e2c,
+    isSummitBeacon ? 38.0 : 18.0,
+    isSummitBeacon ? 46.0 : 22.0,
+    isSummitBeacon ? 1.68 : 1.68
   );
-  light.position.set(0, (isSummitBeacon ? 2.85 : 0.78) + hearthLift * 0.45, 0);
+  light.position.set(0, (isSummitBeacon ? 2.45 : 0.74) + hearthLift * 0.45, 0);
   light.castShadow = false;
   group.add(light);
 
@@ -1351,34 +1370,44 @@ export function updateCampfireVisual(
   lpU.uNightBoost.value = nightBoost;
   lpU.uRainDamp.value = atmo.rainIntensity;
 
-  // Epic Frostspire Summit Beacon distant glow halo & towering warm fire pillar
+  // Epic Frostspire Summit Beacon warm translucent amber-gold aura (tamed & dimmed when camera stands close — NO white glare wall!)
+  const distToCam = Math.hypot(structure.x - cameraPos.x, structure.z - cameraPos.z);
   if (cf.isSummitBeacon && cf.beaconHaloMat && cf.beaconBeamMat) {
+    const nearDim = THREE.MathUtils.lerp(0.24, 1.0, THREE.MathUtils.smoothstep(distToCam, 6.0, 26.0));
     cf.beaconHaloMat.uniforms.uTime.value = elapsed;
-    cf.beaconHaloMat.uniforms.uIntensity.value = intensity;
+    cf.beaconHaloMat.uniforms.uIntensity.value = intensity * 0.72;
     cf.beaconHaloMat.uniforms.uNightFactor.value = nightBoost;
+    cf.beaconHaloMat.uniforms.uNearDim.value = nearDim;
     cf.beaconBeamMat.uniforms.uTime.value = elapsed;
-    cf.beaconBeamMat.uniforms.uIntensity.value = intensity;
+    cf.beaconBeamMat.uniforms.uIntensity.value = intensity * 0.72;
     cf.beaconBeamMat.uniforms.uNightFactor.value = nightBoost;
+    cf.beaconBeamMat.uniforms.uNearDim.value = nearDim;
   }
 
-  // Flickering warm PointLight — STRICTLY castShadow = FALSE ALWAYS!
-  const distToCam = Math.hypot(structure.x - cameraPos.x, structure.z - cameraPos.z);
+  // Flickering warm PointLight — Summit Beacon tamed to ~38.0 (ZERO whiteout glare!), STRICTLY castShadow = FALSE ALWAYS!
   cf.light.castShadow = false;
   const lightVisibleDist = cf.isSummitBeacon ? 135.0 : 58.0;
   cf.light.visible = isBurning && distToCam < lightVisibleDist;
   if (isBurning) {
     const flick =
-      0.86 +
-      0.14 * Math.sin(elapsed * 19.1 + structure.z) +
-      0.09 * Math.cos(elapsed * 31.4 + structure.x) +
-      0.07 * Math.sin(elapsed * 11.2);
-    const nightMult = atmo.isNight ? 1.75 : atmo.weather === 'rain' || atmo.weather === 'storm' ? 1.32 : 1.0;
-    const rainDamp = 1.0 - atmo.rainIntensity * 0.10;
-    const baseLight = cf.isSummitBeacon ? 76.0 + intensity * 56.0 : 15.0 + intensity * 14.5;
+      0.88 +
+      0.12 * Math.sin(elapsed * 19.1 + structure.z) +
+      0.08 * Math.cos(elapsed * 31.4 + structure.x) +
+      0.06 * Math.sin(elapsed * 11.2);
+    const nightMult = cf.isSummitBeacon
+      ? 1.12
+      : atmo.isNight
+      ? 1.48
+      : atmo.weather === 'rain' || atmo.weather === 'storm'
+      ? 1.25
+      : 1.0;
+    const rainDamp = 1.0 - atmo.rainIntensity * 0.08;
+    // Spec: Reduce Summit Beacon PointLight intensity from 105.0 -> 38.0 (never blows out banner/snow to white!)
+    const baseLight = cf.isSummitBeacon ? 28.0 + intensity * 10.0 : 13.0 + intensity * 11.5;
     cf.light.intensity = baseLight * flick * nightMult * rainDamp;
 
-    const jitterScale = cf.isSummitBeacon ? 0.14 : 0.04;
-    const baseLightY = cf.isSummitBeacon ? 2.85 : 0.74;
+    const jitterScale = cf.isSummitBeacon ? 0.12 : 0.04;
+    const baseLightY = cf.isSummitBeacon ? 2.45 : 0.74;
     cf.light.position.set(
       Math.sin(elapsed * 13.1) * jitterScale,
       baseLightY + Math.sin(elapsed * 17.9) * jitterScale,
@@ -1440,63 +1469,71 @@ export function updateCampfireVisual(
   const camLocalX = cameraPos.x - structure.x;
   const camLocalY = cameraPos.y - structure.y;
   const camLocalZ = cameraPos.z - structure.z;
+  const camHorizDist = Math.hypot(camLocalX, camLocalZ) || 1;
+  // Lateral cross-breeze perpendicular to view-to-fire line so wispy smoke/steam drifts SIDEWAYS (NEVER vertical pillars blocking crosshair!)
+  const rightX = -camLocalZ / camHorizDist;
+  const rightZ = camLocalX / camHorizDist;
+  const windDotRight = atmo.windDirX * rightX + atmo.windDirZ * rightZ;
+  const breezeSign = Math.abs(windDotRight) > 0.12 ? Math.sign(windDotRight) : 1.0;
+  const crossBreezeX = rightX * breezeSign * (0.72 + atmo.windSpeed * 0.95);
+  const crossBreezeZ = rightZ * breezeSign * (0.72 + atmo.windSpeed * 0.95);
 
-  // Wind-bent rising woodsmoke column
-  const smokeRise = cf.isSummitBeacon ? 17.5 : 4.8;
-  const windX = atmo.windDirX * (0.45 + atmo.windSpeed * 1.65) * (cf.isSummitBeacon ? 2.5 : 0.9);
-  const windZ = atmo.windDirZ * (0.45 + atmo.windSpeed * 1.65) * (cf.isSummitBeacon ? 2.5 : 0.9);
+  // Delicate wind-drifted woodsmoke wisps (translucent, warm amber at flame base, drifting sideways with alpine breeze!)
+  const smokeRise = cf.isSummitBeacon ? 11.5 : 3.4;
+  const windX = atmo.windDirX * (0.35 + atmo.windSpeed * 1.35) * (cf.isSummitBeacon ? 1.8 : 0.7) + crossBreezeX * (cf.isSummitBeacon ? 1.4 : 1.15);
+  const windZ = atmo.windDirZ * (0.35 + atmo.windSpeed * 1.35) * (cf.isSummitBeacon ? 1.8 : 0.7) + crossBreezeZ * (cf.isSummitBeacon ? 1.4 : 1.15);
 
-  let baseSmokeR = 0.62;
-  let baseSmokeG = 0.68;
-  let baseSmokeB = 0.76;
+  let baseSmokeR = 0.42;
+  let baseSmokeG = 0.48;
+  let baseSmokeB = 0.56;
   if (atmo.isNight) {
-    baseSmokeR = 0.32;
-    baseSmokeG = 0.41;
-    baseSmokeB = 0.56;
+    baseSmokeR = 0.26;
+    baseSmokeG = 0.33;
+    baseSmokeB = 0.46;
   } else if (atmo.rainIntensity > 0.35) {
-    baseSmokeR = 0.56;
-    baseSmokeG = 0.62;
-    baseSmokeB = 0.69;
+    baseSmokeR = 0.40;
+    baseSmokeG = 0.47;
+    baseSmokeB = 0.56;
   }
 
   for (let i = 0; i < cf.smokePuffs.length; i++) {
     const puff = cf.smokePuffs[i];
-    puff.age += dt * (isBurning ? 1.0 : 0.55);
+    puff.age += dt * (isBurning ? 1.0 : 0.5);
     if (puff.age >= puff.maxAge) {
       puff.age -= puff.maxAge;
-      puff.driftX = (Math.random() - 0.5) * 0.22;
-      puff.driftZ = (Math.random() - 0.5) * 0.22;
+      puff.driftX = (Math.random() - 0.5) * 0.28;
+      puff.driftZ = (Math.random() - 0.5) * 0.28;
     }
     const t = puff.age / puff.maxAge;
-    const riseY = t * (isBurning ? smokeRise : smokeRise * 0.45);
-    const horiz = t * t;
+    const riseY = t * (isBurning ? smokeRise : smokeRise * 0.42);
+    const horiz = Math.pow(t, 1.35);
 
     puff.mesh.position.set(
-      puff.driftX + windX * horiz * (cf.isSummitBeacon ? 3.6 : 2.0) + Math.sin(elapsed * 1.7 + puff.age * 2.3) * 0.16 * t,
+      puff.driftX + windX * horiz * (cf.isSummitBeacon ? 2.4 : 1.85) + Math.sin(elapsed * 1.8 + puff.age * 2.4) * 0.22 * t,
       riseY,
-      puff.driftZ + windZ * horiz * (cf.isSummitBeacon ? 3.6 : 2.0) + Math.cos(elapsed * 1.4 + puff.age * 2.0) * 0.16 * t
+      puff.driftZ + windZ * horiz * (cf.isSummitBeacon ? 2.4 : 1.85) + Math.cos(elapsed * 1.5 + puff.age * 2.1) * 0.22 * t
     );
-    const sc = puff.scaleBase * (0.45 + t * 3.0) * (0.76 + intensity * 0.46);
-    puff.mesh.scale.set(sc, sc, 1);
+    const sc = puff.scaleBase * (0.45 + t * 1.75) * (0.82 + intensity * 0.30);
+    puff.mesh.scale.set(sc * 1.15, sc * 0.88, 1);
     puff.mesh.lookAt(camLocalX, camLocalY, camLocalZ);
-    puff.mesh.rotation.z = puff.baseRot + elapsed * 0.22 * (i % 2 === 0 ? 1 : -1);
+    puff.mesh.rotation.z = puff.baseRot + elapsed * 0.28 * (i % 2 === 0 ? 1 : -1);
 
-    const fadeIn = Math.min(1, t * 4.2);
-    const fadeOut = Math.pow(Math.max(0, 1.0 - t), 1.25);
+    const fadeIn = Math.min(1, t * 4.4);
+    const fadeOut = Math.pow(Math.max(0, 1.0 - t), 1.35);
+    const rainDamp = 1.0 - atmo.rainIntensity * 0.16;
+    // Spec: delicate, wispy, translucent (max opacity 0.22–0.32, gently lower at night/dusk) warmly amber-lit at base, drifting sideways!
+    const maxSmokeOp = cf.isSummitBeacon ? 0.26 : 0.23;
     const u = puff.mat.uniforms;
     u.uTime.value = elapsed;
     u.uHeightNorm.value = t;
-    u.uWarmGlow.value = isBurning ? (0.72 + 0.28 * Math.sin(elapsed * 11.3 + i)) * intensity : 0.0;
+    u.uWarmGlow.value = isBurning ? (0.82 + 0.18 * Math.sin(elapsed * 11.3 + i)) * intensity : 0.0;
     u.uNightFactor.value = nightBoost;
     u.uRainFactor.value = atmo.rainIntensity;
     u.uBaseColor.value.setRGB(baseSmokeR, baseSmokeG, baseSmokeB);
-    u.uOpacity.value =
-      fadeIn *
-      fadeOut *
-      (isBurning ? (cf.isSummitBeacon ? 0.34 : 0.24) + intensity * 0.14 : 0.08);
+    u.uOpacity.value = fadeIn * fadeOut * (isBurning ? (maxSmokeOp * (0.80 + 0.25 * intensity)) * rainDamp : 0.05);
   }
 
-  // Rain-hit steam hiss particles curling briskly upward from the burning fire when atmo.rainIntensity > 0.3!
+  // Delicate wispy rain-hit steam hiss curling softly SIDEWAYS off the outer stones when atmo.rainIntensity > 0.3!
   const rainHissActive = isBurning && atmo.rainIntensity > 0.28;
   cf.steamHissGroup.visible = rainHissActive;
   if (rainHissActive) {
@@ -1504,7 +1541,7 @@ export function updateCampfireVisual(
     for (let i = 0; i < cf.steamHissPuffs.length; i++) {
       const sp = cf.steamHissPuffs[i];
       sp.mesh.visible = true;
-      sp.age += dt * (0.95 + atmo.rainIntensity * 0.55);
+      sp.age += dt * (1.05 + atmo.rainIntensity * 0.45);
       if (sp.age >= sp.maxAge) {
         sp.age -= sp.maxAge;
         sp.angle = Math.random() * Math.PI * 2;
@@ -1512,22 +1549,25 @@ export function updateCampfireVisual(
       }
       const t = sp.age / sp.maxAge;
       const yRise = t * sp.speed;
-      const rad = sp.radius * (1.0 + t * 0.55);
-      const curlAng = sp.angle + t * 0.85 + Math.sin(elapsed * 2.4 + sp.seed) * 0.25;
+      const rad = sp.radius * (1.0 + t * 0.42);
+      const curlAng = sp.angle + t * 1.15 + Math.sin(elapsed * 2.8 + sp.seed) * 0.32;
+      // Drift gracefully sideways with breeze so steam NEVER forms vertical marshmallow pillars over the crosshair!
+      const lateralDrift = Math.pow(t, 1.2) * (cf.isSummitBeacon ? 2.2 : 1.35);
       sp.mesh.position.set(
-        Math.cos(curlAng) * rad + atmo.windDirX * t * t * (cf.isSummitBeacon ? 2.4 : 0.95),
+        Math.cos(curlAng) * rad + atmo.windDirX * t * t * 0.7 + crossBreezeX * lateralDrift,
         yRise,
-        Math.sin(curlAng) * rad + atmo.windDirZ * t * t * (cf.isSummitBeacon ? 2.4 : 0.95)
+        Math.sin(curlAng) * rad + atmo.windDirZ * t * t * 0.7 + crossBreezeZ * lateralDrift
       );
-      const sc = (cf.isSummitBeacon ? 1.45 : 0.42) * (0.55 + t * 2.65);
-      sp.mesh.scale.set(sc, sc * 1.25, 1);
+      const sc = (cf.isSummitBeacon ? 0.95 : 0.28) * (0.48 + t * 1.25);
+      sp.mesh.scale.set(sc * 1.25, sc * 0.85, 1);
       sp.mesh.lookAt(camLocalX, camLocalY, camLocalZ);
-      sp.mesh.rotation.z = sp.baseRot + elapsed * 0.55 * (i % 2 === 0 ? 1 : -1);
+      sp.mesh.rotation.z = sp.baseRot + elapsed * 0.65 * (i % 2 === 0 ? 1 : -1);
 
       const u = sp.mat.uniforms;
       u.uTime.value = elapsed;
       u.uLife.value = t;
-      u.uIntensity.value = hissStrength * 0.54;
+      // Spec: delicate, wispy, translucent (max opacity ~0.22–0.26!)
+      u.uIntensity.value = hissStrength * (cf.isSummitBeacon ? 0.24 : 0.22);
       u.uNightFactor.value = nightBoost;
     }
   }

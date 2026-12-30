@@ -118,6 +118,7 @@ export class GameEngine {
   private debugDirectOnly = false;
   private debugFpForce: boolean | null = null;
   private debugWaterForce: boolean | null = null;
+  private debugLockBow = false;
   private summitFireCelebrated = false;
 
   // Title vista subtle slow cinematic camera sway
@@ -239,6 +240,7 @@ export class GameEngine {
       onStartGame: () => this.startGame(),
       onContinueSave: () => this.continueFromSave(),
       onResumeGame: () => this.resumeGame(),
+      onPauseGame: () => this.setScreen('paused'),
       onReturnToTitle: () => this.returnToTitle(),
       onOpenCrafting: () => this.setScreen('crafting'),
       onCloseCrafting: () => this.resumeGame(true),
@@ -304,6 +306,7 @@ export class GameEngine {
     this.updateLoading(0.78, '安置荒野地标与历史遗迹...');
     this.landmarkProps.init(this.terrain, assets);
     this.scene.add(this.landmarkProps.group);
+    (this.vfxWildlife as unknown as { setSummitBeaconPos?: (p: Vec3) => void }).setSummitBeaconPos?.(this.landmarkProps.summitBeaconPos);
 
     this.updateLoading(0.84, '培育高山针叶林与林下生态...');
     this.forest.init(this.terrain, assets);
@@ -371,10 +374,7 @@ export class GameEngine {
         this.lastActionPulse = { type: 'hit', t: this.elapsed };
       }
     };
-    physExt.onArrowHitSound = (kind: 'wood' | 'ground' | 'water', pos: Vec3) => {
-      const mapped = kind === 'ground' ? 'wood' : kind;
-      (this.audio as unknown as { playArrowHit?: (k: 'wood' | 'flesh' | 'water', p: Vec3) => void }).playArrowHit?.(mapped, pos);
-    };
+    // Single arrow-hit callback (prevents double-playing arrow hit audio!)
     physExt.onArrowHit = (kind: 'wood' | 'flesh' | 'water', pos: Vec3) => {
       (this.audio as unknown as { playArrowHit?: (k: 'wood' | 'flesh' | 'water', p: Vec3) => void }).playArrowHit?.(kind, pos);
     };
@@ -581,15 +581,29 @@ export class GameEngine {
     this.audio.playAction('ui_click', 0.35);
   }
 
+  private getSaveSummary(): string {
+    try {
+      const raw = window.localStorage.getItem(GameEngine.SAVE_KEY);
+      if (!raw) return '';
+      const d = JSON.parse(raw) as { dayCount?: number; landmarks?: Array<{ discovered?: boolean }> };
+      const disc = Array.isArray(d.landmarks) ? d.landmarks.filter((l) => l.discovered).length : 0;
+      const day = d.dayCount || 1;
+      return `第${day}天 · 已勘察 ${disc}/5 处荒野印记`;
+    } catch {
+      return '';
+    }
+  }
+
   applySettings(patch: Partial<GameSettings>): void {
     this.settings = { ...this.settings, ...patch };
     this.renderer.shadowMap.enabled = this.settings.shadowsEnabled;
-    this.water.setQuality(this.settings.quality, this.settings.waterReflections);
+    (this.water as unknown as { setQuality: (q: string, r: boolean) => void }).setQuality(this.settings.quality, this.settings.waterReflections);
     this.postProcess.setQuality(this.settings.quality);
+    (this.survival as unknown as { setDynamicWeatherEnabled?: (en: boolean) => void }).setDynamicWeatherEnabled?.(this.settings.dynamicWeather);
     const baseDpr = window.devicePixelRatio || 1;
     const cap =
       this.settings.quality === 'ultra'
-        ? 1.4
+        ? 1.35
         : this.settings.quality === 'high'
         ? 1.15
         : 1.0;
@@ -619,6 +633,7 @@ export class GameEngine {
   togglePhotoMode(force?: boolean): void {
     const next = typeof force === 'boolean' ? force : !this.photoMode.active;
     this.photoMode.active = next;
+    this.input.setPhotoMode(next);
     if (next) {
       if (this.screen !== 'playing') this.screen = 'playing';
       this.input.exitPointerLock();
@@ -765,6 +780,9 @@ export class GameEngine {
     this.hasSaveData = false;
     this.survival.structures.length = 0;
     this.physics.syncStructureColliders(this.survival.structures);
+    (this.physics as unknown as { clearFelledColliders?: () => void; clearArrows?: () => void }).clearFelledColliders?.();
+    (this.physics as unknown as { clearArrows?: () => void }).clearArrows?.();
+    (this.audio as unknown as { resetSessionState?: () => void }).resetSessionState?.();
     this.vfxWildlife.syncStructures(this.survival.structures);
     for (const g of this.shelterStructureMeshes.values()) {
       this.scene.remove(g);
@@ -1345,6 +1363,11 @@ export class GameEngine {
   private triggerSummitBeaconClimax(): void {
     this.summitFireCelebrated = true;
     this.summitSkyBreakTimer = 45;
+    this.survival.vitals.warmth = 100;
+    this.survival.vitals.health = 100;
+    this.survival.vitals.freezing = false;
+    (this.survival as unknown as { igniteSummitBeacon?: () => void; discoverLandmark?: (id: string) => boolean }).igniteSummitBeacon?.();
+    (this.survival as unknown as { discoverLandmark?: (id: string) => boolean }).discoverLandmark?.('frostspire_summit');
     this.landmarkProps.setSummitBeaconLit(true);
     (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(true);
     (this.vfxWildlife as unknown as { launchAllBirdsAcrossLake?: () => void }).launchAllBirdsAcrossLake?.();
@@ -1532,7 +1555,9 @@ export class GameEngine {
         const prevDraw = this.survival.inventory.bowDrawAmount;
         if (bowEquipped) {
           const arrowsLeft = this.survival.inventory.items.arrow || 0;
-          if (arrowsLeft > 0 && actionInput.bowDrawHeld) {
+          if (this.debugLockBow) {
+            this.survival.inventory.bowDrawAmount = 1.0;
+          } else if (arrowsLeft > 0 && actionInput.bowDrawHeld) {
             this.survival.inventory.bowDrawAmount = Math.min(1, this.survival.inventory.bowDrawAmount + dt * 1.45);
             if (prevDraw < 0.05 && this.survival.inventory.bowDrawAmount >= 0.05) {
               this.audio.playAction('bow_draw', 0.55);
@@ -1756,6 +1781,8 @@ export class GameEngine {
     if (this.debugWaterForce !== null) this.water.group.visible = this.debugWaterForce;
     const firePositions = this.collectFirePositions();
     (this.water as unknown as { setFireSources?: (f: Array<{ pos: Vec3; intensity: number }>) => void }).setFireSources?.(firePositions);
+    const wildlifeCols = (this.vfxWildlife as unknown as { getWildlifeColliders?: () => Array<{ x: number; y: number; z: number; radius: number }> }).getWildlifeColliders?.() || [];
+    (this.physics as unknown as { setWildlifeColliders?: (c: Array<{ x: number; y: number; z: number; radius: number }>) => void }).setWildlifeColliders?.(wildlifeCols);
 
     // Align WaterSystem moonlight path strictly with SkyWeatherSystem visible moon!
     const skyExt = this.skyWeather as unknown as {
@@ -1847,18 +1874,22 @@ export class GameEngine {
         playerPos: Vec3,
         structures: PlacedStructure[],
         quality: string,
-        opts?: { torchLit?: boolean; ambientTempC?: number; inShelter?: boolean }
+        opts?: { torchLit?: boolean; ambientTempC?: number; inShelter?: boolean; summitBeaconPos?: Vec3 }
       ) => void;
     };
     vfxUpdateExt.update(dt, this.elapsed, this.atmosphere, playerPos, this.survival.structures, this.settings.quality, {
       torchLit: this.survival.inventory.equippedTool === 'torch',
       ambientTempC: this.survival.vitals.ambientTempC,
       inShelter: this.survival.vitals.isSheltered,
+      summitBeaconPos: this.landmarkProps.summitBeaconPos,
     });
 
     this.fpTools.setEquipped(this.survival.inventory.equippedTool);
     this.fpTools.setBowDraw(this.survival.inventory.bowDrawAmount);
     (this.fpTools as unknown as { setArrowCount?: (n: number) => void }).setArrowCount?.(this.survival.inventory.items.arrow || 0);
+    (this.fpTools as unknown as { setClothingVisuals?: (c: Record<string, boolean>) => void }).setClothingVisuals?.(
+      (this.survival as unknown as { clothing?: Record<string, boolean> }).clothing || {}
+    );
     this.fpTools.update(
       dt,
       this.elapsed,
@@ -1869,7 +1900,7 @@ export class GameEngine {
 
     this.updateProjectilesAndProps();
 
-    // Update 3D spatial audio (with exact curved creek distance!)
+    // Update 3D spatial audio (with exact curved creek distance + Summit Beacon fire!)
     const lakeDist = this.terrain.getLakeDistance(pp.x, pp.z);
     const terrainExt = this.terrain as unknown as { getCreekDistance?: (x: number, z: number) => number };
     const creekDist = terrainExt.getCreekDistance
@@ -1878,6 +1909,13 @@ export class GameEngine {
           Math.hypot(pp.x - WORLD_CONFIG.CREEK_START.x, pp.z - WORLD_CONFIG.CREEK_START.z),
           Math.hypot(pp.x - WORLD_CONFIG.CREEK_END.x, pp.z - WORLD_CONFIG.CREEK_END.z)
         );
+    const audioCampfires = this.survival.structures
+      .filter((s) => s.type === 'campfire')
+      .map((s) => ({ x: s.x, y: s.y, z: s.z, lit: s.lit, fuel: s.fuel }));
+    if (this.summitFireCelebrated) {
+      const bp = this.landmarkProps.summitBeaconPos;
+      audioCampfires.push({ x: bp.x, y: bp.y + 0.5, z: bp.z, lit: true, fuel: 1.0 });
+    }
     this.audio.update(dt, {
       playerPos: pp,
       forward: this.getLookDirection(),
@@ -1888,9 +1926,7 @@ export class GameEngine {
       isSheltered: this.survival.vitals.isSheltered,
       lakeDistance: lakeDist,
       creekDistance: creekDist,
-      campfires: this.survival.structures
-        .filter((s) => s.type === 'campfire')
-        .map((s) => ({ x: s.x, y: s.y, z: s.z, lit: s.lit, fuel: s.fuel })),
+      campfires: audioCampfires,
       warmth: this.survival.vitals.warmth,
       stamina: this.survival.vitals.stamina,
       health: this.survival.vitals.health,
@@ -1957,6 +1993,8 @@ export class GameEngine {
       clothing: (this.survival as unknown as { clothing?: Record<string, boolean> }).clothing,
       colorGrade: this.photoColorGrade,
       hasSaveData: this.hasSaveData,
+      saveSummary: this.getSaveSummary(),
+      summitBeaconLit: this.summitFireCelebrated || Boolean((this.survival as unknown as { summitBeaconLit?: boolean }).summitBeaconLit),
       vitals: this.survival.vitals,
       inventory: this.survival.inventory,
       player: this.physics.state,
@@ -2031,28 +2069,33 @@ export class GameEngine {
         this.triggerSummitBeaconClimax();
       },
       demoAction: (kind: 'axe_chop' | 'bow_draw' | 'underwater' | 'summit_beacon') => {
+        this.debugLockBow = false;
         this.survival.inventory.items.wood = Math.max(this.survival.inventory.items.wood || 0, 10);
         this.survival.inventory.items.stone = Math.max(this.survival.inventory.items.stone || 0, 10);
         this.survival.inventory.items.stick = Math.max(this.survival.inventory.items.stick || 0, 10);
         this.survival.inventory.items.flint = Math.max(this.survival.inventory.items.flint || 0, 10);
         if (kind === 'axe_chop') {
+          this.setTimeOfDay(9.4);
+          this.setWeather('clear');
           this.survival.tryCraft('axe', this.physics.state.position, 999, false);
           this.survival.equipTool('axe');
+          // Stand 2.3m in front of a scenic spruce trunk on the sunlit meadow edge, poised mid-chop with flying wood chips!
           const tree = this.forest.trees.find((t) => t.isChoppable && t.state === 'standing');
           if (tree) {
-            const tx = tree.x + 1.85;
-            const tz = tree.z + 0.6;
-            const yaw = Math.atan2(-(tree.x - tx), -(tree.z - tz));
+            // Position 2.4m south-southeast of tree looking slightly right of trunk so trunk frames left & sunlit valley shines right!
+            const tx = tree.x + 1.4;
+            const tz = tree.z + 1.8;
+            const yaw = Math.atan2(-(tree.x - tx), -(tree.z - tz)) + 0.28;
             const ty = this.terrain.getHeight(tx, tz);
             this.physics.setSpawn(tx, tz, yaw);
             this.physics.state.position.y = ty;
-            this.physics.state.pitch = -0.04;
+            this.physics.state.pitch = -0.05;
             this.fpTools.setEquipped('axe');
             this.fpTools.triggerSwing();
-            this.forest.chopTree(tree.id, -Math.sin(yaw), -Math.cos(yaw));
-            this.vfxWildlife.spawnWoodChips({ x: tree.x, y: tree.y + 1.25, z: tree.z }, { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, 22);
+            this.vfxWildlife.spawnWoodChips({ x: tree.x, y: tree.y + 1.25, z: tree.z }, { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, 20);
           }
         } else if (kind === 'bow_draw') {
+          this.debugLockBow = true;
           this.survival.tryCraft('bow', this.physics.state.position, 999, false);
           this.survival.tryCraft('arrows', this.physics.state.position, 999, false);
           this.survival.inventory.items.arrow = Math.max(this.survival.inventory.items.arrow || 0, 8);
@@ -2061,6 +2104,8 @@ export class GameEngine {
           this.fpTools.setEquipped('bow');
           this.fpTools.setArrowCount(8);
           this.fpTools.setBowDraw(1.0);
+          this.hasInteracted = true;
+          this.interaction = null;
           this.setTimeOfDay(16.2);
           this.setWeather('clear');
           this.physics.setSpawn(-11, 26, -0.45);
@@ -2068,18 +2113,24 @@ export class GameEngine {
         } else if (kind === 'underwater') {
           this.setTimeOfDay(12.2);
           this.setWeather('clear');
-          this.physics.setSpawn(12.5, 13.5, 1.95);
+          this.togglePhotoMode(true);
+          this.photoMode.fov = 70;
+          this.physics.setSpawn(14, 10, 2.35);
           this.physics.state.position.y = WORLD_CONFIG.LAKE_LEVEL - 0.92;
-          this.physics.state.swimming = true;
-          this.physics.state.wading = true;
-          this.physics.state.pitch = 0.22;
+          this.physics.state.swimming = false;
+          this.physics.state.wading = false;
+          this.physics.state.pitch = 0.16;
           this.fpTools.group.visible = false;
         } else if (kind === 'summit_beacon') {
-          this.setTimeOfDay(21.3);
+          this.setTimeOfDay(21.0);
           this.setWeather('clear');
-          this.physics.setSpawn(-62.5, -74.5, -2.35);
-          this.physics.state.pitch = -0.05;
+          // Stand SW of the repositioned Summit Beacon brazier (-58.0, -74.0) & banner (-58.4, -72.8) so both sit prominently on the left while the moonlit valley & lake shine across the right!
+          this.physics.setSpawn(-61.6, -74.2, -1.62);
+          this.physics.state.pitch = -0.04;
           this.survival.vitals.health = 100;
+          this.survival.vitals.warmth = 100;
+          this.survival.vitals.freezing = false;
+          for (const lm of this.landmarks) lm.discovered = true;
           this.triggerSummitBeaconClimax();
         }
       },
@@ -2116,6 +2167,22 @@ export class GameEngine {
         this.renderer.setRenderTarget(null);
         this.renderer.render(this.scene, this.camera);
         return 'rendered direct';
+      },
+      debugProfile: () => {
+        const t = () => performance.now();
+        const p: Record<string, number> = {};
+        const pp = this.physics.state.position;
+        let s = t(); this.physics.applyCameraTo(this.camera, this.settings); p.phys = +(t() - s).toFixed(2);
+        s = t(); this.skyWeather.update(0.016, this.elapsed, this.atmosphere, pp, this.settings.quality); p.sky = +(t() - s).toFixed(2);
+        s = t(); this.landmarkProps.update(0.016, this.elapsed, this.atmosphere, pp); p.landmark = +(t() - s).toFixed(2);
+        s = t(); this.terrain.update(0.016, this.elapsed, this.atmosphere, pp); p.terrain = +(t() - s).toFixed(2);
+        s = t(); this.forest.update(0.016, this.elapsed, this.atmosphere); p.forest = +(t() - s).toFixed(2);
+        s = t(); this.vegetation.update(0.016, this.elapsed, this.atmosphere, pp); p.veg = +(t() - s).toFixed(2);
+        s = t(); this.water.update(0.016, this.elapsed, this.atmosphere, this.camera, pp, 0, false, []); p.water = +(t() - s).toFixed(2);
+        s = t(); this.vfxWildlife.update(0.016, this.elapsed, this.atmosphere, pp, this.survival.structures, this.settings.quality, {}); p.vfx = +(t() - s).toFixed(2);
+        s = t(); this.fpTools.update(0.016, this.elapsed, this.physics.state, this.atmosphere, false); p.fp = +(t() - s).toFixed(2);
+        s = t(); this.audio.update(0.016, { playerPos: pp, forward: this.getLookDirection(), atmosphere: this.atmosphere, isMoving: false, isSprinting: false, isSwimming: false, isSheltered: false, lakeDistance: 20, creekDistance: 40, campfires: [], warmth: 90, stamina: 100, health: 100, underwater: false }); p.audio = +(t() - s).toFixed(2);
+        return p;
       },
       debugInspect: () => {
         let terrainVis: unknown[] = [];

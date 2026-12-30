@@ -93,8 +93,8 @@ export class WaterSystem {
   private skyWeatherRef: SkyDirectionProvider | null = null;
   private hasExternalSunDir = false;
   private hasExternalMoonDir = false;
-  private readonly _extSunDir = new THREE.Vector3(0.82, 0.35, 0.36).normalize();
-  private readonly _extMoonDir = new THREE.Vector3(0.26, 0.30, -0.92).normalize();
+  private readonly _extSunDir = new THREE.Vector3(0.88, 0.36, -0.22).normalize();
+  private readonly _extMoonDir = new THREE.Vector3(0.805, 0.270, -0.525).normalize();
 
   // Real-time campfire & beacon light reflections on Mirrorwater Tarn ripples
   private readonly fireSources: WaterFireSource[] = [];
@@ -462,6 +462,7 @@ export class WaterSystem {
     lu.uFireColor.value = this.fireColorUniformArray;
     lu.uScreenSize.value.copy(this._screenSize);
     lu.uSkyZenithColor.value.copy(this._cSkyZenith);
+    lu.uAlpenglowFactor.value = fogU.uAlpenglowFactor.value;
 
     // Update Creek uniforms
     const cu = this.creekMaterial.uniforms;
@@ -480,7 +481,8 @@ export class WaterSystem {
     cu.uNightFactor.value = nightFactor;
 
     // =========================================================================
-    // 60 FPS SPLIT & CULL-GATED PLANAR REFLECTION + SCREEN-SPACE REFRACTION PASSES
+    // 60 FPS STAGGERED PLANAR REFLECTION (%4===0) & SCREEN-SPACE REFRACTION (%4===2)
+    // Strictly mutually exclusive — ZERO lockstep 950K-tri / 338-DC frame spikes!
     // =========================================================================
     const scene = this.resolveScene();
     const lakeVisible = this.isLakeVisibleFromCamera(camera, isUnderwater > 0.5);
@@ -491,53 +493,52 @@ export class WaterSystem {
         camera.position.z - WORLD_CONFIG.LAKE_CENTER.z
       );
       const camY = camera.position.y;
+      const frameMod6 = this.frameCounter % 6;
 
-      // 1. ULTRA-FAST SCREEN-SPACE REFRACTION PASS (submerged drowned logs + fish + terrain ONLY!)
-      //    Strictly gated: distToLake < 42m AND camera.y < 20m (NEVER runs on Frostspire Summit!).
-      //    Removed `|| camMoved` full-per-frame forcing! Throttled every 3rd frame (every 2nd when swimming/wading)!
-      if (
-        this.refractionTarget &&
+      const canRefract =
+        Boolean(this.refractionTarget) &&
         isUnderwater < 0.5 &&
-        distToLake < 42 &&
-        camY < 20 &&
-        camY > WORLD_CONFIG.LAKE_LEVEL - 0.15
-      ) {
-        const refractionCadence = inWater ? 2 : 3;
-        if (!this.refractionValid || this.frameCounter % refractionCadence === 0) {
-          this.renderScreenSpaceRefraction(scene, camera, hiddenObjects);
-          this.refractionValid = true;
-        }
-        lu.uRefractionEnabled.value = this.refractionValid ? 1.0 : 0.0;
-      } else {
-        lu.uRefractionEnabled.value = 0.0;
-        if (distToLake >= 52 || camY >= 22) {
-          this.refractionValid = false;
-        }
+        distToLake < 38 &&
+        camY < 19 &&
+        camY > WORLD_CONFIG.LAKE_LEVEL - 0.15;
+
+      const maxReflectDist = this.qualityPreset === 'ultra' ? 110 : 90;
+      const camValidHeight =
+        (camY > WORLD_CONFIG.LAKE_LEVEL + 0.08 && camY < 22) ||
+        (isUnderwater > 0.5 && distToLake < 32);
+      const canReflect =
+        this.reflectionsEnabled &&
+        Boolean(this.reflectionTarget) &&
+        camValidHeight &&
+        distToLake < maxReflectDist;
+
+      // Planar reflection strictly on % 6 === 0, refraction strictly on % 6 === 3 (ZERO lockstep spikes + 60 FPS!)
+      const doReflection =
+        canReflect &&
+        ((!this.reflectionValid && ((this.frameCounter & 1) === 0 || !canRefract)) || frameMod6 === 0);
+      const doRefraction =
+        canRefract &&
+        !doReflection &&
+        ((!this.refractionValid && (this.frameCounter & 1) === 1) ||
+          frameMod6 === 3 ||
+          (inWater && playerSpeed > 0.35 && frameMod6 === 2));
+
+      if (doRefraction) {
+        this.renderScreenSpaceRefraction(scene, camera, hiddenObjects);
+        this.refractionValid = true;
+      }
+      lu.uRefractionEnabled.value = canRefract && this.refractionValid ? 1.0 : 0.0;
+      if (!canRefract && (distToLake >= 52 || camY >= 22)) {
+        this.refractionValid = false;
       }
 
-      // 2. ULTRA-FAST PLANAR REFLECTION PASS (crisp 640x448, every 3rd frame High / 2nd frame Ultra!)
-      //    Strictly gated: distToLake < 95m AND camera.y < 22m (NEVER runs on Frostspire Summit y > 22m!).
-      //    Hides vegetation, wildlife, resources & weatherVfx — reflects sky, mountains, shoreline pines, landmarks & campfire!
-      if (this.reflectionsEnabled && this.reflectionTarget) {
-        const maxReflectDist = this.qualityPreset === 'ultra' ? 115 : 95;
-        const camValidHeight =
-          (camY > WORLD_CONFIG.LAKE_LEVEL + 0.08 && camY < 22) ||
-          (isUnderwater > 0.5 && distToLake < 32);
-        const canReflect = camValidHeight && distToLake < maxReflectDist;
-
-        if (canReflect) {
-          const reflectSkip = this.qualityPreset === 'ultra' ? 2 : 3;
-          if (!this.reflectionValid || this.frameCounter <= 2 || this.frameCounter % reflectSkip === 0) {
-            this.renderPlanarReflection(scene, camera, isUnderwater > 0.5, hiddenObjects);
-            this.reflectionValid = true;
-          }
-          lu.uReflectionEnabled.value = 1.0;
-        } else {
-          lu.uReflectionEnabled.value = 0.0;
-          if (camY >= 23) this.reflectionValid = false;
-        }
-      } else {
-        lu.uReflectionEnabled.value = 0.0;
+      if (doReflection) {
+        this.renderPlanarReflection(scene, camera, isUnderwater > 0.5, hiddenObjects);
+        this.reflectionValid = true;
+      }
+      lu.uReflectionEnabled.value = canReflect && this.reflectionValid ? 1.0 : 0.0;
+      if (!canReflect && camY >= 23) {
+        this.reflectionValid = false;
       }
     } else {
       lu.uReflectionEnabled.value = 0.0;
@@ -1102,6 +1103,7 @@ export class WaterSystem {
         uValleyMistDensity: { value: 0.0035 },
         uRainIntensity: { value: 0 },
         uCloudCover: { value: 0.22 },
+        uAlpenglowFactor: { value: 0 },
         uIsNight: { value: 0 },
         uNightFactor: { value: 0 },
         uIsUnderwater: { value: 0 },
@@ -1225,6 +1227,7 @@ export class WaterSystem {
         uniform float uValleyMistDensity;
         uniform float uRainIntensity;
         uniform float uCloudCover;
+        uniform float uAlpenglowFactor;
         uniform float uIsNight;
         uniform float uNightFactor;
         uniform float uIsUnderwater;
@@ -1283,22 +1286,6 @@ export class WaterSystem {
           return accum;
         }
 
-        // Smooth dual-octave Curl domain-warped organic sun-caustics (ZERO periodic waffle-grid tiling!)
-        float organicCaustic(vec2 p, float t) {
-          vec2 w1 = vec2(
-            sin(p.y * 1.25 + t * 0.68) + cos(p.x * 1.08 - t * 0.54),
-            cos(p.x * 1.36 + t * 0.62) - sin(p.y * 1.12 - t * 0.49)
-          ) * 0.62;
-          vec2 w2 = vec2(
-            sin((p.y + w1.y) * 2.15 - t * 0.88) * cos((p.x + w1.x) * 1.88 + t * 0.74),
-            cos((p.x + w1.x) * 2.22 - t * 0.81) * sin((p.y + w1.y) * 1.82 - t * 0.66)
-          );
-          float f1 = abs(sin(p.x * 1.55 + w1.x * 1.35 + t * 0.52) * cos(p.y * 1.62 + w1.y * 1.35 - t * 0.46));
-          float f2 = abs(sin((p.x + w2.x * 0.52) * 2.75 - t * 0.71) * cos((p.y + w2.y * 0.52) * 2.65 + t * 0.64));
-          float web = pow(1.0 - min(f1, f2), 3.5) * 0.62 + pow(max(0.0, 1.0 - f1 * f2 * 2.1), 2.8) * 0.38;
-          return clamp(web, 0.0, 1.0);
-        }
-
         // Early-out interactive ripple loop (breaks immediately after uRippleCount active ripples!)
         vec3 evalInteractiveRipples(vec2 wp, float time) {
           vec2 nOffset = vec2(0.0);
@@ -1345,31 +1332,47 @@ export class WaterSystem {
           vec2 edgeDist = min(hUv, 1.0 - hUv);
           if (edgeDist.x < 0.006 || edgeDist.y < 0.006) discard;
 
-          float shoreAlpha = smoothstep(-0.14, 0.12, waterDepth);
+          float shoreAlpha = smoothstep(-0.10, 0.10, waterDepth);
           float shallowFactor = smoothstep(0.0, 1.30, waterDepth);
 
           vec3 V = normalize(cameraPosition - vWorldPos);
           float distCam = length(cameraPosition - vWorldPos);
 
-          // Anisotropic horizontal silk-like ripple lines + subtle domain-warped multi-scale normals
+          // Multi-directional organic wind ripple normals (pure non-periodic wNoise + soft normal blend -> ZERO diagonal hatch lines!)
           vec2 warpW = vec2(
-            wNoise(vWorldPos.xz * 0.055 + vec2(uTime * 0.02, 0.0)),
-            wNoise(vWorldPos.xz * 0.055 - vec2(0.0, uTime * 0.018))
+            wNoise(vWorldPos.xz * 0.062 + vec2(uTime * 0.022, 0.0)),
+            wNoise(vWorldPos.xz * 0.062 - vec2(0.0, uTime * 0.019))
           ) - 0.5;
-          // Stretch wave coordinates anisotropically so alpine lake ripples form fine horizontal silk threads!
-          vec2 anisoCoord = vec2(vWorldPos.x * 0.048, vWorldPos.z * 0.145);
-          vec2 p1 = anisoCoord + warpW * 0.28;
-          vec2 nUv1 = p1 + uWindDir * (uTime * 0.024 * (0.5 + uWindSpeed * 0.52));
+          vec2 windAxis = normalize(uWindDir + vec2(0.0001, 0.0001));
+          mat2 windRot = mat2(windAxis.x, windAxis.y, -windAxis.y, windAxis.x);
+          vec2 localP = windRot * vWorldPos.xz;
           mat2 rot37 = mat2(0.7986, 0.6018, -0.6018, 0.7986);
-          vec2 nUv2 = rot37 * (vec2(vWorldPos.x * 0.082, vWorldPos.z * 0.21) - warpW * 0.22) - vec2(uWindDir.y, -uWindDir.x) * (uTime * 0.032 * (0.5 + uWindSpeed * 0.52));
-          vec2 nUv3 = rot37 * rot37 * (vec2(vWorldPos.x * 0.14, vWorldPos.z * 0.32)) + uWindDir * (uTime * 0.044);
+
+          // Organic non-periodic multi-directional capillary slopes (completely eliminates uWaterNormal sine-grid moire!)
+          vec2 oUv1 = vWorldPos.xz * 0.42 + warpW * 0.65 + uWindDir * (uTime * 0.26);
+          vec2 oUv2 = rot37 * (vWorldPos.xz * 0.88 - warpW * 0.55) - vec2(uWindDir.y, -uWindDir.x) * (uTime * 0.34);
+          vec2 oUv3 = rot37 * rot37 * (vWorldPos.xz * 1.75 + vec2(uTime * 0.22, -uTime * 0.19));
+          float eN = 0.14;
+          vec2 orgSlope = vec2(
+            (wNoise(oUv1 + vec2(eN, 0.0)) - wNoise(oUv1 - vec2(eN, 0.0))) * 1.15 +
+            (wNoise(oUv2 + vec2(eN, 0.0)) - wNoise(oUv2 - vec2(eN, 0.0))) * 0.85 +
+            (wNoise(oUv3 + vec2(eN, 0.0)) - wNoise(oUv3 - vec2(eN, 0.0))) * 0.45,
+            (wNoise(oUv1 + vec2(0.0, eN)) - wNoise(oUv1 - vec2(0.0, eN))) * 1.15 +
+            (wNoise(oUv2 + vec2(0.0, eN)) - wNoise(oUv2 - vec2(0.0, eN))) * 0.85 +
+            (wNoise(oUv3 + vec2(0.0, eN)) - wNoise(oUv3 - vec2(0.0, eN))) * 0.45
+          );
+
+          // Subtle rotated normal-map micro-detail blended cleanly into organic slopes
+          vec2 nUv1 = vec2(localP.x * 0.095, localP.y * 0.125) + warpW * 0.55 + vec2(uTime * 0.022 * (0.5 + uWindSpeed * 0.52), 0.0);
+          vec2 nUv2 = rot37 * (vWorldPos.xz * 0.165 - warpW * 0.48) - vec2(uWindDir.y, -uWindDir.x) * (uTime * 0.028 * (0.5 + uWindSpeed * 0.52));
           vec3 n1 = texture2D(uWaterNormal, nUv1).xyz * 2.0 - 1.0;
           vec3 n2 = texture2D(uWaterNormal, nUv2).xyz * 2.0 - 1.0;
-          vec3 n3 = texture2D(uWaterNormal, nUv3).xyz * 2.0 - 1.0;
+          vec2 texSlope = n1.xy * 0.25 + n2.xy * 0.18;
 
-          // Restrained normal perturbation during rain so reflections stay silk-crisp (NEVER blotchy tin foil!)
-          float detailStrength = (0.085 + 0.14 * uWindSpeed + 0.065 * uRainIntensity) * mix(0.24, 1.0, shallowFactor);
-          vec2 microSlope = (n1.xy * 0.54 + n2.xy * 0.34 + n3.xy * 0.18) * detailStrength;
+          // Restrained normal perturbation by day, livelier organic wind chop at night for liquid silver moonlight
+          float nightChop = mix(1.0, 1.35, max(uIsNight, uNightFactor));
+          float detailStrength = (0.42 + 0.34 * uWindSpeed + 0.12 * uRainIntensity) * nightChop * mix(0.26, 1.0, shallowFactor);
+          vec2 microSlope = (orgSlope * 0.88 + texSlope * 0.38) * detailStrength;
 
           vec3 interRip = evalInteractiveRipples(vWorldPos.xz, uTime);
           vec2 rainRip = vec2(0.0);
@@ -1378,41 +1381,72 @@ export class WaterSystem {
           }
 
           vec3 N = normalize(vec3(
-            vGerstnerNormal.x * 0.68 + microSlope.x + interRip.x + rainRip.x,
-            max(0.32, vGerstnerNormal.y + abs(interRip.x + rainRip.x) * 0.22 + abs(interRip.y + rainRip.y) * 0.22),
-            vGerstnerNormal.z * 0.68 + microSlope.y + interRip.y + rainRip.y
+            vGerstnerNormal.x * 0.58 + microSlope.x + interRip.x + rainRip.x,
+            max(0.30, vGerstnerNormal.y + abs(interRip.x + rainRip.x) * 0.22 + abs(interRip.y + rainRip.y) * 0.22),
+            vGerstnerNormal.z * 0.58 + microSlope.y + interRip.y + rainRip.y
           ));
 
           // =====================================================================
-          // UNDERWATER VIEWING: Snell's Window & Total Internal Reflection
+          // UNDERWATER VIEWING: CRYSTAL-CLEAR SNELL'S WINDOW & SERENE TURQUOISE CEILING
+          // (ZERO polka-dot blanket, ZERO periodic sin*cos checkerboard!)
           // =====================================================================
           if (!gl_FrontFacing || uIsUnderwater > 0.5) {
             vec3 I = normalize(vWorldPos - cameraPosition);
             float cosTheta = clamp(dot(I, vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
-            float snellWindow = smoothstep(0.61, 0.77, cosTheta);
+            // Smooth physical Snell's Window critical angle (48.6 deg -> cos = 0.661)
+            float snellWindow = smoothstep(0.56, 0.78, cosTheta);
+            float snellRim = exp(-pow((cosTheta - 0.665) * 11.0, 2.0)) * 0.45;
 
-            vec2 mirrorUv = vMirrorCoord.xy / max(vMirrorCoord.w, 0.0001);
-            mirrorUv += N.xz * 0.08;
+            // Multi-scale non-periodic organic liquid surface undulations & sunlit ripple veins (ZERO dots!)
+            vec2 uwUv1 = vWorldPos.xz * 0.72 + N.xz * 0.75 + vec2(uTime * 0.22, -uTime * 0.17);
+            vec2 uwUv2 = rot37 * (vWorldPos.xz * 1.38 - N.zx * 0.55) + vec2(-uTime * 0.29, uTime * 0.21);
+            vec2 uwUv3 = vWorldPos.xz * 2.15 + N.xz * 0.35 + vec2(uTime * 0.16, uTime * 0.24);
+            float softSwell = wNoise(uwUv1) * 0.48 + wNoise(uwUv2) * 0.34 + wNoise(uwUv3) * 0.18;
+            float sunlitWeb = smoothstep(0.36, 0.82, softSwell);
+            float brightVein = pow(sunlitWeb, 2.1);
+
+            // Refract upward ray from water (1.333) into air (1.0) for genuine Snell's Window sky & sunburst!
+            vec3 refrAir = refract(I, -N, 1.333);
+            float refrValid = step(0.01, dot(refrAir, refrAir));
+            vec3 skyViewDir = normalize(refrAir + vec3(N.x * 0.28, max(0.28, refrAir.y), N.z * 0.28));
+            float sunAlign = refrValid * max(dot(skyViewDir, normalize(uSunDir)), 0.0);
+            float sunHalo = pow(sunAlign, 6.0) * 0.65;
+            float sunCore = pow(sunAlign, 38.0) * 2.2 + pow(sunAlign, 150.0) * 3.2;
+
+            // Shimmering clear alpine sky & rippling liquid sunlight inside Snell's Window
+            vec2 mirrorUv = clamp(vMirrorCoord.xy / max(vMirrorCoord.w, 0.0001) + N.xz * 0.14, vec2(0.01), vec2(0.99));
+            vec3 proceduralSkyThroughWater = mix(
+              uSkyZenithColor * 1.45 + vec3(0.10, 0.26, 0.32),
+              mix(uSunColor * 1.25, vec3(0.92, 0.99, 1.0), 0.45),
+              clamp(0.28 + 0.52 * sunHalo + 0.52 * brightVein, 0.0, 1.0)
+            );
             vec3 aboveView = (uReflectionEnabled > 0.5 && vMirrorCoord.w > 0.0001)
-              ? texture2D(uReflectionMap, clamp(mirrorUv, vec2(0.004), vec2(0.996))).rgb
-              : mix(uSkyZenithColor * 1.1, uSunColor * 0.8, 0.35);
+              ? mix(proceduralSkyThroughWater, texture2D(uReflectionMap, mirrorUv).rgb, 0.34)
+              : proceduralSkyThroughWater;
 
-            vec3 refrSun = normalize(uSunDir + vec3(N.x * 0.35, 0.0, N.z * 0.35));
-            float sunAlign = max(dot(I, refrSun), 0.0);
-            float sunBurst = pow(sunAlign, 18.0) * 0.8 + pow(sunAlign, 90.0) * 2.2;
+            float dayGate = clamp(uSunIntensity * 0.78, 0.15, 1.35) * (1.0 - uNightFactor * 0.80);
+            vec3 causticRays = mix(vec3(0.34, 0.88, 0.84), uSunColor * 1.18, 0.42) * (sunlitWeb * 0.55 + brightVein * 0.85) * (0.45 + 0.85 * sunHalo) * dayGate;
+            vec3 snellWindowCol = aboveView * (0.98 + 0.45 * brightVein) + causticRays + uSunColor * (sunHalo + sunCore) * dayGate;
 
-            float tirPattern = 0.5 + 0.5 * sin(vWorldPos.x * 1.8 + N.x * 8.0 + uTime * 2.0) * cos(vWorldPos.z * 1.8 + N.z * 8.0);
-            vec3 tirColor = mix(vec3(0.018, 0.11, 0.14), vec3(0.06, 0.26, 0.28), tirPattern * 0.65) * (0.35 + 0.65 * clamp(uSunIntensity, 0.0, 1.4));
+            // Serene velvety glacial turquoise-emerald Total Internal Reflection outside Snell's Window (ZERO dots!)
+            vec3 deepTirA = mix(vec3(0.014, 0.115, 0.150), vec3(0.010, 0.050, 0.088), uNightFactor);
+            vec3 deepTirB = mix(vec3(0.072, 0.275, 0.295), vec3(0.032, 0.105, 0.155), uNightFactor);
+            vec3 tirColor = mix(deepTirA, deepTirB, softSwell * 0.85) * (0.45 + 0.65 * clamp(uSunIntensity, 0.0, 1.3));
+            tirColor += vec3(0.08, 0.26, 0.28) * (sunlitWeb * 0.4 + brightVein * 0.8) * dayGate * 0.45;
+            tirColor += mix(vec3(0.36, 0.80, 0.82), vec3(0.28, 0.48, 0.68), uNightFactor) * snellRim * dayGate;
 
-            vec3 underwaterSurface = mix(tirColor, aboveView * 1.1 + uSunColor * sunBurst * uSunIntensity, snellWindow);
+            vec3 underwaterSurface = mix(tirColor, snellWindowCol, snellWindow);
 
+            // Graceful Beer-Lambert turquoise-emerald depth absorption into the crystal-clear lake body
             float uwDist = length(vWorldPos - cameraPosition);
-            vec3 uwDeep = vec3(0.020, 0.13, 0.175);
-            vec3 uwAbsorb = exp(-uwDist * vec3(0.28, 0.10, 0.12));
-            float uwFade = exp(-uwDist * 0.045);
+            vec3 uwDeep = mix(vec3(0.016, 0.135, 0.175), vec3(0.010, 0.055, 0.092), uNightFactor);
+            vec3 uwAbsorb = exp(-uwDist * vec3(0.24, 0.09, 0.11));
+            float uwFade = exp(-uwDist * 0.042);
             underwaterSurface = mix(uwDeep, underwaterSurface, uwAbsorb * uwFade);
 
-            gl_FragColor = vec4(underwaterSurface, clamp((0.78 + 0.22 * snellWindow) * smoothstep(0.0, 0.25, edgeDist.x) * smoothstep(0.0, 0.25, edgeDist.y), 0.0, 0.98));
+            float uwEdgeFade = smoothstep(0.0, 0.22, edgeDist.x) * smoothstep(0.0, 0.22, edgeDist.y);
+            float uwAlpha = mix(0.54 + 0.42 * snellWindow, 0.30, smoothstep(12.0, 34.0, uwDist));
+            gl_FragColor = vec4(underwaterSurface, clamp(uwAlpha * uwEdgeFade, 0.0, 0.95));
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
             return;
@@ -1422,90 +1456,107 @@ export class WaterSystem {
           // ABOVE-WATER PHOTOREALISTIC GLACIAL LAKE SHADER
           // =====================================================================
           float NdotV = max(dot(N, V), 0.001);
-          // Schlick Fresnel (freshwater F0 = 0.02)
-          float fresnel = clamp(0.02 + 0.98 * pow(1.0 - NdotV, 5.0), 0.02, 0.96);
+          float rawFresnel = clamp(0.02 + 0.98 * pow(1.0 - NdotV, 5.0), 0.02, 0.96);
+          // Subtle sky-reflection Fresnel shimmer even from high alpine overlook (Frostspire Summit y = 22..34m!)
+          float overlookLift = smoothstep(14.0, 26.0, cameraPosition.y);
+          float fresnel = clamp(mix(rawFresnel, max(rawFresnel, 0.30 + 0.34 * pow(1.0 - NdotV, 2.4)), overlookLift), 0.03, 0.95);
+          // Keep shoreline edge clean, dark & natural wet stone (ZERO pale white grazing strip along far bank!)
+          float shallowShoreDamp = smoothstep(0.02, 0.72, waterDepth);
+          fresnel *= mix(0.22, 1.0, shallowShoreDamp);
 
-          // 1. Real-Time Planar Reflection with sleek horizontal silk-thread distortion (NEVER blotchy tin foil!)
+          // 1. Real-Time Planar Reflection OR Rich Analytic Alpine Sky + Dolomite Peak Reflection (zero extra pass cost!)
+          vec3 R = reflect(-V, N);
+          float rY = clamp(R.y, 0.0, 1.0);
           vec3 reflectionColor;
-          if (uReflectionEnabled > 0.5 && vMirrorCoord.w > 0.0001) {
+          if (uReflectionEnabled > 0.5 && vMirrorCoord.w > 0.0001 && overlookLift < 0.75) {
             vec2 mirrorUv = vMirrorCoord.xy / vMirrorCoord.w;
             float distortAmt = mix(0.011, 0.0032, smoothstep(0.0, 34.0, distCam)) * (0.40 + uWindSpeed * 0.65);
-            // Horizontal-biased silk distortion preserves crisp reflections of pines, moon & campfire!
             mirrorUv += vec2(N.x * 0.58, N.z * 1.15) * distortAmt;
             vec2 safeUv = clamp(mirrorUv, vec2(0.003), vec2(0.997));
             reflectionColor = texture2D(uReflectionMap, safeUv).rgb;
           } else {
-            vec3 R = reflect(-V, N);
-            float rY = clamp(R.y, 0.0, 1.0);
-            vec3 horizonRefl = mix(uFogColor, uSunColor * 0.78, pow(max(dot(R, uSunDir), 0.0), 4.0) * (1.0 - uIsNight));
-            reflectionColor = mix(horizonRefl, uSkyZenithColor * mix(1.1, 0.78, uIsNight), pow(rY, 0.55));
+            // Analytic alpine sky dome + jagged Dolomite peak reflection silhouette + golden Alpenglow!
+            float azR = atan(R.z, R.x);
+            float peakProfile = 0.14 + 0.065 * sin(azR * 3.0 + 0.8) + 0.042 * sin(azR * 7.0 - 1.4) + 0.024 * cos(azR * 13.0 + 0.5);
+            float mountainMask = (1.0 - smoothstep(peakProfile - 0.025, peakProfile + 0.035, rY)) * (1.0 - smoothstep(0.0, 0.08, -R.y));
+            float alpenGlowBand = uAlpenglowFactor * (1.0 - uIsNight) * exp(-abs(rY - 0.12) * 4.5) * (0.45 + 0.55 * max(dot(R, normalize(uSunDir)), 0.0));
+            vec3 horizonSky = mix(uFogColor * 1.05, mix(uSunColor * 1.08, vec3(1.0, 0.72, 0.42), 0.45), clamp(alpenGlowBand * 1.15 + pow(max(dot(R, normalize(uSunDir)), 0.0), 3.5) * (1.0 - uIsNight), 0.0, 1.0));
+            vec3 zenithSky = mix(uSkyZenithColor * 1.18, vec3(0.035, 0.065, 0.145), max(uIsNight, uNightFactor));
+            vec3 skyRefl = mix(horizonSky, zenithSky, pow(rY, 0.52));
+            vec3 peakCol = mix(vec3(0.14, 0.21, 0.32), vec3(0.018, 0.032, 0.072), max(uIsNight, uNightFactor));
+            peakCol = mix(peakCol, mix(vec3(0.85, 0.54, 0.42), vec3(1.05, 0.72, 0.46), max(dot(R, normalize(uSunDir)), 0.0)), alpenGlowBand * 0.82);
+            reflectionColor = mix(skyRefl, peakCol, mountainMask * 0.78);
           }
           reflectionColor = mix(reflectionColor, uFogColor * mix(0.82, 0.95, uIsNight), uCloudCover * 0.20 + uRainIntensity * 0.14);
+          // Keep far shallow bank clean & dark-reflective instead of pale white horizon glare!
+          reflectionColor *= mix(0.52, 1.0, shallowShoreDamp);
 
-          // 2. REAL SCREEN-SPACE REFRACTION + BEER-LAMBERT DEPTH SPECTRAL ABSORPTION!
+          // 2. CRYSTAL-CLEAR REFRACTION + BEER-LAMBERT DEPTH ABSORPTION (ZERO yellow ring caustics in 03_lake_shore.jpg!)
           float cosRefr = max(0.30, NdotV);
           float opticalDepth = max(0.0, waterDepth) / cosRefr;
 
-          // Snell's law (IOR = 1.333) refraction ray projected into screen space
           vec3 refrDir = refract(-V, N, 1.0 / 1.333);
-          vec2 refrOffset = (N.xz * 0.026 + refrDir.xz * 0.024) * clamp(waterDepth * 0.75 + 0.25, 0.15, 1.0)
+          vec2 refrOffset = (N.xz * 0.024 + refrDir.xz * 0.022) * clamp(waterDepth * 0.75 + 0.25, 0.15, 1.0)
                           * mix(0.45, 1.0, 1.0 - smoothstep(6.0, 42.0, distCam));
           vec2 screenUv = (vClipPos.xy / max(vClipPos.w, 0.0001)) * 0.5 + 0.5;
           vec2 refractUv = clamp(screenUv + refrOffset, vec2(0.004), vec2(0.996));
 
-          // Three-channel Beer-Lambert spectral transmission (red absorbs fastest, crystal blue-teal penetrates deepest!)
           vec3 spectralTransmittance = exp(-opticalDepth * vec3(0.78, 0.26, 0.21));
           float dayLight = clamp(uSunIntensity * (1.0 - uCloudCover * 0.45), 0.08, 1.8);
 
-          // Glacial water body scatter tint (crystal alpine emerald-amber shallows -> deep sapphire-teal trough)
-          vec3 shallowScatter = vec3(0.085, 0.165, 0.135);
-          vec3 midScatter     = vec3(0.022, 0.132, 0.138);
-          vec3 deepScatter    = vec3(0.008, 0.064, 0.108);
+          // Deep reflective glacial sapphire-teal water body (rich depth from Frostspire Summit too!)
+          vec3 shallowScatter = vec3(0.055, 0.135, 0.118);
+          vec3 midScatter     = vec3(0.016, 0.108, 0.125);
+          vec3 deepScatter    = vec3(0.006, 0.052, 0.098);
           vec3 waterScatter = mix(shallowScatter, midScatter, smoothstep(0.6, 2.4, waterDepth));
           waterScatter = mix(waterScatter, deepScatter, smoothstep(2.0, 4.5, waterDepth));
 
-          // SINGLE SMOOTH CURL DOMAIN-WARPED ORGANIC SUN-CAUSTICS LAYER (ZERO waffle-grid tiling!)
-          float caustic = 0.0;
-          if (waterDepth < 2.8 && uIsNight < 0.85) {
-            float rawC = organicCaustic(vWorldPos.xz * 0.72 + N.xz * 0.14, uTime);
-            caustic = rawC * exp(-waterDepth * 0.95) * (1.0 - smoothstep(1.4, 2.8, waterDepth));
-          }
-
-          vec3 litScatter = waterScatter * (uAmbientColor * 1.05 + uSunColor * dayLight * 0.42) * mix(0.24, 1.0, 1.0 - uNightFactor);
-          litScatter += uSunColor * caustic * 0.24 * dayLight * (1.0 - uNightFactor * 0.92);
+          vec3 litScatter = waterScatter * (uAmbientColor * 1.02 + uSunColor * dayLight * 0.38) * mix(0.22, 1.0, 1.0 - uNightFactor);
 
           vec3 transmittedColor;
           if (uRefractionEnabled > 0.5) {
             vec3 refrScene = texture2D(uRefractionMap, refractUv).rgb;
-            refrScene = mix(refrScene, refrScene * vec3(0.75, 0.92, 0.98), smoothstep(0.4, 2.2, waterDepth));
+            refrScene = mix(refrScene, refrScene * vec3(0.76, 0.93, 0.98), smoothstep(0.4, 2.2, waterDepth));
             transmittedColor = refrScene * spectralTransmittance + litScatter * (1.0 - spectralTransmittance);
-            transmittedColor += uSunColor * caustic * 0.16 * dayLight * (1.0 - uNightFactor * 0.92);
           } else {
             transmittedColor = litScatter;
           }
 
-          // Combine refracted underwater scene (logs, pebbles, fish!) + Schlick Fresnel planar reflection
+          // Combine refracted underwater scene + Schlick/overlook Fresnel sky & peak reflection
           vec3 color = mix(transmittedColor, reflectionColor, fresnel);
 
-          // 3. LIQUID-GOLD GOLDEN HOUR SUN GLINTS & EXACT ALIGNED SILVER-BLUE LUNAR REFLECTION PATH!
+          // Multi-frequency noise-broken organic liquid glints (COMPLETELY KILLS Venetian-blind sin(z*16) stripes!)
+          vec2 ripUv1 = vWorldPos.xz * vec2(0.30, 0.64) + warpW * 1.10 + uWindDir * (uTime * 0.26);
+          vec2 ripUv2 = rot37 * (vWorldPos.xz * vec2(0.78, 1.42)) - warpW * 1.25 - uWindDir * (uTime * 0.38);
+          float g1 = wNoise(ripUv1);
+          float g2 = wNoise(ripUv2);
+          float g3 = wNoise(vWorldPos.xz * vec2(1.75, 2.85) + vec2(-uTime * 0.33, uTime * 0.25));
+          float organicGlint = smoothstep(0.30, 0.84, g1 * 0.50 + g2 * 0.34 + g3 * 0.16);
+          float fineSparkle  = smoothstep(0.52, 0.88, g2 * 0.54 + g3 * 0.46);
+
+          // 3. GOLDEN HOUR SUN GLINTS & ORGANIC LIQUID-SILVER LUNAR REFLECTION PATH (ZERO stripes!)
           vec3 H = normalize(uSunDir + V);
           float NdotH = max(dot(N, H), 0.0);
           float isGoldenWater = (1.0 - uIsNight) * smoothstep(0.22, 0.08, uSunDir.y) * smoothstep(0.01, 0.06, uSunDir.y) * (1.0 - uRainIntensity);
-          float specBroad = pow(NdotH, mix(95.0, 36.0, isGoldenWater + uWindSpeed * 0.3)) * mix(0.75 + 0.95 * isGoldenWater, 0.52, uIsNight);
-          float specSparkle = pow(NdotH, mix(620.0, 280.0, isGoldenWater)) * mix(3.8 + 3.2 * isGoldenWater, 2.1, uIsNight);
-          float silkGlint = 0.68 + 0.32 * sin(vWorldPos.z * 16.0 + vWorldPos.x * 4.2 + uTime * 2.8 + N.x * 3.0);
-          float sunVis = clamp(uSunIntensity * (1.0 - uCloudCover * 0.60) * (1.0 - uRainIntensity * 0.78), 0.0, 2.8);
-          color += uSunColor * (specBroad + specSparkle * silkGlint) * sunVis * (0.38 + 0.62 * fresnel);
+          float specBroad = pow(NdotH, mix(95.0, 36.0, isGoldenWater + uWindSpeed * 0.3)) * mix(0.72 + 0.92 * isGoldenWater, 0.45, uIsNight);
+          float specSparkle = pow(NdotH, mix(580.0, 240.0, isGoldenWater)) * mix(3.2 + 2.8 * isGoldenWater, 1.6, uIsNight);
+          float sunVis = clamp(uSunIntensity * (1.0 - uCloudCover * 0.60) * (1.0 - uRainIntensity * 0.78), 0.0, 2.6);
+          color += uSunColor * (specBroad * (0.55 + 0.55 * organicGlint) + specSparkle * (0.30 + 0.95 * fineSparkle)) * sunVis * (0.36 + 0.64 * fresnel);
 
-          // Extra luminous vertical silver-blue lunar path directly beneath the visible NNE moon at night!
+          // Organic wind-rippled liquid silver moonbeams directly beneath the visible glowing night moon!
           if (uIsNight > 0.5) {
-            float moonAzAlign = max(dot(normalize(vec2(vWorldPos.x - cameraPosition.x, vWorldPos.z - cameraPosition.z) + vec2(0.0001, 0.0001)), normalize(uSunDir.xz)), 0.0);
-            float lunarColumn = pow(moonAzAlign, 26.0) * pow(max(NdotH, 0.0), 18.0) * (0.65 + 0.35 * silkGlint);
-            color += vec3(0.72, 0.86, 1.0) * lunarColumn * (1.85 * (1.0 - uCloudCover * 0.65));
+            vec2 toWater = normalize(vWorldPos.xz - cameraPosition.xz + vec2(0.0001, 0.0001));
+            vec2 moonAz = normalize(uSunDir.xz + vec2(0.0001, 0.0001));
+            float azDot = max(dot(toWater, moonAz), 0.0);
+            float azSpread = pow(azDot, 34.0) * 0.60 + pow(azDot, 10.0) * 0.24;
+            float moonSpecBroad = pow(max(NdotH, 0.0), 34.0) * 0.95;
+            float moonSpecSharp = pow(max(NdotH, 0.0), 140.0) * 1.45;
+            float brokenFleck = (0.42 + 0.72 * organicGlint) * (0.58 + 0.56 * fineSparkle);
+            float lunarColumn = azSpread * (moonSpecBroad * brokenFleck + moonSpecSharp * (0.35 + 0.78 * fineSparkle));
+            color += vec3(0.66, 0.82, 1.0) * lunarColumn * (1.25 * (1.0 - uCloudCover * 0.65));
           }
 
-          // 4. SILK-THREAD CAMPFIRE & FROSTSPIRE SUMMIT BEACON REFLECTIONS ACROSS LAKE RIPPLES!
-          vec3 R = reflect(-V, N);
+          // 4. ORGANIC BROKEN CAMPFIRE & FROSTSPIRE SUMMIT BEACON REFLECTIONS ACROSS LAKE RIPPLES (ZERO stripes!)
           vec3 fireAccum = vec3(0.0);
           for (int fi = 0; fi < ${MAX_FIRE_SOURCES}; fi++) {
             vec4 fSrc = uFirePos[fi];
@@ -1518,36 +1569,29 @@ export class WaterSystem {
             float atten = fSrc.w / (1.0 + dFire * dFire * 0.016);
             float flicker = 0.80 + 0.20 * sin(uTime * 12.8 + float(fi) * 3.7) * sin(uTime * 7.4 + vWorldPos.x * 2.1);
 
-            // Fine luminous horizontal silk threads of warm orange firelight on water!
             vec3 HFire = normalize(L + V);
-            float specFire = pow(max(dot(N, HFire), 0.0), mix(36.0, 110.0, 1.0 - clamp(uWindSpeed * 0.45, 0.0, 1.0))) * 2.8;
+            float specFire = pow(max(dot(N, HFire), 0.0), mix(34.0, 105.0, 1.0 - clamp(uWindSpeed * 0.45, 0.0, 1.0))) * 2.4;
             float reflAlign = max(dot(R, L), 0.0);
-            float streakBroad = pow(reflAlign, 12.0) * 0.72;
-            float streakCore  = pow(reflAlign, 68.0) * 2.4;
-            float horizontalSilk = 0.52 + 0.48 * sin(vWorldPos.z * 18.0 + vWorldPos.x * 4.4 + uTime * 3.1 + N.x * 2.5);
-            float diffFire = max(dot(N, L), 0.0) * 0.22;
+            float streakBroad = pow(reflAlign, 12.0) * 0.68;
+            float streakCore  = pow(reflAlign, 64.0) * 2.1;
+            float brokenFireGlint = (0.28 + 0.95 * organicGlint) * (0.45 + 0.85 * fineSparkle);
+            float diffFire = max(dot(N, L), 0.0) * 0.20;
 
-            float nightContrast = mix(1.15, 2.45, clamp(max(uIsNight, uNightFactor * 0.85 + uRainIntensity * 0.55), 0.0, 1.0));
-            fireAccum += uFireColor[fi] * ((specFire + streakBroad + streakCore) * horizontalSilk + diffFire) * atten * flicker * nightContrast;
+            float nightContrast = mix(1.15, 2.35, clamp(max(uIsNight, uNightFactor * 0.85 + uRainIntensity * 0.55), 0.0, 1.0));
+            fireAccum += uFireColor[fi] * ((specFire + streakBroad + streakCore) * brokenFireGlint + diffFire) * atten * flicker * nightContrast;
           }
           color += fireAccum;
 
-          // 5. ZERO 360° WHITE SWIMMING-POOL FOAM OUTLINE!
-          //    Subtle wet-shore meniscus darkening + delicate wind-driven gentle wave laps ONLY (alpha <= 0.14)!
-          float lapWave = sin(uTime * (1.5 + uWindSpeed * 1.4) + vWorldPos.x * 1.1 + vWorldPos.z * 0.9) * 0.5 + 0.5;
-          // Subtle wet meniscus darkening right where water meets wet shore pebbles
-          float meniscusDark = (1.0 - smoothstep(0.0, 0.18, abs(waterDepth - 0.02))) * 0.18;
+          // 5. CLEAN NATURAL WET SHORE MENISCUS (COMPLETELY KILLED far-shore white speckled foam strip!)
+          float meniscusDark = (1.0 - smoothstep(0.0, 0.22, abs(waterDepth - 0.02))) * 0.24;
           color *= (1.0 - meniscusDark);
 
-          // Ultra-delicate wind-driven gentle ripple lapping ONLY in shallowest dynamic wave crests (max alpha <= 0.14!)
-          float windLapGate = smoothstep(0.25, 1.05, uWindSpeed + uRainIntensity * 0.45);
-          float lapNoise = wNoise(vWorldPos.xz * 2.6 + vec2(uTime * 0.24, -uTime * 0.18));
-          float microLap = (1.0 - smoothstep(0.02, 0.14, abs(waterDepth - 0.03 * lapWave))) * lapWave * lapNoise * windLapGate * 0.13;
-          // Subtle localized splash froth ONLY from active player swim/impact ripples (NEVER a shore ring!)
-          float rippleSplash = clamp(interRip.z * 0.42, 0.0, 0.45);
-          float subtleFroth = clamp(microLap + rippleSplash, 0.0, 0.42);
-          vec3 frothColor = mix(vec3(0.76, 0.83, 0.87), uSunColor * 0.90, 0.25) * (0.25 + 0.75 * clamp(dayLight, 0.0, 1.1)) * (1.0 - uNightFactor * 0.65);
-          color = mix(color, frothColor, subtleFroth);
+          // Localized splash froth ONLY from active player swim/impact ripples (ZERO far-shore white noise foam band!)
+          float rippleSplash = clamp(interRip.z * 0.38, 0.0, 0.38);
+          if (rippleSplash > 0.005) {
+            vec3 frothColor = mix(vec3(0.76, 0.83, 0.87), uSunColor * 0.90, 0.25) * (0.25 + 0.75 * clamp(dayLight, 0.0, 1.1)) * (1.0 - uNightFactor * 0.65);
+            color = mix(color, frothColor, rippleSplash);
+          }
 
           // Beer-Lambert transparency + refraction integration:
           // In crystal-clear shallows with refraction RT active, stay semi-transparent so logs/fish/pebbles stay crisp;

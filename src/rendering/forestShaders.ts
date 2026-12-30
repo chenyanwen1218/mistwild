@@ -9,8 +9,11 @@ export interface ForestShaderUniforms {
   uSunColor: { value: THREE.Color };
   uSunIntensity: { value: number };
   uWetness: { value: number };
+  uRainIntensity: { value: number };
   uSnowLineY: { value: number };
   uSnowAmount: { value: number };
+  uCanFrost: { value: number };
+  uAmbientTempC: { value: number };
   uAmbientBoost: { value: number };
   uNightFactor: { value: number };
   uPlayerPos: { value: THREE.Vector3 };
@@ -26,8 +29,11 @@ export function createForestShaderUniforms(): ForestShaderUniforms {
     uSunColor: { value: new THREE.Color(1.0, 0.94, 0.84) },
     uSunIntensity: { value: 2.4 },
     uWetness: { value: 0.0 },
-    uSnowLineY: { value: 22.5 },
-    uSnowAmount: { value: 0.5 },
+    uRainIntensity: { value: 0.0 },
+    uSnowLineY: { value: 17.5 },
+    uSnowAmount: { value: 0.45 },
+    uCanFrost: { value: 0.5 },
+    uAmbientTempC: { value: 11.0 },
     uAmbientBoost: { value: 0.0 },
     uNightFactor: { value: 0.0 },
     uPlayerPos: { value: new THREE.Vector3(-14, 6.5, 38) },
@@ -139,24 +145,24 @@ export function createConiferNeedleTexture(
   const tipY = size * 0.08;
   drawTwig(baseX, baseY, baseX, tipY, species === 'pine' ? 8 : 5.5, 0.90);
 
-  const tiers = species === 'pine' ? 10 : 13;
-  const needleBase = species === 'pine' ? 54 : 42;
+  const tiers = species === 'pine' ? 11 : 12;
+  const needleBase = species === 'pine' ? 48 : 34;
   for (let i = 0; i < tiers; i++) {
     const t = (i + 0.6) / (tiers + 0.4);
-    const sy = baseY - 34 - t * (baseY - tipY - 58);
-    const env = Math.sin(Math.pow(t, 0.62) * Math.PI * 0.94) * (0.84 + rand() * 0.22);
-    const sideLen = Math.max(42, (species === 'pine' ? 340 : 355) * env);
+    const sy = baseY - 36 - t * (baseY - tipY - 64);
+    const env = Math.sin(Math.pow(t, 0.62) * Math.PI * 0.92) * (i % 2 === 0 ? 0.94 : 0.78) * (0.80 + rand() * 0.22);
+    const sideLen = Math.max(42, (species === 'pine' ? 340 : 385) * env);
 
     for (let s = -1; s <= 1; s += 2) {
-      const ang = -Math.PI * 0.5 + s * (0.98 + (1 - t) * 0.26 + (rand() - 0.5) * 0.20);
-      const ex = Math.max(32, Math.min(size - 32, baseX + Math.cos(ang) * sideLen));
-      const ey = Math.max(28, Math.min(size - 28, sy + Math.sin(ang) * sideLen * 0.80));
-      drawTwig(baseX, sy, ex, ey, Math.max(1.5, 3.6 * (1 - t * 0.55)), 0.88);
+      const ang = -Math.PI * 0.5 + s * (1.02 + (1 - t) * 0.30 + (rand() - 0.5) * 0.24);
+      const ex = Math.max(28, Math.min(size - 28, baseX + Math.cos(ang) * sideLen));
+      const ey = Math.max(26, Math.min(size - 26, sy + Math.sin(ang) * sideLen * 0.84));
+      drawTwig(baseX, sy, ex, ey, Math.max(1.4, 2.8 * (1 - t * 0.55)), 0.86);
       const actualAng = Math.atan2(ey - sy, ex - baseX);
       const actualLen = Math.hypot(ex - baseX, ey - sy);
-      drawFeatherySpray(baseX, sy, actualAng, actualLen, 0.88, Math.max(9, Math.floor(actualLen / 9)), 0.52 + t * 0.34, needleBase);
+      drawFeatherySpray(baseX, sy, actualAng, actualLen, 0.92, Math.max(8, Math.floor(actualLen / 12)), 0.58 + t * 0.34, needleBase);
     }
-    drawFeatherySpray(baseX, sy, -Math.PI * 0.5, 50, 0.85, 11, 0.82, needleBase * 0.88);
+    drawFeatherySpray(baseX, sy, -Math.PI * 0.5, 42, 0.85, 9, 0.84, needleBase * 0.82);
   }
 
   const img = ctx.getImageData(0, 0, size, size);
@@ -262,8 +268,12 @@ export function patchConiferFoliageMaterial(
     shader.uniforms.uSunColor = uniforms.uSunColor;
     shader.uniforms.uSunIntensity = uniforms.uSunIntensity;
     shader.uniforms.uWetness = uniforms.uWetness;
+    shader.uniforms.uRainIntensity = uniforms.uRainIntensity;
     shader.uniforms.uSnowLineY = uniforms.uSnowLineY;
     shader.uniforms.uSnowAmount = uniforms.uSnowAmount;
+    shader.uniforms.uCanFrost = uniforms.uCanFrost;
+    shader.uniforms.uAmbientTempC = uniforms.uAmbientTempC;
+    shader.uniforms.uAmbientBoost = uniforms.uAmbientBoost;
     shader.uniforms.uNightFactor = uniforms.uNightFactor;
     shader.uniforms.uShudder = shudderUniform;
 
@@ -393,8 +403,11 @@ export function patchConiferFoliageMaterial(
         uniform vec3 uSunColor;
         uniform float uSunIntensity;
         uniform float uWetness;
+        uniform float uRainIntensity;
         uniform float uSnowLineY;
         uniform float uSnowAmount;
+        uniform float uCanFrost;
+        uniform float uAmbientTempC;
         uniform float uAmbientBoost;
         uniform float uNightFactor;
         varying vec3 vFoliageWorldPos;
@@ -403,31 +416,31 @@ export function patchConiferFoliageMaterial(
         varying float vSnowCatch;
 
         float fHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+          p3 += dot(p3, p3.yzx + 33.33);
+          return fract((p3.x + p3.y) * p3.z);
         }
 
         float fNoise2D(vec2 p) {
           vec2 i = floor(p);
           vec2 f = fract(p);
           f = f * f * (3.0 - 2.0 * f);
-          float a = fHash(i);
-          float b = fHash(i + vec2(1.0, 0.0));
-          float c = fHash(i + vec2(0.0, 1.0));
-          float d = fHash(i + vec2(1.0, 1.0));
-          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+          vec4 h = fract(sin(vec4(
+            dot(i, vec2(127.1, 311.7)),
+            dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7)),
+            dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7)),
+            dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))
+          )) * 43758.5453);
+          return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
         }
-
-        float fFbm(vec2 p) {
-          float v = 0.0;
-          float a = 0.52;
-          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-          for (int i = 0; i < 3; i++) {
-            v += a * fNoise2D(p);
-            p = rot * p * 2.04 + vec2(19.3, 7.1);
-            a *= 0.48;
-          }
-          return v;
-        }
+        `
+      )
+      .replace(
+        '#include <alphatest_fragment>',
+        /* glsl */ `
+        #ifdef USE_ALPHATEST
+          if (diffuseColor.a < alphaTest) discard;
+        #endif
         `
       )
       .replace(
@@ -436,57 +449,56 @@ export function patchConiferFoliageMaterial(
         #include <color_fragment>
         vec3 worldN = normalize(vFoliageWorldNormal);
         float nightClamped = clamp(uNightFactor, 0.0, 1.0);
+        float rainClamped = clamp(uRainIntensity, 0.0, 1.0);
 
         // Authentic Deep Alpine Spruce Forest Green Calibration & Strong Interior Canopy AO!
-        // Deep shadow interior [0.07, 0.14, 0.07] -> rich evergreen [0.18, 0.31, 0.15] -> muted olive tips [0.30, 0.42, 0.19]
         float lumaRaw = dot(diffuseColor.rgb, vec3(0.24, 0.64, 0.12));
-        float canopyAO = mix(1.06, 0.48, vCanopyInner);
+        float canopyAO = mix(1.08, 0.72, vCanopyInner);
         float tipSun = (1.0 - vCanopyInner) * smoothstep(0.08, 0.48, lumaRaw);
 
-        // Gently calibrate needle hue into deep, natural Alpine evergreen (NEVER fluorescent lime!)
-        vec3 deepPineShadow = vec3(0.07, 0.14, 0.07);
-        vec3 richEvergreen  = vec3(0.16, 0.28, 0.13);
-        vec3 warmOliveTip   = vec3(0.28, 0.39, 0.18);
+        vec3 deepPineShadow = vec3(0.08, 0.16, 0.08);
+        vec3 richEvergreen  = vec3(0.18, 0.32, 0.15);
+        vec3 warmOliveTip   = vec3(0.30, 0.42, 0.19);
         vec3 calibratedNeedle = mix(deepPineShadow, richEvergreen, smoothstep(0.0, 0.55, lumaRaw));
-        calibratedNeedle = mix(calibratedNeedle, warmOliveTip, smoothstep(0.45, 1.0, tipSun) * 0.52);
-        // Blend 42% calibrated authentic alpine tone + 58% textured albedo so needle detail stays crisp & rich (NEVER crushed black!)
-        diffuseColor.rgb = mix(diffuseColor.rgb * vec3(0.86, 0.96, 0.80), calibratedNeedle * (0.75 + 1.15 * lumaRaw), 0.42) * canopyAO;
+        calibratedNeedle = mix(calibratedNeedle, warmOliveTip, smoothstep(0.45, 1.0, tipSun) * 0.48);
+        diffuseColor.rgb = mix(diffuseColor.rgb * vec3(0.90, 0.99, 0.84), calibratedNeedle * (0.78 + 1.12 * lumaRaw), 0.38) * canopyAO;
 
-        // Organic subtle spatial hue variation across alpine forest groves
+        // Fast sine-free spatial grove hue variation
         float vSeed = fHash(floor(vFoliageWorldPos.xz * 0.16));
-        vec3 warmShift = vec3(1.06, 1.03, 0.90);
-        vec3 coolShift = vec3(0.92, 1.02, 1.02);
-        diffuseColor.rgb *= mix(coolShift, warmShift, vSeed) * (1.0 - ${tintStrength.toFixed(3)} * 0.5 + vSeed * ${tintStrength.toFixed(3)});
+        diffuseColor.rgb *= mix(vec3(0.92, 1.01, 1.02), vec3(1.05, 1.03, 0.90), vSeed) * (1.0 - ${tintStrength.toFixed(3)} * 0.5 + vSeed * ${tintStrength.toFixed(3)});
 
-        // Rain wetness darkening & deeper chlorophyll richness during alpine storms
-        float rainDry = 1.0 - smoothstep(uSnowLineY - 1.0, uSnowLineY + 3.5, vFoliageWorldPos.y) * 0.72;
-        float effectiveWet = uWetness * rainDry;
-        diffuseColor.rgb *= mix(1.0, 0.72, effectiveWet * 0.80);
+        float aboveTrueSnowline = smoothstep(16.5, 19.6, vFoliageWorldPos.y);
+        float effectiveWet = max(uWetness, rainClamped * 0.9) * (1.0 - aboveTrueSnowline * 0.85);
+        diffuseColor.rgb *= mix(1.0, 0.64, effectiveWet * 0.82);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.72, 0.88, 0.78), rainClamped * 0.65);
 
-        // ULTRA-SUBTLE crystalline frost dusting on high-elevation needle tips ONLY
-        // (Heavy fluffy snow is now carried by real 3D Snow Pillow geometry on upper branches — NEVER sprayed white paint!)
-        float needleLuma = dot(diffuseColor.rgb, vec3(0.25, 0.62, 0.13));
-        float needleDensity = smoothstep(0.012, 0.14, needleLuma);
-        float snowElev = smoothstep(uSnowLineY + 1.5, uSnowLineY + 6.5, vFoliageWorldPos.y);
-        float upMask = smoothstep(0.28, 0.78, worldN.y);
-        float catchMask = smoothstep(0.35, 0.82, vSnowCatch);
-        vec2 snowUv = vFoliageWorldPos.xz * 1.85 + vec2(vFoliageWorldPos.y * 1.15, -vFoliageWorldPos.y * 0.85);
-        float clumpN = fFbm(snowUv);
-        float frostMask = clamp(
-          snowElev * (0.55 + 0.45 * uSnowAmount) * upMask * catchMask * smoothstep(0.42, 0.78, clumpN) * (0.25 + 0.75 * needleDensity) * 0.26,
-          0.0,
-          0.28
-        );
-        vec3 frostCol = mix(vec3(0.76, 0.86, 0.97), vec3(0.45, 0.58, 0.78), nightClamped * 0.75);
-        diffuseColor.rgb = mix(diffuseColor.rgb, frostCol, frostMask);
+        // STRICT HIGH-ALPINE SNOWLINE FROST ONLY (guarded so low-elevation trees skip all snow ALU!)
+        float frostMask = 0.0;
+        float needleDensity = 1.0;
+        if (aboveTrueSnowline > 0.01 && uCanFrost > 0.01) {
+          float needleLuma = dot(diffuseColor.rgb, vec3(0.25, 0.62, 0.13));
+          needleDensity = smoothstep(0.012, 0.14, needleLuma);
+          float warmSummerRain = smoothstep(3.0, 5.5, uAmbientTempC) * smoothstep(0.18, 0.50, rainClamped);
+          float frostClimate = uCanFrost * (1.0 - warmSummerRain * 0.94);
+          float upMask = smoothstep(0.32, 0.80, worldN.y);
+          float catchMask = smoothstep(0.38, 0.84, vSnowCatch);
+          float clumpN = fNoise2D(vFoliageWorldPos.xz * 1.85 + vec2(vFoliageWorldPos.y * 1.15, -vFoliageWorldPos.y * 0.85));
+          frostMask = clamp(
+            aboveTrueSnowline * frostClimate * (0.35 + 0.65 * uSnowAmount) * upMask * catchMask * smoothstep(0.38, 0.78, clumpN) * (0.25 + 0.75 * needleDensity) * 0.26,
+            0.0,
+            0.26
+          );
+          vec3 frostCol = mix(vec3(0.76, 0.86, 0.97), vec3(0.45, 0.58, 0.78), nightClamped * 0.75);
+          diffuseColor.rgb = mix(diffuseColor.rgb, frostCol, frostMask);
+        }
         `
       )
       .replace(
         '#include <roughnessmap_fragment>',
         /* glsl */ `
         #include <roughnessmap_fragment>
-        roughnessFactor = clamp(roughnessFactor + 0.16, 0.78, 0.98);
-        roughnessFactor = mix(roughnessFactor, 0.42, effectiveWet * (1.0 - frostMask) * 0.62);
+        roughnessFactor = clamp(roughnessFactor + 0.18, 0.80, 0.98);
+        roughnessFactor = mix(roughnessFactor, 0.42, effectiveWet * (1.0 - frostMask) * 0.68);
         `
       )
       .replace(
@@ -497,33 +509,46 @@ export function patchConiferFoliageMaterial(
         float dayPresence = 1.0 - nightClamped;
 
         // Restrain harsh glossy sky-dome specular reflection so upward-facing needles NEVER blow out to white paper!
-        outgoingLight = totalDiffuse * 0.92 + totalSpecular * 0.16;
+        outgoingLight = totalDiffuse * 0.94 + totalSpecular * 0.14;
 
         // Subtle natural warm olive-gold sunlit needle translucency (KILLED fluorescent lime SSS!)
         float backScatter = pow(clamp(dot(viewDirWorld, -sunN), 0.0, 1.0), 2.8);
         float sunLitSide = clamp(dot(worldN, sunN) * 0.5 + 0.5, 0.0, 1.0);
         float rimThin = clamp((1.0 - vCanopyInner) * 0.72 + 0.22, 0.0, 1.0);
         float sunVis = clamp(uSunIntensity * 0.34, 0.0, 1.15) * (1.0 - nightClamped * 0.94);
-        vec3 sssColor = vec3(0.40, 0.50, 0.22) * uSunColor * sunVis * (backScatter * 0.50 + sunLitSide * 0.12) * rimThin;
+        vec3 sssColor = vec3(0.38, 0.48, 0.21) * uSunColor * sunVis * (backScatter * 0.48 + sunLitSide * 0.12) * rimThin;
         outgoingLight += diffuseColor.rgb * sssColor * (1.0 - frostMask * 0.6);
 
-        // Restrained natural sky/ambient needle transmission — deep forest green by day, rich midnight pine by night
-        float daySkyScale = dayPresence * clamp(uSunIntensity * 0.22 + uAmbientBoost * 0.35, 0.0, 0.85);
-        vec3 daySkyTrans = vec3(0.09, 0.14, 0.10) * daySkyScale;
+        // Restrained natural sky/ambient needle transmission + shaded-side alpine daylight fill
+        // (KILLS pitch-black backlit pine/spruce silhouettes in 01_title.jpg & 09_axe_chopping_tree.jpg!)
+        float daySkyScale = dayPresence * clamp(uSunIntensity * 0.28 + uAmbientBoost * 0.38, 0.0, 1.0);
+        vec3 daySkyTrans = vec3(0.16, 0.25, 0.15) * daySkyScale;
         outgoingLight += diffuseColor.rgb * daySkyTrans;
+        // Authentic backlit needle translucency — looking up into spruce/pine boughs against bright sky
+        // glows rich luminous forest green instead of turning dark brown-black!
+        float backlitNeedle = max(0.0, -dot(worldN, sunN)) * (1.0 - nightClamped) * clamp(uSunIntensity * 0.28, 0.0, 0.95);
+        outgoingLight += diffuseColor.rgb * vec3(0.52, 0.82, 0.36) * backlitNeedle * 1.15;
+        // Gentle alpine sky-dome ambient lift on shaded sides so needle texture always reads rich forest green (NEVER black!)
+        float shadedDayLift = dayPresence * clamp(uSunIntensity * 0.26 + 0.22, 0.0, 0.92) * (1.0 - vCanopyInner * 0.40);
+        outgoingLight += mix(vec3(0.065, 0.125, 0.058), diffuseColor.rgb * 1.32, 0.62) * shadedDayLift;
 
-        // Subtle Fresnel Moonlit Rim at night (uNightFactor > 0.3) — silver-blue lunar edge on pine crowns!
-        if (nightClamped > 0.26) {
-          float nightRimFactor = smoothstep(0.26, 0.85, nightClamped);
+        // REALISTIC SUBTLE MOONLIT RIM — CLEAR NIGHTS ONLY! (KILLED white-frosted trees in 04 summer rain & 08 night!)
+        float clearNight = nightClamped * (1.0 - smoothstep(0.10, 0.40, rainClamped));
+        if (clearNight > 0.22) {
+          float nightRimFactor = smoothstep(0.22, 0.88, clearNight);
           vec3 moonN = normalize(uMoonDir);
           float ndv = clamp(abs(dot(worldN, viewDirWorld)), 0.0, 1.0);
-          float fresnel = pow(1.0 - ndv, 2.45);
-          float moonLit = smoothstep(-0.25, 0.88, dot(worldN, moonN) * 0.68 + max(viewDirWorld.y, 0.0) * 0.28 + 0.22);
-          float skyEdge = clamp((1.0 - vCanopyInner) * 0.68 + max(worldN.y, 0.0) * 0.32, 0.0, 1.0);
-          // Subtle silver-blue lunar rim + soft atmospheric silhouette lift (NO dead black paper cutouts!)
-          vec3 moonRimCol = vec3(0.24, 0.39, 0.62) * nightRimFactor * (0.26 + 0.74 * moonLit) * (0.28 + 0.72 * fresnel) * skyEdge;
-          outgoingLight += moonRimCol * (0.42 + 0.58 * needleDensity) * (1.0 - frostMask * 0.4);
-          outgoingLight += diffuseColor.rgb * vec3(0.06, 0.12, 0.22) * nightRimFactor * (0.45 + 0.55 * skyEdge);
+          float fresnel = pow(1.0 - ndv, 2.8);
+          float moonLit = smoothstep(0.15, 0.92, dot(worldN, moonN) * 0.74 + max(viewDirWorld.y, 0.0) * 0.24);
+          float skyEdge = clamp((1.0 - vCanopyInner) * 0.72 + max(worldN.y, 0.0) * 0.28, 0.0, 1.0);
+          // Delicate restrained silver-blue highlight strictly on moon-kissed tips (4.5x subtler -> authentic midnight pines!)
+          vec3 moonRimCol = vec3(0.065, 0.115, 0.195) * nightRimFactor * (0.18 + 0.82 * moonLit) * (0.22 + 0.78 * fresnel) * skyEdge;
+          outgoingLight += moonRimCol * (0.32 + 0.68 * needleDensity) * (1.0 - frostMask * 0.4);
+          outgoingLight += diffuseColor.rgb * vec3(0.03, 0.06, 0.11) * nightRimFactor * (0.40 + 0.60 * skyEdge);
+        } else if (rainClamped > 0.18) {
+          // Gentle cool wet-evergreen silhouette readability in dark rainstorms (NEVER white frost!)
+          float rainLift = rainClamped * (1.0 - clearNight);
+          outgoingLight += diffuseColor.rgb * vec3(0.05, 0.085, 0.10) * rainLift;
         }
 
         #include <opaque_fragment>
@@ -532,7 +557,7 @@ export function patchConiferFoliageMaterial(
   };
 
   material.customProgramCacheKey = () =>
-    `conifer-foliage-v4-${swayMult.toFixed(2)}-${tintStrength.toFixed(2)}-${useInstancedShudder ? 'ish' : 'ush'}`;
+    `conifer-foliage-v5-${swayMult.toFixed(2)}-${tintStrength.toFixed(2)}-${useInstancedShudder ? 'ish' : 'ush'}`;
   material.needsUpdate = true;
 }
 
@@ -633,6 +658,9 @@ export function patchConiferSnowPillowMaterial(
         `
       );
 
+    shader.uniforms.uSnowLineY = uniforms.uSnowLineY;
+    shader.uniforms.uCanFrost = uniforms.uCanFrost;
+
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
@@ -640,6 +668,8 @@ export function patchConiferSnowPillowMaterial(
         #include <common>
         uniform vec3 uMoonDir;
         uniform float uSnowAmount;
+        uniform float uSnowLineY;
+        uniform float uCanFrost;
         uniform float uNightFactor;
         varying vec3 vPillowWorldPos;
         varying vec3 vPillowWorldNormal;
@@ -664,6 +694,8 @@ export function patchConiferSnowPillowMaterial(
         '#include <color_fragment>',
         /* glsl */ `
         #include <color_fragment>
+        // STRICT HIGH-ALPINE SNOWLINE GUARD: NEVER render snow pillows below y = 16.5m!
+        if (vPillowWorldPos.y < 16.5) discard;
         vec3 pWorldN = normalize(vPillowWorldNormal);
         float nightClamped = clamp(uNightFactor, 0.0, 1.0);
         float upFace = clamp(pWorldN.y * 0.5 + 0.5, 0.0, 1.0);
@@ -713,7 +745,7 @@ export function patchConiferSnowPillowMaterial(
       );
   };
 
-  material.customProgramCacheKey = () => `conifer-snow-pillow-v4-${swayMultiplier.toFixed(2)}`;
+  material.customProgramCacheKey = () => `conifer-snow-pillow-v5-${swayMultiplier.toFixed(2)}`;
   material.needsUpdate = true;
 }
 
@@ -827,8 +859,11 @@ export function patchConiferBarkMaterial(
 ): void {
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWetness = uniforms.uWetness;
+    shader.uniforms.uRainIntensity = uniforms.uRainIntensity;
     shader.uniforms.uSnowLineY = uniforms.uSnowLineY;
     shader.uniforms.uSnowAmount = uniforms.uSnowAmount;
+    shader.uniforms.uCanFrost = uniforms.uCanFrost;
+    shader.uniforms.uAmbientTempC = uniforms.uAmbientTempC;
     shader.uniforms.uNightFactor = uniforms.uNightFactor;
 
     shader.vertexShader = shader.vertexShader
@@ -872,8 +907,11 @@ export function patchConiferBarkMaterial(
         /* glsl */ `
         #include <common>
         uniform float uWetness;
+        uniform float uRainIntensity;
         uniform float uSnowLineY;
         uniform float uSnowAmount;
+        uniform float uCanFrost;
+        uniform float uAmbientTempC;
         uniform float uNightFactor;
         varying float vLocalY;
         varying vec3 vBarkWorldPos;
@@ -899,22 +937,29 @@ export function patchConiferBarkMaterial(
         /* glsl */ `
         #include <color_fragment>
         vec3 bWorldN = normalize(vBarkWorldNormal);
-        float rootShadow = mix(0.42, 0.98, smoothstep(0.0, 0.28, vLocalY));
-        diffuseColor.rgb *= rootShadow;
+        float rootShadow = mix(0.36, 0.96, smoothstep(0.0, 0.30, vLocalY));
+        // Enrich deep vertical bark fissure contrast up close (kills smooth plastic cylinder look!)
+        float barkLum = dot(diffuseColor.rgb, vec3(0.30, 0.56, 0.14));
+        float furrowBoost = mix(0.66, 1.18, smoothstep(0.05, 0.42, barkLum));
+        diffuseColor.rgb *= rootShadow * furrowBoost;
 
-        // Rich damp alpine moss hugging tree root flare
-        float mossBand = (1.0 - smoothstep(0.04, 1.45, vLocalY)) * smoothstep(-0.25, 0.48, bWorldN.y + 0.25);
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.11, 0.20, 0.09), mossBand * 0.62);
+        // Rich damp alpine moss strictly hugging the bottom 1.8m tree root flare (vLocalY is normalized 0..1, NOT meters!)
+        float mossBand = (1.0 - smoothstep(0.01, 0.16, vLocalY)) * smoothstep(-0.22, 0.48, bWorldN.y + 0.28);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.11, 0.21, 0.09), mossBand * 0.62);
 
-        // Rain darkening on bark (reduced above snowline)
-        float rainDry = 1.0 - smoothstep(uSnowLineY - 1.5, uSnowLineY + 3.5, vBarkWorldPos.y) * 0.7;
-        diffuseColor.rgb *= mix(1.0, 0.66, uWetness * rainDry * 0.84);
+        // Rain darkening on bark (never frost below 16.5m!)
+        float rainClamped = clamp(uRainIntensity, 0.0, 1.0);
+        float aboveTrueSnowline = smoothstep(16.5, 20.0, vBarkWorldPos.y);
+        float rainDry = 1.0 - aboveTrueSnowline * 0.85;
+        float effWet = max(uWetness, rainClamped * 0.85) * rainDry;
+        diffuseColor.rgb *= mix(1.0, 0.58, effWet * 0.85);
 
-        // Subtle patchy windward frost/snow dusting on bark ridges above snowline (NEVER solid white poles!)
-        float snowElev = smoothstep(uSnowLineY + 1.5, uSnowLineY + 8.5, vBarkWorldPos.y);
-        float frostPatch = smoothstep(0.48, 0.80, bNoise(vec2(vBarkWorldPos.y * 1.6, (vBarkWorldPos.x + vBarkWorldPos.z) * 2.4)));
-        float upwardCatch = smoothstep(0.08, 0.58, bWorldN.y + 0.12);
-        float snowCling = clamp(snowElev * (0.32 + 0.60 * uSnowAmount) * frostPatch * upwardCatch * 0.44, 0.0, 0.42);
+        // STRICT HIGH-ALPINE SNOWLINE BARK FROST ONLY (y > 16.5m ONLY — NEVER lakeside summer rain!)
+        float warmSummerRain = smoothstep(3.0, 5.5, uAmbientTempC) * smoothstep(0.18, 0.50, rainClamped);
+        float frostClimate = uCanFrost * (1.0 - warmSummerRain * 0.94);
+        float frostPatch = smoothstep(0.50, 0.82, bNoise(vec2(vBarkWorldPos.y * 1.6, (vBarkWorldPos.x + vBarkWorldPos.z) * 2.4)));
+        float upwardCatch = smoothstep(0.10, 0.60, bWorldN.y + 0.12);
+        float snowCling = clamp(aboveTrueSnowline * frostClimate * (0.32 + 0.60 * uSnowAmount) * frostPatch * upwardCatch * 0.44, 0.0, 0.42);
         vec3 frostCol = mix(vec3(0.78, 0.86, 0.95), vec3(0.45, 0.58, 0.78), clamp(uNightFactor, 0.0, 1.0));
         diffuseColor.rgb = mix(diffuseColor.rgb, frostCol, snowCling);
         `
@@ -923,12 +968,12 @@ export function patchConiferBarkMaterial(
         '#include <roughnessmap_fragment>',
         /* glsl */ `
         #include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.44, uWetness * rainDry * 0.68);
+        roughnessFactor = mix(roughnessFactor, 0.42, effWet * 0.72);
         `
       );
   };
 
-  material.customProgramCacheKey = () => 'conifer-bark-v4';
+  material.customProgramCacheKey = () => 'conifer-bark-v5';
   material.needsUpdate = true;
 }
 

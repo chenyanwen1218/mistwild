@@ -58,7 +58,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     grass: {
       id: 'grass',
       sourceAssetId: 'leafy_grass',
-      label: 'Calibrated Lush Alpine Meadow Grass',
+      label: 'Calibrated Lush Sunlit Alpine Meadow Grass',
       albedo: './assets/textures/grass/albedo.jpg',
       normal: './assets/textures/grass/normal.jpg',
       roughness: './assets/textures/grass/roughness.jpg',

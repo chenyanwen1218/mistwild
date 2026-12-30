@@ -151,6 +151,8 @@ export interface InstantTemperatureOptions {
   swimming?: boolean;
   wading?: boolean;
   sprinting?: boolean;
+  summitBeaconLit?: boolean;
+  beaconProximityC?: number;
 }
 
 export interface InstantTemperatureResult {
@@ -229,6 +231,7 @@ const SURVEYOR_CAMP_POS: Vec3 = { x: 34.0, y: 3.5, z: -38.0 };
 const SURVEYOR_TARP_POS: Vec3 = { x: 34.3, y: 3.55, z: -39.4 };
 const SURVEYOR_SHELTER_RADIUS = 3.6;
 const FROSTSPIRE_BEACON_DEFAULT_POS: Vec3 = { x: -64, y: 34.0, z: -78 };
+const FROSTSPIRE_BRAZIER_POS: Vec3 = { x: -62.2, y: 34.0, z: -76.2 };
 const OVERLOOK_CAIRN_POS: Vec3 = { x: -18.5, y: 6.5, z: 35.5 };
 
 const INITIAL_SPAWN_Y = 6.5;
@@ -307,6 +310,7 @@ export function computeInstantTemperature(
   const rain = clamp(atmo.rainIntensity || 0, 0, 1);
   const wInt = clamp(atmo.weatherIntensity ?? 0.4, 0, 1);
   const aboveSnowline = safeY >= 20.0;
+  const isNightHour = atmo.isNight || h >= 19.8 || h < 5.2;
   if (atmo.weather === 'misty') {
     ambientC -= 1.55 * (0.4 + 0.6 * wInt);
   } else if (atmo.weather === 'overcast') {
@@ -330,15 +334,22 @@ export function computeInstantTemperature(
     }
   }
 
+  // FIX Frostspire Summit Night Ambient Temperature:
+  // Clear alpine summit night stays crisp (-0.5°C..2.0°C, NOT -4°C!)
+  if (safeY >= 26.0 && isNightHour && atmo.weather === 'clear') {
+    ambientC = clamp(ambientC, -0.5, 2.0);
+  }
+
   // Compute perceived temperature including wind chill, wetness, shelter, fire, torch & clothing
   const sheltered = Boolean(options?.isSheltered);
   const wetness = clamp(options?.isWet ?? 0, 0, 1);
-  const fireWarmth = clamp(options?.fireWarmthFactor ?? 0, 0, 1.4);
+  const fireWarmth = clamp(options?.fireWarmthFactor ?? 0, 0, 1.5);
   const torchLit = Boolean(options?.torchLit);
   const swimming = Boolean(options?.swimming);
   const wading = Boolean(options?.wading);
   const sprinting = Boolean(options?.sprinting);
   const clothing = options?.clothing;
+  const summitLit = Boolean(options?.summitBeaconLit);
 
   let weatherDelta = 0;
   if (atmo.weather === 'misty') weatherDelta = -1.2 * (0.4 + 0.6 * wInt);
@@ -346,6 +357,10 @@ export function computeInstantTemperature(
   else if (atmo.weather === 'rain') weatherDelta = -1.4 - 1.4 * rain;
   else if (atmo.weather === 'storm') weatherDelta = -3.4 - 2.4 * rain - 1.4 * (atmo.windSpeed || 0);
   else if (atmo.weather === 'snow') weatherDelta = -2.8 - 1.8 * wInt - 0.8 * (atmo.windSpeed || 0);
+  if (summitLit) {
+    // Blazing Frostspire Summit Beacon clears storms & warms the ridge!
+    weatherDelta *= 0.12;
+  }
 
   const windResist = clamp(clothing?.windResist ?? 0, 0, 0.8);
   const rainProt = clamp(clothing?.rainProtection ?? 0, 0, 0.85);
@@ -353,10 +368,12 @@ export function computeInstantTemperature(
 
   const rawWind = Math.max(0, atmo.windSpeed || 0);
   const effectiveWind =
-    (sheltered ? rawWind * 0.22 : rawWind * (1 - clamp(fireWarmth * 0.8, 0, 0.8))) *
-    (1 - windResist * 0.72);
-  // High altitude ridge wind chill above Frostspire snowline (reduced by warm gear & shelter)
-  const ridgeWindChill = !sheltered && safeY > 20 ? (safeY - 20) * 0.22 * (1 - windResist * 0.65) : 0;
+    (sheltered ? rawWind * 0.22 : rawWind * (1 - clamp(fireWarmth * 0.85, 0, 0.85))) *
+    (1 - windResist * 0.72) *
+    (summitLit ? 0.35 : 1.0);
+  // High altitude ridge wind chill above Frostspire snowline (reduced by warm gear, shelter & blazing summit beacon)
+  const ridgeWindChill =
+    !sheltered && safeY > 20 ? (safeY - 20) * 0.15 * (1 - windResist * 0.65) * (summitLit ? 0.25 : 1.0) : 0;
   const windChill = effectiveWind * 3.4 + ridgeWindChill;
   const wetChill = wetness * 4.4 * (1 - clamp(fireWarmth * 0.72, 0, 0.72)) * (1 - rainProt * 0.75);
   const shelterInsulation = sheltered ? 4.8 : 0;
@@ -365,7 +382,7 @@ export function computeInstantTemperature(
   const exertionHeatC = sprinting ? 2.1 : 0;
   const waterChillC = swimming ? -9.5 : wading ? -4.0 : 0;
 
-  const perceivedC =
+  let perceivedC =
     ambientC +
     weatherDelta -
     windChill -
@@ -376,6 +393,10 @@ export function computeInstantTemperature(
     clothWarmth +
     exertionHeatC +
     waterChillC;
+
+  if (summitLit && typeof options?.beaconProximityC === 'number' && options.beaconProximityC > 0) {
+    perceivedC = Math.max(perceivedC, options.beaconProximityC);
+  }
 
   return {
     ambientC: Math.round(ambientC * 10) / 10,
@@ -638,8 +659,9 @@ export class SurvivalSystem {
 
   public setWeatherLocked(locked: boolean): void {
     this.weatherLocked = locked;
-    this.dynamicWeatherEnabled = !locked;
-    if (!locked) {
+    if (locked) {
+      this.lockedWeatherOverrideCooldown = 2.5;
+    } else {
       this.weatherFrontTimer = Math.max(45, this.weatherFrontTimer);
       this.lockedWeatherOverrideCooldown = 2.5;
       this.lastObservedWeather = this.currentFrontWeather;
@@ -979,6 +1001,11 @@ export class SurvivalSystem {
 
     this.rustCacheOpened = Boolean(parsed.rustCacheOpened);
     this.summitBeaconLit = Boolean(parsed.summitBeaconLit);
+    if (this.summitBeaconLit) {
+      this.currentFrontWeather = 'clear';
+      this.pendingClearStormSky = true;
+      this.isSnowing = false;
+    }
     this.craftedStructuresCount = Math.max(
       this.structures.length,
       typeof parsed.craftedStructuresCount === 'number' ? Math.floor(parsed.craftedStructuresCount) : 0
@@ -1343,8 +1370,9 @@ export class SurvivalSystem {
 
     // Avoid landmark monuments (cairn, Surveyor Camp tarp, Frostspire Beacon, Standing Stones center)
     if (Math.hypot(pos.x - SURVEYOR_TARP_POS.x, pos.z - SURVEYOR_TARP_POS.z) < 2.2) return false;
-    if (Math.hypot(pos.x - this.lastSummitPos.x, pos.z - this.lastSummitPos.z) < 2.6) return false;
-    if (Math.hypot(pos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, pos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) < 2.4) {
+    if (Math.hypot(pos.x - FROSTSPIRE_BRAZIER_POS.x, pos.z - FROSTSPIRE_BRAZIER_POS.z) < 1.8) return false;
+    if (Math.hypot(pos.x - this.lastSummitPos.x, pos.z - this.lastSummitPos.z) < 1.8) return false;
+    if (Math.hypot(pos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, pos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) < 1.8) {
       return false;
     }
     if (Math.hypot(pos.x - OVERLOOK_CAIRN_POS.x, pos.z - OVERLOOK_CAIRN_POS.z) < 1.6) return false;
@@ -1391,7 +1419,7 @@ export class SurvivalSystem {
     const minSep = type === 'shelter' ? 2.8 : type === 'campfire' ? 1.8 : 1.5;
     for (const s of this.structures) {
       const d = Math.hypot(pos.x - s.x, pos.z - s.z);
-      const req = s.type === 'shelter' || type === 'shelter' ? Math.max(minSep, 2.4) : minSep;
+      const req = s.type === 'shelter' && type === 'shelter' ? Math.max(minSep, 2.4) : minSep;
       if (d < req) return false;
     }
 
@@ -1578,23 +1606,43 @@ export class SurvivalSystem {
   }
 
   /**
-   * Direct `[E]` ignition of the ancient Frostspire Summit Beacon brazier at (-64, -78)!
-   * Triggers `summitVictory: true`, clears storms immediately into radiant clear skies, and heals/warms player.
+   * Sync Frostspire Summit Beacon lit state directly from GameEngine (e.g. triggerSummitBeaconClimax / save load / reset).
    */
-  public igniteSummitBeacon(): ActionResult | null {
-    if (this.summitBeaconLit) {
+  public setSummitBeaconLit(lit: boolean): void {
+    this.summitBeaconLit = lit;
+    if (lit) {
+      this.currentFrontWeather = 'clear';
+      this.pendingClearStormSky = true;
+      this.isSnowing = false;
       this.vitals.warmth = this.vitals.maxWarmth;
+      this.vitals.health = this.vitals.maxHealth;
       this.vitals.stamina = this.vitals.maxStamina;
-      return null;
+      this.vitals.freezing = false;
+      this.vitals.exhausted = false;
+      this.vitals.isWarmingByFire = true;
+      this.vitals.perceivedTempC = Math.max(this.vitals.perceivedTempC, 26.0);
+      this.wetnessLevel = 0;
+      this.vitals.isWet = false;
+    } else {
+      this.pendingClearStormSky = false;
     }
+  }
 
-    this.summitBeaconLit = true;
-    this.discoverLandmark('frostspire_summit');
+  /**
+   * Direct `[E]` ignition OR GameEngine climax sync of the ancient Frostspire Summit Beacon brazier at (-62.2, -76.2) / (-64, -78)!
+   * Triggers `summitVictory: true`, clears storms immediately into radiant clear skies, and warms/heals the player.
+   * Callable both as a void sync (`this.survival.igniteSummitBeacon()`) and returning `ActionResult | null`.
+   */
+  public igniteSummitBeacon(silent = false): ActionResult | null {
+    const sp = this.summitBeaconOverridePos ?? FROSTSPIRE_BRAZIER_POS ?? this.lastSummitPos ?? FROSTSPIRE_BEACON_DEFAULT_POS;
+
     this.vitals.warmth = this.vitals.maxWarmth;
     this.vitals.health = this.vitals.maxHealth;
     this.vitals.stamina = this.vitals.maxStamina;
     this.vitals.freezing = false;
     this.vitals.exhausted = false;
+    this.vitals.isWarmingByFire = true;
+    this.vitals.perceivedTempC = Math.max(this.vitals.perceivedTempC, 26.0);
     this.wetnessLevel = 0;
     this.vitals.isWet = false;
     this.rawWaterChillCount = 0;
@@ -1607,9 +1655,17 @@ export class SurvivalSystem {
     this.weatherFrontTimer = 240;
     this.pendingClearStormSky = true;
     this.isSnowing = false;
+
+    if (this.summitBeaconLit || silent) {
+      this.summitBeaconLit = true;
+      this.discoverLandmark('frostspire_summit');
+      return null;
+    }
+
+    this.summitBeaconLit = true;
+    this.discoverLandmark('frostspire_summit');
     this.lastActionPulse = { type: 'ignite', t: 1 };
 
-    const sp = this.summitBeaconOverridePos ?? this.lastSummitPos ?? FROSTSPIRE_BEACON_DEFAULT_POS;
     this.notify(
       '霜顶烽火已点燃 · 山谷守望者',
       'discovery',
@@ -2015,10 +2071,10 @@ export class SurvivalSystem {
       }
     }
 
-    // 0b. Ancient Frostspire Summit Beacon brazier (-64, -78) within 4.5m -> direct `[E] 点燃霜顶烽火台`!
-    const summitTargets: Vec3[] = [FROSTSPIRE_BEACON_DEFAULT_POS];
+    // 0b. Ancient Frostspire Summit Beacon brazier (-62.2, -76.2) & (-64, -78) within 4.5m -> direct `[E] 点燃霜顶烽火台`!
+    const summitTargets: Vec3[] = [FROSTSPIRE_BRAZIER_POS, FROSTSPIRE_BEACON_DEFAULT_POS];
     if (this.summitBeaconOverridePos) summitTargets.push(this.summitBeaconOverridePos);
-    if (this.lastSummitPos && Math.hypot(this.lastSummitPos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, this.lastSummitPos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) > 0.8) {
+    if (this.lastSummitPos && Math.hypot(this.lastSummitPos.x - FROSTSPIRE_BRAZIER_POS.x, this.lastSummitPos.z - FROSTSPIRE_BRAZIER_POS.z) > 0.8) {
       summitTargets.push(this.lastSummitPos);
     }
     let bestSummitDist = 999;
@@ -2026,7 +2082,7 @@ export class SurvivalSystem {
     for (const sp of summitTargets) {
       const dh = Math.hypot(playerPos.x - sp.x, playerPos.z - sp.z);
       const dy = Math.abs(playerPos.y - sp.y);
-      if (dh <= 4.5 && dy <= 4.8 && dh < bestSummitDist) {
+      if (dh <= 4.5 && dy <= 5.2 && dh < bestSummitDist) {
         bestSummitDist = dh;
         activeSummitPos = sp;
       }
@@ -2118,7 +2174,7 @@ export class SurvivalSystem {
       }
     }
 
-    // 2. Harvestable downed wildlife (deer, fallen birds & floating dead lake fish!)
+    // 2. Harvestable downed wildlife (deer, fallen birds & floating dead lake fish — stays visibly present until [E]!)
     for (const w of wildlife) {
       if (w.harvested || w.state !== 'dead') continue;
       if (w.species !== 'deer' && w.species !== 'bird' && w.species !== 'fish') continue;
@@ -2126,15 +2182,16 @@ export class SurvivalSystem {
       const dy = w.y + (w.species === 'deer' ? 0.6 : w.species === 'fish' ? 0.12 : 0.25) - (playerPos.y + 1.35);
       const dz = w.z - playerPos.z;
       const dist = Math.hypot(dx, dy, dz);
-      const maxR = w.species === 'deer' ? 3.4 : 3.2;
+      const maxR = w.species === 'deer' ? 3.6 : 3.3;
       if (dist <= maxR) {
-        const dot = this.dotDir(dx, dy, dz, look);
+        const rawDot = this.dotDir(dx, dy, dz, look);
+        const dot = dist < 2.8 ? Math.max(0.18, rawDot) : rawDot;
         let label = '林鹿猎物';
         let sublabel = '可剥取生肉×3 · 鹿皮×2 · 草药×1';
-        let actionHint = '[E] 处理猎物';
+        let actionHint = '[E] 剥取猎物';
         if (w.species === 'bird') {
           label = '山鸟猎物';
-          sublabel = '可拾取山禽肉×2';
+          sublabel = '可拾取生兽肉×2';
           actionHint = '[E] 拾取山鸟';
         } else if (w.species === 'fish') {
           label = '漂浮的死湖鱼';
@@ -2152,7 +2209,7 @@ export class SurvivalSystem {
           },
           dot,
           maxR,
-          w.species === 'fish' ? 0.9 : 0.84
+          w.species === 'fish' ? 0.9 : 0.88
         );
       }
     }
@@ -2600,12 +2657,13 @@ export class SurvivalSystem {
           this.lastActionPulse = { type: 'hit', t: 1 };
 
           if (w.health <= 0) {
+            // CRITICAL GAMEPLAY FIX: Keep shot deer/birds/fish visibly present as unharvested corpses on ground/water!
+            // DO NOT emit `harvestWildlifeId` on kill — ONLY emit `harvestWildlifeId` when player walks up & presses [E]!
             w.state = 'dead';
+            w.harvested = false;
             w.velocityX = 0;
             w.velocityZ = 0;
             if (w.species === 'fish') {
-              // Floating dead fish stays on lake surface for player to wade over & press [E] to harvest!
-              w.harvested = false;
               w.y = Math.max(w.y, WORLD_CONFIG.LAKE_LEVEL + 0.04);
               this.notify('一箭射中湖鱼！', 'success', '湖鱼已翻白浮上水面，涉水靠近按 [E] 捞起鲜湖鱼');
               results.push({
@@ -2616,21 +2674,19 @@ export class SurvivalSystem {
                 damage: dmg,
               });
             } else if (w.species === 'bird') {
-              this.notify('一箭射落山鸟！', 'success', '待其坠落地面后靠近按 [E] 可拾取山禽肉');
+              this.notify('猎物坠落 · 靠近按 [E] 拾取山禽肉', 'success', '山鸟已坠落地面 · 走近按 [E] 拾取生兽肉×2');
               results.push({
                 type: 'hit_wildlife',
                 sound: 'arrow_hit',
-                harvestWildlifeId: w.id,
                 targetId: w.id,
                 position: { x: w.x, y: targetY, z: w.z },
                 damage: dmg,
               });
             } else {
-              this.notify('成功猎获林鹿！', 'success', '靠近猎物按 [E] 可剥取生肉×3 · 鹿皮×2 · 草药×1');
+              this.notify('猎物倒地 · 靠近按 [E] 剥取生肉与毛皮', 'success', '林鹿已倒卧草地 · 走近按 [E] 获得生肉×3 · 鹿皮×2 · 草药×1');
               results.push({
                 type: 'hit_wildlife',
                 sound: 'arrow_hit',
-                harvestWildlifeId: w.id,
                 targetId: w.id,
                 position: { x: w.x, y: targetY, z: w.z },
                 damage: dmg,
@@ -2791,7 +2847,17 @@ export class SurvivalSystem {
     this.lastObservedWeather = atmo.weather;
 
     if (!this.dynamicWeatherEnabled || this.weatherLocked) {
-      this.currentFrontWeather = atmo.weather;
+      this.currentFrontWeather = this.summitBeaconLit ? 'clear' : atmo.weather;
+      return;
+    }
+
+    // While Frostspire Summit Beacon blazes, sky stays radiant clear!
+    if (this.summitBeaconLit) {
+      this.currentFrontWeather = 'clear';
+      if (atmo.weather !== 'clear') {
+        this.applyWeatherToAtmosphere(atmo, 'clear', 0.14);
+      }
+      this.lastObservedWeather = 'clear';
       return;
     }
 
@@ -3071,8 +3137,11 @@ export class SurvivalSystem {
     }
 
     if (this.summitBeaconLit) {
-      const sp = this.lastSummitPos;
-      const d = Math.hypot(sp.x - playerPos.x, sp.y - playerPos.y, sp.z - playerPos.z);
+      const sp = this.summitBeaconOverridePos ?? FROSTSPIRE_BRAZIER_POS;
+      const d1 = Math.hypot(sp.x - playerPos.x, sp.y - playerPos.y, sp.z - playerPos.z);
+      const d2 = Math.hypot(FROSTSPIRE_BRAZIER_POS.x - playerPos.x, FROSTSPIRE_BRAZIER_POS.y - playerPos.y, FROSTSPIRE_BRAZIER_POS.z - playerPos.z);
+      const d3 = Math.hypot(FROSTSPIRE_BEACON_DEFAULT_POS.x - playerPos.x, FROSTSPIRE_BEACON_DEFAULT_POS.y - playerPos.y, FROSTSPIRE_BEACON_DEFAULT_POS.z - playerPos.z);
+      const d = Math.min(d1, d2, d3);
       if (d < bestDist) {
         bestDist = d;
         bestLit = true;
@@ -3222,26 +3291,37 @@ export class SurvivalSystem {
     v.isWet = this.wetnessLevel > 0.22;
 
     // 5. Unified authoritative alpine temperature computation (matches Title Screen & Field Map 100%!)
+    const beaconDist = this.getMinSummitBeaconDistance(pos);
+    const nearLitSummitBeacon = this.summitBeaconLit && beaconDist <= 22.0;
     const temp = computeInstantTemperature(atmo, pos.y, {
       isSheltered,
       isWet: this.wetnessLevel,
-      fireWarmthFactor,
+      fireWarmthFactor: nearLitSummitBeacon ? Math.max(fireWarmthFactor, 1.45) : fireWarmthFactor,
       torchLit: this.torchLit,
       clothing: clothingBonus,
       swimming: player.swimming,
       wading: player.wading,
       sprinting: player.sprinting,
+      summitBeaconLit: this.summitBeaconLit,
+      beaconProximityC: nearLitSummitBeacon ? 26.0 : 0,
     });
-    const ambientC = temp.ambientC;
-    const perceivedC = temp.perceivedC;
+    let ambientC = temp.ambientC;
+    let perceivedC = temp.perceivedC;
 
-    v.ambientTempC = ambientC;
-    v.perceivedTempC = perceivedC;
+    if (nearLitSummitBeacon) {
+      ambientC = Math.max(ambientC, 1.5);
+      perceivedC = Math.max(perceivedC, 26.0);
+      fireWarmthFactor = Math.max(fireWarmthFactor, 1.5);
+      v.isWarmingByFire = true;
+    }
+
+    v.ambientTempC = Math.round(ambientC * 10) / 10;
+    v.perceivedTempC = Math.round(perceivedC * 10) / 10;
 
     // 5b. 'snow' Weather Support: when ambientTempC < 1.8°C (Frostspire Summit or bitter cold),
     // cold precipitation automatically becomes 'snow' / snow flurries!
     const atmoExt = atmo as AtmosphereState & { snowIntensity?: number; isSnowing?: boolean; ambientTempC?: number };
-    atmoExt.ambientTempC = ambientC;
+    atmoExt.ambientTempC = v.ambientTempC;
     if (!this.summitBeaconLit) {
       if (atmo.weather === 'rain' && ambientC < 1.8) {
         atmo.weather = 'snow';
@@ -3270,11 +3350,24 @@ export class SurvivalSystem {
       this.isSnowing = false;
       atmoExt.snowIntensity = 0;
       atmoExt.isSnowing = false;
+      if (atmo.weather !== 'clear') {
+        this.applyWeatherToAtmosphere(atmo, 'clear', 0.14);
+      }
     }
 
     // 6. Core warmth (0..100) change (enhanced by clothing warmthRetentionC & chillResist!)
     const chillResist = clothingBonus.chillResist;
-    if (perceivedC >= 12) {
+    if (nearLitSummitBeacon) {
+      // CRITICAL BUG FIX — Blazing 5m Frostspire Summit Beacon radiant warmth within 22m of (-62.2, -76.2)!
+      // Nobody standing beside the lit Summit Beacon can EVER freeze to death!
+      v.isWarmingByFire = true;
+      v.perceivedTempC = Math.max(v.perceivedTempC, 26.0);
+      v.warmth = Math.min(v.maxWarmth, v.warmth + 40);
+      v.freezing = false;
+      this.wetnessLevel = Math.max(0, this.wetnessLevel - dt * 0.55);
+      v.isWet = false;
+      this.currentFrontWeather = 'clear';
+    } else if (perceivedC >= 12) {
       const warmRate = v.isWarmingByFire
         ? 7.2 + fireWarmthFactor * 8.8
         : this.torchLit
@@ -3309,21 +3402,27 @@ export class SurvivalSystem {
     }
 
     const wasFreezing = v.freezing;
-    v.freezing = v.warmth < 22;
+    v.freezing = !nearLitSummitBeacon && v.warmth < 22;
     if (!wasFreezing && v.freezing) {
       this.notify('体温过低 · 正在失温！', 'warning', '尽快点燃营火、制作御寒衣物或进入庇护所取暖');
     }
 
-    // 7. Stamina, Hunger & Thirst
-    const sprinting =
-      player.sprinting ||
-      Boolean(input.primaryHeld && this.inventory.equippedTool === 'bow' && this.inventory.bowDrawAmount > 0.75);
-    if (sprinting) {
+    // 7. Stamina, Hunger & Thirst (FIXED Swimming Stamina: canFastSwim ? 4.2 : 2.4!)
+    const bowSprinting = Boolean(
+      !player.swimming &&
+        input.primaryHeld &&
+        this.inventory.equippedTool === 'bow' &&
+        this.inventory.bowDrawAmount > 0.75
+    );
+    const sprinting = !player.swimming && (player.sprinting || bowSprinting);
+    if (player.swimming) {
+      const canFastSwim = Boolean(player.sprinting || (input as PlayerActionInput & { sprint?: boolean }).sprint);
+      const swimDrain = canFastSwim ? 4.2 : 2.4;
+      const swimFreezingMod = v.freezing ? 1.2 : 1;
+      v.stamina = clamp(v.stamina - dt * swimDrain * swimFreezingMod, 0, v.maxStamina);
+    } else if (sprinting) {
       const drainMod = (v.freezing ? 1.32 : 1) * (v.hunger < 20 ? 1.25 : 1);
       v.stamina = clamp(v.stamina - dt * 14.5 * drainMod, 0, v.maxStamina);
-    } else if (player.swimming) {
-      const swimDrain = input.bowDrawHeld ? 2.5 : 3.2;
-      v.stamina = clamp(v.stamina - dt * swimDrain, 0, v.maxStamina);
     } else {
       let regen = 17.5;
       if (v.freezing) regen *= 0.45;
@@ -3371,21 +3470,26 @@ export class SurvivalSystem {
     }
 
     // 9. Health regeneration & starvation/hypothermia/dehydration damage
-    if (v.warmth <= 4) {
-      v.health = clamp(v.health - dt * 2.6, 0, v.maxHealth);
-    }
-    if (v.hunger <= 0) {
-      v.health = clamp(v.health - dt * 1.5, 0, v.maxHealth);
-    }
-    if (v.thirst <= 0) {
-      v.health = clamp(v.health - dt * 2.1, 0, v.maxHealth);
-    }
+    if (nearLitSummitBeacon) {
+      // Rapid healing beside the blazing 5m Frostspire Summit Beacon (+12/s)!
+      v.health = Math.min(v.maxHealth, v.health + dt * 12);
+    } else {
+      if (v.warmth <= 4) {
+        v.health = clamp(v.health - dt * 2.6, 0, v.maxHealth);
+      }
+      if (v.hunger <= 0) {
+        v.health = clamp(v.health - dt * 1.5, 0, v.maxHealth);
+      }
+      if (v.thirst <= 0) {
+        v.health = clamp(v.health - dt * 2.1, 0, v.maxHealth);
+      }
 
-    const wellNourished = v.hunger > 42 && v.thirst > 38;
-    const warmEnough = v.warmth > 35 || v.isWarmingByFire;
-    if (wellNourished && warmEnough && !v.freezing && !v.isUnderwater && v.health < v.maxHealth) {
-      const regenRate = v.isWarmingByFire && v.hunger > 65 ? 2.4 : 1.25;
-      v.health = clamp(v.health + dt * regenRate, 0, v.maxHealth);
+      const wellNourished = v.hunger > 42 && v.thirst > 38;
+      const warmEnough = v.warmth > 35 || v.isWarmingByFire;
+      if (wellNourished && warmEnough && !v.freezing && !v.isUnderwater && v.health < v.maxHealth) {
+        const regenRate = v.isWarmingByFire && v.hunger > 65 ? 2.4 : 1.25;
+        v.health = clamp(v.health + dt * regenRate, 0, v.maxHealth);
+      }
     }
 
     // 10. Dynamic heart rate (bpm)
@@ -3458,17 +3562,32 @@ export class SurvivalSystem {
     }
   }
 
-  private isNearFrostspireBeacon(playerPos: Vec3, maxDist = 4.5): boolean {
-    if (Math.abs(playerPos.y - FROSTSPIRE_BEACON_DEFAULT_POS.y) > 4.8) return false;
-    if (Math.hypot(playerPos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, playerPos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) <= maxDist) {
-      return true;
+  private getSummitBeaconAnchors(): Vec3[] {
+    const anchors: Vec3[] = [FROSTSPIRE_BRAZIER_POS, FROSTSPIRE_BEACON_DEFAULT_POS];
+    if (this.summitBeaconOverridePos) anchors.push(this.summitBeaconOverridePos);
+    if (this.lastSummitPos) anchors.push(this.lastSummitPos);
+    return anchors;
+  }
+
+  private getMinSummitBeaconDistance(pos: Vec3): number {
+    let best = 999;
+    for (const sp of this.getSummitBeaconAnchors()) {
+      const dh = Math.hypot(pos.x - sp.x, pos.z - sp.z);
+      const dy = Math.abs(pos.y - sp.y);
+      if (dh <= 25 && dy <= 16) {
+        const d = Math.hypot(pos.x - sp.x, pos.y - sp.y, pos.z - sp.z);
+        if (d < best) best = d;
+      }
     }
-    if (
-      this.summitBeaconOverridePos &&
-      Math.abs(playerPos.y - this.summitBeaconOverridePos.y) <= 4.8 &&
-      Math.hypot(playerPos.x - this.summitBeaconOverridePos.x, playerPos.z - this.summitBeaconOverridePos.z) <= maxDist
-    ) {
-      return true;
+    return best;
+  }
+
+  private isNearFrostspireBeacon(playerPos: Vec3, maxDist = 4.5): boolean {
+    for (const sp of this.getSummitBeaconAnchors()) {
+      if (Math.abs(playerPos.y - sp.y) > 5.2) continue;
+      if (Math.hypot(playerPos.x - sp.x, playerPos.z - sp.z) <= maxDist) {
+        return true;
+      }
     }
     return false;
   }
@@ -4260,14 +4379,25 @@ export class SurvivalSystem {
       }
     }
     if (this.summitBeaconLit) {
+      // Massive 22m radiant warmth from the blazing 5m Frostspire Summit Beacon around (-62.2, -76.2)!
       sources.push({
-        x: this.lastSummitPos.x,
-        y: this.lastSummitPos.y,
-        z: this.lastSummitPos.z,
-        radius: 12.0,
-        output: 1.15,
+        x: FROSTSPIRE_BRAZIER_POS.x,
+        y: FROSTSPIRE_BRAZIER_POS.y,
+        z: FROSTSPIRE_BRAZIER_POS.z,
+        radius: 22.0,
+        output: 2.2,
         isFire: true,
       });
+      if (this.summitBeaconOverridePos && Math.hypot(this.summitBeaconOverridePos.x - FROSTSPIRE_BRAZIER_POS.x, this.summitBeaconOverridePos.z - FROSTSPIRE_BRAZIER_POS.z) > 1.0) {
+        sources.push({
+          x: this.summitBeaconOverridePos.x,
+          y: this.summitBeaconOverridePos.y,
+          z: this.summitBeaconOverridePos.z,
+          radius: 22.0,
+          output: 2.2,
+          isFire: true,
+        });
+      }
     }
     return sources;
   }
@@ -4285,12 +4415,16 @@ export class SurvivalSystem {
 
   private checkSummitSignalFire(x: number, y: number, z: number): void {
     if (this.summitBeaconLit) return;
-    const summit = this.landmarks.find((l) => l.id === 'frostspire_summit');
-    const sp = this.summitBeaconOverridePos ?? (summit ? summit.position : this.lastSummitPos);
-    const dist = Math.hypot(x - sp.x, z - sp.z);
-    if (dist < 13.5 && y > 21) {
+    let nearBrazier = false;
+    for (const sp of this.getSummitBeaconAnchors()) {
+      if (Math.hypot(x - sp.x, z - sp.z) < 13.5 && y > 21) {
+        nearBrazier = true;
+        break;
+      }
+    }
+    if (nearBrazier) {
       this.igniteSummitBeacon();
-      this.pendingSummitGlowPos = { x: sp.x, y: sp.y + 1.0, z: sp.z };
+      this.pendingSummitGlowPos = { x: FROSTSPIRE_BRAZIER_POS.x, y: FROSTSPIRE_BRAZIER_POS.y + 1.0, z: FROSTSPIRE_BRAZIER_POS.z };
       void z;
     }
   }

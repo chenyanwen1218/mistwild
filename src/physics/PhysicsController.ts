@@ -121,8 +121,8 @@ const STEP_HEIGHT = 0.45; // Real vertical step-up onto stumps, felled logs, bou
 
 const MAX_WALKABLE_SLOPE = 0.88; // ~50.4 degrees (allows smooth Frostspire trail ascent)
 const CLIFF_SLIDE_SLOPE = 0.98; // ~56.2 degrees (prevents accidental sliding on alpine ridges & summit rim)
-const SUMMIT_CORE_PLATEAU_RADIUS = 5.2; // Stable flat summit plateau around (-64, -78) & (-62, -74)
-const SUMMIT_RIM_PROTECT_RADIUS = 8.4; // Gentle rim buffer around Frostspire Summit overlook
+const SUMMIT_CORE_PLATEAU_RADIUS = 6.4; // Stable flat summit plateau around (-64, -78), (-62.2, -76.2) & (-62, -74)
+const SUMMIT_RIM_PROTECT_RADIUS = 9.2; // Gentle rim buffer around Frostspire Summit overlook
 const ARROW_GRAVITY = 9.81;
 const MAX_DYNAMIC_PROPS = 52;
 const MAX_ARROWS = 36;
@@ -170,7 +170,7 @@ export class PhysicsController {
   // Integration callbacks for audio, UI flash & survival arrow recovery
   public onFallDamage: ((damage: number) => void) | null = null;
   public onArrowHit:
-    | ((surface: 'tree' | 'ground' | 'structure' | 'water', pos: Vec3, arrowId: string) => void)
+    | ((surface: 'tree' | 'ground' | 'structure' | 'water' | 'wood' | 'flesh', pos: Vec3, arrowId: string) => void)
     | null = null;
   public onArrowHitSound:
     | ((kind: 'wood' | 'flesh' | 'water', pos: Vec3, arrowId: string) => void)
@@ -179,6 +179,7 @@ export class PhysicsController {
 
   private terrain: ITerrainSystem | null = null;
   private landmarkColliders: CircularCollider[] = [];
+  private initialTreeColliders: CircularCollider[] = [];
   private treeColliders: CircularCollider[] = [];
   private structureColliders: CircularCollider[] = [];
   private stumpColliders: CircularCollider[] = [];
@@ -189,6 +190,8 @@ export class PhysicsController {
   private trackedStandingTrees = new Map<string, { x: number; z: number }>();
   private summitCenters: Array<{ x: number; y: number; z: number }> = [
     { x: -64, y: 34.0, z: -78 },
+    { x: -62.2, y: 34.0, z: -76.2 },
+    { x: -62.0, y: 34.0, z: -74.0 },
   ];
 
   private verticalVel = 0;
@@ -315,8 +318,12 @@ export class PhysicsController {
       });
     }
 
-    // Track Frostspire Summit center(s) so the summit plateau around (-64, -78) is always rock-steady
-    this.summitCenters = [{ x: -64, y: 34.0, z: -78 }];
+    // Track Frostspire Summit center(s) so the entire viewing ledge around (-64, -78), (-62.2, -76.2) & (-62..-63, -74..-73) is always rock-steady
+    this.summitCenters = [
+      { x: -64, y: 34.0, z: -78 },
+      { x: -62.2, y: 34.0, z: -76.2 },
+      { x: -62.0, y: 34.0, z: -74.0 },
+    ];
     if (extraLandmarkColliders && extraLandmarkColliders.length > 0) {
       for (const lc of extraLandmarkColliders) {
         if (Math.hypot(lc.x - (-64), lc.z - (-78)) < 12.0) {
@@ -326,12 +333,15 @@ export class PhysicsController {
       }
     }
 
+    // Snapshot initial standing tree colliders so clearFelledColliders() cleanly restores trees on expedition reset!
+    this.initialTreeColliders = this.treeColliders.map((c) => ({ ...c }));
+
     this.syncStructureColliders(structures);
     this.setSpawn(WORLD_CONFIG.SPAWN_POS.x, WORLD_CONFIG.SPAWN_POS.z, WORLD_CONFIG.SPAWN_YAW);
   }
 
   /**
-   * Register or update a Frostspire Summit plateau anchor (always keeps (-64, -78) stable too!).
+   * Register or update a Frostspire Summit plateau anchor (always keeps (-64, -78), (-62.2, -76.2) & (-62, -74) stable too!).
    */
   public setSummitCenter(x: number, z: number, y?: number): void {
     const sy = typeof y === 'number' && Number.isFinite(y) ? y : this.safeHeight(x, z);
@@ -346,9 +356,13 @@ export class PhysicsController {
   }
 
   /**
-   * True when standing proudly on the flat Frostspire Summit plateau around (-64, -78) (radius ~4.8..5.2m).
+   * True when standing proudly on the flat Frostspire Summit plateau & viewing ledge around (-63..-61, -76..-73) & (-64, -78).
    */
   public isOnSummitPlateau(x: number, z: number): boolean {
+    // Explicit Frostspire Summit viewing ledge bounds so admiring Mirrorwater Tarn from (-63..-61, -76..-73) NEVER cliff-slides!
+    if (x >= -66.5 && x <= -59.5 && z >= -79.5 && z <= -72.0) {
+      return true;
+    }
     for (const c of this.summitCenters) {
       if (Math.hypot(x - c.x, z - c.z) <= SUMMIT_CORE_PLATEAU_RADIUS) {
         return true;
@@ -384,7 +398,7 @@ export class PhysicsController {
 
     // Gently nudge out if teleported directly inside a tall non-walkable obstacle
     for (let pass = 0; pass < 2; pass++) {
-      for (const list of [this.landmarkColliders, this.treeColliders, this.structureColliders]) {
+      for (const list of [this.landmarkColliders, this.treeColliders, this.structureColliders, this.wildlifeColliders]) {
         for (let i = 0; i < list.length; i++) {
           const c = list[i];
           if (c.walkable) continue;
@@ -610,9 +624,11 @@ export class PhysicsController {
   }
 
   /**
-   * Clear stump, felled log, dynamic prop & arrow colliders (useful on full expedition reset).
+   * Clear stump, felled log, dynamic prop, wildlife & arrow colliders (used on full expedition reset).
+   * Also restores standing tree trunk colliders so reset leaves ZERO invisible stump/log walls
+   * while keeping re-grown forest trunks solid!
    */
-  public clearFelledColliders(): void {
+  public clearFelledColliders(trees?: TreeInstance[]): void {
     this.stumpColliders.length = 0;
     this.logCapsuleColliders.length = 0;
     this.propColliders.length = 0;
@@ -620,16 +636,37 @@ export class PhysicsController {
     this.arrows.length = 0;
     this.retrievableArrows.length = 0;
     this.wildlifeColliders.length = 0;
+
+    if (trees && trees.length > 0) {
+      this.treeColliders.length = 0;
+      this.trackedStandingTrees.clear();
+      for (const t of trees) {
+        if (t.state === 'standing') {
+          this.addTreeCollider(t.x, t.y, t.z, Math.max(0.32, t.radius * 0.85), t.height);
+          this.trackedStandingTrees.set(t.id, { x: t.x, z: t.z });
+        }
+      }
+    } else if (this.initialTreeColliders.length > 0) {
+      for (const orig of this.initialTreeColliders) {
+        const exists = this.treeColliders.some((c) => Math.hypot(c.x - orig.x, c.z - orig.z) < 0.45);
+        if (!exists) {
+          this.treeColliders.push({ ...orig });
+        }
+      }
+    }
   }
 
   /**
-   * Optional solid wildlife colliders (living & downed deer) so player cannot walk straight through deer bodies.
+   * Solid wildlife colliders (grazing & downed deer) so player cannot walk straight through deer bodies.
+   * Accepts either WildlifeEntity[] directly OR pre-shaped colliders from VfxAndWildlifeSystem.getWildlifeColliders().
    */
   public setWildlifeColliders(
     entities: Array<{
       x: number;
       y: number;
       z: number;
+      radius?: number;
+      height?: number;
       species?: string;
       state?: string;
       harvested?: boolean;
@@ -638,17 +675,27 @@ export class PhysicsController {
     this.wildlifeColliders.length = 0;
     for (let i = 0; i < entities.length; i++) {
       const e = entities[i];
-      if (!e || e.harvested) continue;
+      if (!e || e.harvested || e.state === 'harvested') continue;
       if (e.species && e.species !== 'deer') continue;
       const isDead = e.state === 'dead';
+      const radius = typeof e.radius === 'number' && Number.isFinite(e.radius)
+        ? clamp(e.radius, 0.35, 1.1)
+        : isDead
+          ? 0.58
+          : 0.54;
+      const height = typeof e.height === 'number' && Number.isFinite(e.height)
+        ? clamp(e.height, 0.35, 1.8)
+        : isDead
+          ? 0.45
+          : 1.42;
       this.wildlifeColliders.push({
         x: e.x,
-        y: e.y,
+        y: Number.isFinite(e.y) ? e.y : this.safeHeight(e.x, e.z),
         z: e.z,
-        radius: isDead ? 0.62 : 0.54,
-        height: isDead ? 0.55 : 1.42,
+        radius,
+        height,
         source: 'prop',
-        walkable: false,
+        walkable: isDead,
       });
     }
   }
@@ -768,15 +815,15 @@ export class PhysicsController {
     const vel = this.state.velocity;
 
     // =========================================================================
-    // PHOTO MODE FREE-CAMERA FLIGHT — ZERO GRAVITY, ZERO CLIFF SLIDING!
+    // PHOTO MODE FREE-CAMERA FLIGHT — 100% CLEAN, ZERO GRAVITY / CLIFF-SLIDE / TERRAIN-SNAPPING / BUOYANCY CONFLICT!
+    // GameEngine owns clean vertical free-flight & underwater diving (pos.y) when photoActive === true,
+    // while PhysicsController handles smooth horizontal WASD motion without ever fighting pos.y or forcing swimming=false!
     // =========================================================================
     if (photoActive) {
       this.photoActive = true;
       this.wasPhotoActive = true;
       this.exitPhotoGraceTimer = 0;
 
-      this.state.swimming = false;
-      this.state.wading = false;
       this.state.sprinting = false;
       this.state.crouching = false;
       this.state.grounded = false;
@@ -785,6 +832,7 @@ export class PhysicsController {
       this.inMountainCreek = false;
       this.state.inShelter = false;
       this.verticalVel = 0;
+      vel.y = 0;
       this.state.landingImpact = 0;
       this.state.lean = 0;
       this.bobAmplitude = 0;
@@ -824,26 +872,12 @@ export class PhysicsController {
       vel.x = damp(vel.x, targetVx, 9.5, clampedDt);
       vel.z = damp(vel.z, targetVz, 9.5, clampedDt);
 
-      // Smooth vertical flight: Space ascends, C / crouch descends — zero gravity fighting!
-      const vertInput = (input.jump ? 1 : 0) - (input.crouch ? 1 : 0);
-      const vertSpeed = input.sprint ? 10.0 : 4.8;
-      vel.y = damp(vel.y, vertInput * vertSpeed, 11.0, clampedDt);
-      this.verticalVel = 0;
-
-      let nextX = pos.x + vel.x * clampedDt;
-      let nextZ = pos.z + vel.z * clampedDt;
-      const boundLimit = WORLD_CONFIG.HALF_SIZE + 55;
-      nextX = clamp(nextX, -boundLimit, boundLimit);
-      nextZ = clamp(nextZ, -boundLimit, boundLimit);
-
-      const terrainY = this.safeHeight(nextX, nextZ);
-      let nextY = pos.y + vel.y * clampedDt;
-      nextY = clamp(nextY, terrainY + 0.42, 112.0);
-
+      // Horizontal free-roam only: DO NOT modify pos.y, DO NOT clamp to terrainY, DO NOT force buoyancy/swimming!
+      const nextX = clamp(pos.x + vel.x * clampedDt, -(WORLD_CONFIG.HALF_SIZE + 55), WORLD_CONFIG.HALF_SIZE + 55);
+      const nextZ = clamp(pos.z + vel.z * clampedDt, -(WORLD_CONFIG.HALF_SIZE + 55), WORLD_CONFIG.HALF_SIZE + 55);
       pos.x = nextX;
-      pos.y = nextY;
       pos.z = nextZ;
-      this.state.speed = Math.hypot(vel.x, vel.y, vel.z);
+      this.state.speed = Math.hypot(vel.x, vel.z);
       this.currentEyeHeight = STAND_EYE_HEIGHT;
       this.playerHeight = STAND_HEIGHT;
       this.prevJumpDown = input.jump;

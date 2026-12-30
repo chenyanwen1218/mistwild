@@ -101,7 +101,8 @@ const LAKE_RZ = 33.0;
 const LAKE_CX = WORLD_CONFIG.LAKE_CENTER.x;
 const LAKE_CZ = WORLD_CONFIG.LAKE_CENTER.z;
 
-const SUMMIT_BEACON_DEFAULT_POS: Vec3 = { x: -64, y: 34.0, z: -78 };
+const SUMMIT_BEACON_DEFAULT_POS: Vec3 = { x: -62.2, y: 34.0, z: -76.2 };
+const SUMMIT_BEACON_ALT_POS: Vec3 = { x: -64.0, y: 34.0, z: -78.0 };
 
 // Warm Alpine D Major / B Minor Pentatonic Palette (Hz)
 const SCALE_D_MAJ = [146.83, 220.0, 246.94, 293.66, 329.63, 369.99, 440.0, 493.88, 587.33, 659.25, 739.99, 880.0];
@@ -216,12 +217,15 @@ export class AudioEngine implements IAudioEngine {
   private wasNightCampfire = false;
   private summitBeaconScorePlayed = false;
   private lastSummitChordPlaySimTime = -10;
+  private lastSummitChordPerfMs = -1000;
   private summitBeaconAuraTimer = 6.0;
   private summitBeaconFlag = false;
   private summitBeaconPos: Vec3 = { ...SUMMIT_BEACON_DEFAULT_POS };
   private discoveryChordPlayCount = 0;
   private summitSymphonyPlayCount = 0;
   private boundTerrain: unknown = null;
+  private lastArrowHitPerfMs = -1000;
+  private lastArrowHitKind: 'wood' | 'flesh' | 'water' | '' = '';
 
   // Cached listener pose & acoustic environment state
   private listenerPos: Vec3 = { x: 0, y: 5, z: 0 };
@@ -230,7 +234,12 @@ export class AudioEngine implements IAudioEngine {
   private cachedWetness = 0;
 
   public async init(terrain?: unknown): Promise<void> {
-    if (terrain) this.boundTerrain = terrain;
+    const terrainCandidate =
+      terrain ??
+      (typeof window !== 'undefined'
+        ? (window as unknown as { __MISTWILD__?: { terrain?: unknown } }).__MISTWILD__?.terrain
+        : undefined);
+    if (terrainCandidate) this.boundTerrain = terrainCandidate;
     if (this.disposed) return;
     if (this.initialized) {
       await this.resume();
@@ -328,12 +337,32 @@ export class AudioEngine implements IAudioEngine {
     this.wasNightCampfire = false;
     this.summitBeaconScorePlayed = false;
     this.lastSummitChordPlaySimTime = -10;
+    this.lastSummitChordPerfMs = -1000;
     this.summitBeaconFlag = false;
+    this.summitBeaconAuraTimer = 6.0;
+    this.summitBeaconPos = { ...SUMMIT_BEACON_DEFAULT_POS };
     this.lastLightningTriggerSimTime = -10;
     this.lastLightningEventTimestamp = -1;
     this.syncedLightningActiveTimer = 0;
+    this.lastLightningSchedule = null;
     this.thunderTimer = 4.2;
     this.wasLightningFlashing = false;
+    this.scoreNoteTimer = 2.5;
+    this.scorePadTimer = 0.8;
+    this.birdTimer = 2.5;
+    this.cricketTimer = 1.6;
+    this.owlTimer = 16.0;
+    this.rainDripTimer = 2.0;
+    this.heartbeatTimer = 0;
+    this.breathPhase = 0;
+    this.breathTimer = 0;
+    this.shiverTimer = 0;
+    this.lastArrowHitPerfMs = -1000;
+    this.lastArrowHitKind = '';
+    this.cachedSheltered = false;
+    this.cachedWetness = 0;
+    this.lastRainIntensity = 0;
+    this.syncedLightningActiveTimer = 0;
   }
 
   public getAudioDiagnostics(): {
@@ -472,7 +501,7 @@ export class AudioEngine implements IAudioEngine {
       this.underwaterBubbleTimer = 0.2;
     }
 
-    // 8. True 3D HRTF Spatial Campfires (+ auto-detect Frostspire Summit Beacon ignition!)
+    // 8. True 3D HRTF Spatial Campfires (+ auto-inject lit Frostspire Summit Beacon roaring fire!)
     this.updateSpatialCampfires(clampedDt, frame.campfires, atmo.rainIntensity, underwater, sheltered, now);
 
     // 9. Wildlife Biophony & Synchronized Spatial Directional Delayed Storm Thunder
@@ -738,8 +767,16 @@ export class AudioEngine implements IAudioEngine {
 
   /**
    * Specialized directional arrow impact Foley: crisp wood-thunk & shaft quiver, deep flesh hit, or water plunge!
+   * Deduplicates rapid duplicate triggers within 35ms so a single arrow hit ALWAYS plays once crisply!
    */
   public playArrowHit(kind: 'wood' | 'flesh' | 'water', pos?: Vec3, volume = 0.9): void {
+    const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (perfNow - this.lastArrowHitPerfMs < 35) {
+      return;
+    }
+    this.lastArrowHitPerfMs = perfNow;
+    this.lastArrowHitKind = kind;
+
     if (!this.ctx || !this.initialized || this.disposed || this.ctx.state !== 'running') return;
     if (this.activeOneShots >= 28) return;
     const now = this.ctx.currentTime;
@@ -841,10 +878,12 @@ export class AudioEngine implements IAudioEngine {
     if (this.ctx.state !== 'running') return;
 
     // Prevent double overlapping symphonies when both setSummitBeaconLit(true) & GameEngine call playSummitBeaconChord()!
-    if (this.simTime - this.lastSummitChordPlaySimTime < 3.0) {
+    const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this.simTime - this.lastSummitChordPlaySimTime < 3.0 || perfNow - this.lastSummitChordPerfMs < 1500) {
       return;
     }
     this.lastSummitChordPlaySimTime = this.simTime;
+    this.lastSummitChordPerfMs = perfNow;
     this.summitSymphonyPlayCount += 1;
 
     const ctx = this.ctx;
@@ -1678,6 +1717,13 @@ export class AudioEngine implements IAudioEngine {
   // True 3D HRTF Spatial Campfires (+ Frostspire Summit Beacon Auto-Detect)
   // ============================================================================
 
+  private isSummitBeaconPosition(x: number, z: number, radius = 13.5): boolean {
+    return (
+      Math.hypot(x - SUMMIT_BEACON_DEFAULT_POS.x, z - SUMMIT_BEACON_DEFAULT_POS.z) < radius ||
+      Math.hypot(x - SUMMIT_BEACON_ALT_POS.x, z - SUMMIT_BEACON_ALT_POS.z) < radius
+    );
+  }
+
   private updateSpatialCampfires(
     dt: number,
     campfires: Array<{ x: number; y: number; z: number; lit: boolean; fuel: number }>,
@@ -1686,32 +1732,43 @@ export class AudioEngine implements IAudioEngine {
     sheltered: boolean,
     now: number
   ): void {
-    // Auto-detect Frostspire Summit Beacon ignition (either brazier or placed campfire near summit)!
-    const summitLit = campfires.some(
-      (c) => c.lit && c.fuel > 0.05 && Math.hypot(c.x - SUMMIT_BEACON_DEFAULT_POS.x, c.z - SUMMIT_BEACON_DEFAULT_POS.z) < 14.0
+    // Build active fires array INCLUDING the blazing 5m Frostspire Summit Beacon whenever lit!
+    // Works seamlessly whether GameEngine passes the beacon in campfires OR only calls setSummitBeaconLit(true) / playSummitBeaconChord()!
+    const activeCampfires = campfires ? [...campfires] : [];
+    const summitFirePresent = activeCampfires.some(
+      (c) => c.lit && c.fuel > 0.05 && this.isSummitBeaconPosition(c.x, c.z, 14.0)
     );
-    if (summitLit && !this.summitBeaconScorePlayed) {
+    if (summitFirePresent && !this.summitBeaconScorePlayed) {
       this.summitBeaconFlag = true;
       this.playSummitBeaconChord();
-    } else if (!summitLit && this.summitBeaconFlag && !this.summitBeaconScorePlayed) {
-      this.summitBeaconFlag = false;
     }
 
-    const litFires = campfires
+    if (this.summitBeaconFlag && !summitFirePresent) {
+      // Automatically include the roaring 5m Frostspire Summit Beacon fire so standing beside it fills your ears with rich fire crackle!
+      activeCampfires.push({
+        x: this.summitBeaconPos.x,
+        y: this.summitBeaconPos.y + 1.0,
+        z: this.summitBeaconPos.z,
+        lit: true,
+        fuel: 1.0,
+      });
+    }
+
+    const litFires = activeCampfires
       .filter((c) => c.lit && c.fuel > 0.01)
       .map((c, idx) => ({
         ...c,
         idx,
         dist: Math.hypot(c.x - this.listenerPos.x, c.y - this.listenerPos.y, c.z - this.listenerPos.z),
       }))
-      .filter((c) => c.dist < 42)
+      .filter((c) => c.dist < 54)
       .sort((a, b) => a.dist - b.dist)
       .slice(0, this.MAX_CAMPFIRE_VOICES);
 
     for (let i = this.campfireVoices.length - 1; i >= 0; i--) {
       const v = this.campfireVoices[i];
       const stillActive = litFires.some(
-        (f) => Math.hypot(f.x - v.lastX, f.z - v.lastZ) < 0.4
+        (f) => Math.hypot(f.x - v.lastX, f.z - v.lastZ) < 0.6
       );
       if (!stillActive) {
         v.master.gain.setTargetAtTime(0.0001, now, 0.2);
@@ -1744,42 +1801,48 @@ export class AudioEngine implements IAudioEngine {
 
     for (const fire of litFires) {
       let voice = this.campfireVoices.find(
-        (v) => Math.hypot(v.lastX - fire.x, v.lastZ - fire.z) < 0.4
+        (v) => Math.hypot(v.lastX - fire.x, v.lastZ - fire.z) < 0.6
       );
+      const isSummit = this.isSummitBeaconPosition(fire.x, fire.z, 13.0);
       if (!voice && this.campfireVoices.length < this.MAX_CAMPFIRE_VOICES) {
-        voice = this.createCampfireVoice(fire.x, fire.y, fire.z);
+        voice = this.createCampfireVoice(fire.x, fire.y, fire.z, isSummit);
         this.campfireVoices.push(voice);
       }
       if (!voice) continue;
 
-      const isSummit = Math.hypot(fire.x - SUMMIT_BEACON_DEFAULT_POS.x, fire.z - SUMMIT_BEACON_DEFAULT_POS.z) < 12;
-      const scaleBoost = isSummit ? 1.55 : 1.0;
+      const scaleBoost = isSummit ? 1.75 : 1.0;
+      const effectiveFuel = isSummit ? 1.0 : fire.fuel;
       const fireVol =
-        clamp(fire.fuel * 1.15, 0.15, 1.1) *
+        clamp(effectiveFuel * 1.15, 0.15, 1.15) *
         scaleBoost *
-        (underwater ? 0.35 : sheltered ? 0.85 : 1.0);
-      const flicker = 0.88 + 0.12 * Math.sin(this.simTime * 11.4 + fire.x);
+        (underwater ? 0.35 : sheltered && !isSummit ? 0.85 : 1.0);
+      const flicker = 0.86 + 0.14 * Math.sin(this.simTime * 11.4 + fire.x);
       // Rain hitting hot firewood creates subtle sizzling steam hiss!
       const rainSizzle = clamp(rainIntensity, 0, 1) * (isSummit ? 0 : 0.12);
-      voice.master.gain.setTargetAtTime(fireVol * 0.42, now, 0.15);
-      voice.rumbleGain.gain.setTargetAtTime((0.24 + 0.1 * flicker) * fire.fuel * scaleBoost, now, 0.12);
-      voice.hissGain.gain.setTargetAtTime((0.085 + rainSizzle) * flicker * fire.fuel, now, 0.1);
+      voice.master.gain.setTargetAtTime(fireVol * 0.46, now, 0.15);
+      voice.rumbleGain.gain.setTargetAtTime((0.26 + 0.12 * flicker) * effectiveFuel * (isSummit ? 1.65 : 1.0), now, 0.12);
+      voice.hissGain.gain.setTargetAtTime((0.09 + rainSizzle) * flicker * effectiveFuel * (isSummit ? 1.35 : 1.0), now, 0.1);
 
       voice.crackleTimer -= dt;
       if (voice.crackleTimer <= 0) {
-        const rate = (1.4 + Math.random() * 3.8) * (isSummit ? 1.4 : 1.0);
-        voice.crackleTimer = (1 / rate) / Math.max(0.25, fire.fuel);
-        if (fire.dist < 24) {
-          this.playFireCracklePop(voice.panner, fire.fuel);
+        const rate = (1.4 + Math.random() * 3.8) * (isSummit ? 1.85 : 1.0);
+        voice.crackleTimer = (1 / rate) / Math.max(0.25, effectiveFuel);
+        if (fire.dist < (isSummit ? 32 : 24)) {
+          this.playFireCracklePop(voice.panner, isSummit ? 1.0 : effectiveFuel);
         }
       }
     }
   }
 
-  private createCampfireVoice(x: number, y: number, z: number): CampfireVoice {
+  private createCampfireVoice(x: number, y: number, z: number, isSummit = false): CampfireVoice {
     const ctx = this.ctx!;
     const now = ctx.currentTime;
-    const panner = this.createSpatialPanner({ x, y: y + 0.25, z }, 2.2, 34, 1.32);
+    const panner = this.createSpatialPanner(
+      { x, y: y + (isSummit ? 0.45 : 0.25), z },
+      isSummit ? 4.2 : 2.2,
+      isSummit ? 56 : 34,
+      isSummit ? 1.05 : 1.32
+    );
     const master = ctx.createGain();
     master.gain.value = 0.001;
     master.connect(panner);
@@ -1789,27 +1852,27 @@ export class AudioEngine implements IAudioEngine {
     const sources: AudioBufferSourceNode[] = [];
     const filters: BiquadFilterNode[] = [];
 
-    const rumbleSrc = this.createLoopingNoiseSource(this.brownBuffer!, 1.12 + Math.random() * 0.15);
+    const rumbleSrc = this.createLoopingNoiseSource(this.brownBuffer!, isSummit ? 1.02 : 1.12 + Math.random() * 0.15);
     const rumbleFilter = ctx.createBiquadFilter();
     rumbleFilter.type = 'bandpass';
-    rumbleFilter.frequency.value = 185;
-    rumbleFilter.Q.value = 0.9;
+    rumbleFilter.frequency.value = isSummit ? 155 : 185;
+    rumbleFilter.Q.value = 0.85;
     const rumbleGain = ctx.createGain();
     rumbleGain.gain.value = 0.0001;
     rumbleSrc.connect(rumbleFilter).connect(rumbleGain).connect(master);
-    rumbleSrc.start(now + Math.random() * 0.5);
+    rumbleSrc.start(now + Math.random() * 0.4);
     sources.push(rumbleSrc);
     filters.push(rumbleFilter);
 
-    const hissSrc = this.createLoopingNoiseSource(this.pinkBuffer!, 1.35);
+    const hissSrc = this.createLoopingNoiseSource(this.pinkBuffer!, isSummit ? 1.25 : 1.35);
     const hissFilter = ctx.createBiquadFilter();
     hissFilter.type = 'bandpass';
-    hissFilter.frequency.value = 2400;
-    hissFilter.Q.value = 1.2;
+    hissFilter.frequency.value = isSummit ? 1950 : 2400;
+    hissFilter.Q.value = 1.1;
     const hissGain = ctx.createGain();
     hissGain.gain.value = 0.0001;
     hissSrc.connect(hissFilter).connect(hissGain).connect(master);
-    hissSrc.start(now + Math.random() * 0.5);
+    hissSrc.start(now + Math.random() * 0.4);
     sources.push(hissSrc);
     filters.push(hissFilter);
 
@@ -1819,7 +1882,7 @@ export class AudioEngine implements IAudioEngine {
       master,
       rumbleGain,
       hissGain,
-      crackleTimer: 0.1 + Math.random() * 0.25,
+      crackleTimer: 0.08 + Math.random() * 0.22,
       lastX: x,
       lastY: y,
       lastZ: z,
@@ -2816,6 +2879,15 @@ export class AudioEngine implements IAudioEngine {
         break;
       }
       case 'arrow_hit': {
+        // Guard against duplicate arrow-hit sound within 35ms
+        const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (perfNow - this.lastArrowHitPerfMs < 35) {
+          out.remaining -= 1;
+          this.finishOneShotVoice(out);
+          break;
+        }
+        this.lastArrowHitPerfMs = perfNow;
+        this.lastArrowHitKind = 'wood';
         // Rich wood/flesh arrow strike (also available directly via playArrowHit)
         this.oneShotTone(out, now, 0.095, 225, 76, 'triangle', 0.7 * volume);
         this.oneShotNoise(out, now, 0.055, 'bandpass', 2350, 2.1, 0.56 * volume, 0.003);

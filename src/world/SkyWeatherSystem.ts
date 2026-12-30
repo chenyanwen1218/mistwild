@@ -119,20 +119,20 @@ export class SkyWeatherSystem {
     this.heightFogUniforms = createSharedHeightFogUniforms(WORLD_CONFIG.LAKE_LEVEL);
     this.fog = new THREE.FogExp2(0x6b98c2, 0.0032);
 
-    // 1. High-res shadow-casting DirectionalLight (Sun / Moon) with tight crisp shadow frustum
-    this.sunLight = new THREE.DirectionalLight(0xfff0d2, 3.0);
+    // 1. Tightly fitted 1024x1024 shadow-casting DirectionalLight (Sun / Moon) with crisp grounded frustum (±34m)
+    this.sunLight = new THREE.DirectionalLight(0xfff0d2, 2.8);
     this.sunLight.name = 'SunMoonLight';
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.018;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.bias = -0.0032;
+    this.sunLight.shadow.normalBias = 0.085;
     this.sunLight.shadow.radius = 1.4;
-    this.sunLight.shadow.camera.near = 14;
-    this.sunLight.shadow.camera.far = 220;
-    this.sunLight.shadow.camera.left = -42;
-    this.sunLight.shadow.camera.right = 42;
-    this.sunLight.shadow.camera.top = 42;
-    this.sunLight.shadow.camera.bottom = -42;
+    this.sunLight.shadow.camera.near = 55;
+    this.sunLight.shadow.camera.far = 165;
+    this.sunLight.shadow.camera.left = -34;
+    this.sunLight.shadow.camera.right = 34;
+    this.sunLight.shadow.camera.top = 34;
+    this.sunLight.shadow.camera.bottom = -34;
     this.sunLight.target.position.set(-14, 6, 38);
 
     // 2. Physically-calibrated sky/ground HemisphereLight (sculptural contrast, never washed-out flat!)
@@ -328,12 +328,12 @@ export class SkyWeatherSystem {
       atmo.sunColor[0] = 1.0;
       atmo.sunColor[1] = lerp(0.84, 0.64, gT);
       atmo.sunColor[2] = lerp(0.54, 0.28, gT);
-    } else if (!atmo.isNight && atmo.timeOfDay >= 6.6 && atmo.timeOfDay <= 9.2) {
-      // Crisp golden morning side-light (no washed-out white glare!)
-      const mT = smoothstep(6.6, 8.8, atmo.timeOfDay);
+    } else if (!atmo.isNight && atmo.timeOfDay >= 6.4 && atmo.timeOfDay <= 8.8) {
+      // Warm golden ENE morning side-frontal cross-light (warm sunlit peaks & deer, NEVER nuclear whiteout!)
+      const mT = smoothstep(6.4, 8.8, atmo.timeOfDay);
       atmo.sunColor[0] = 1.0;
-      atmo.sunColor[1] = lerp(0.82, 0.91, mT);
-      atmo.sunColor[2] = lerp(0.58, 0.78, mT);
+      atmo.sunColor[1] = lerp(0.81, 0.89, mT);
+      atmo.sunColor[2] = lerp(0.56, 0.72, mT);
     }
 
     // 1. Synchronized Storm Lightning Strike Event Hook (visual flash + spatial AudioEngine thunder sync!)
@@ -559,8 +559,8 @@ export class SkyWeatherSystem {
             r = lerp(0.008, 0.022, horiz);
             g = lerp(0.016, 0.038, horiz);
             b = lerp(0.045, 0.092, horiz);
-            // Silver moon highlight lobe aligned with visible NNE moon (+0.26, +0.30, -0.92)
-            const moonD = Math.max(0, dx * 0.26 + dy * 0.30 + dz * -0.92);
+            // Silver moon highlight lobe aligned with visible night moon (+0.80, +0.27, -0.53)
+            const moonD = Math.max(0, dx * 0.80 + dy * 0.27 + dz * -0.53);
             const moonGlint = Math.pow(moonD, 28.0) * 1.25;
             r += moonGlint * 0.68;
             g += moonGlint * 0.82;
@@ -852,10 +852,11 @@ export class SkyWeatherSystem {
         clamp(atmo.sunColor[1], 0, 1),
         clamp(atmo.sunColor[2], 0, 1)
       );
-      effectiveLightIntensity = clamp(atmo.sunIntensity * 2.65 * (0.42 + 0.58 * clearFactor), 0.55, 3.2);
-      hemiIntensity = clamp(0.36 + p * 0.11, 0.32, 0.49);
-      bounceIntensity = clamp(0.18 + 0.04 * p, 0.14, 0.22);
-      envIntensity = clamp(0.48 + p * 0.14, 0.40, 0.64);
+      // Disciplined golden ENE morning cross-light (warm sculpted peaks & crisp shadows, NEVER nuclear whiteout!)
+      effectiveLightIntensity = clamp(atmo.sunIntensity * 2.35 * (0.45 + 0.55 * clearFactor), 0.55, 2.85);
+      hemiIntensity = clamp(0.34 + p * 0.08, 0.30, 0.43);
+      bounceIntensity = clamp(0.16 + 0.04 * p, 0.13, 0.20);
+      envIntensity = clamp(0.46 + p * 0.12, 0.38, 0.60);
     } else if (isGoldenHour) {
       // GOLDEN HOUR (16:05-18:45): Breathtaking molten amber-gold sun & Alpenglow, deep cobalt zenith, rich shadows!
       const p = smoothstep(0.03, 0.25, sunY);
@@ -928,16 +929,16 @@ export class SkyWeatherSystem {
         clamp(atmo.sunColor[1], 0, 1),
         clamp(atmo.sunColor[2], 0, 1)
       );
-      const baseSunMult = isMorningRise ? 3.05 : 3.25;
+      const baseSunMult = isMorningRise ? 2.50 : 3.05;
       effectiveLightIntensity = clamp(
-        atmo.sunIntensity * baseSunMult * (0.26 + 0.74 * clearFactor) * (1.0 - stormDark * 0.45),
+        atmo.sunIntensity * baseSunMult * (0.28 + 0.72 * clearFactor) * (1.0 - stormDark * 0.45),
         0.38,
-        3.65
+        isMorningRise ? 2.90 : 3.45
       );
-      // Calibrated AAA contrast: lower hemi (0.44-0.50), bounce (0.18-0.22), envIntensity (0.58-0.66)!
-      hemiIntensity = clamp((0.44 + 0.06 * clearFactor) * (1.0 - stormDark * 0.24), 0.28, 0.50);
-      bounceIntensity = clamp((0.17 + 0.05 * clearFactor) * (1.0 - stormDark * 0.28), 0.09, 0.22);
-      envIntensity = clamp(0.61 * (1.0 - overcastAmt * 0.58 - stormDark * 0.24), 0.22, 0.66);
+      // Calibrated AAA contrast: lower hemi (0.38-0.44), bounce (0.15-0.20), envIntensity (0.54-0.64) for crisp grounded shadows!
+      hemiIntensity = clamp((0.39 + 0.05 * clearFactor) * (1.0 - stormDark * 0.24), 0.26, 0.45);
+      bounceIntensity = clamp((0.16 + 0.04 * clearFactor) * (1.0 - stormDark * 0.28), 0.08, 0.20);
+      envIntensity = clamp(0.58 * (1.0 - overcastAmt * 0.58 - stormDark * 0.24), 0.22, 0.64);
     }
 
     // Misty alpine valley haze cools horizon gracefully without muddy beige tint or milky whiteout
@@ -972,8 +973,9 @@ export class SkyWeatherSystem {
   }
 
   /**
-   * Tightly fitted, texel-snapped PCFSoftShadowMap DirectionalLight around playerPos (±42m frustum,
-   * normalBias = 0.018, bias = -0.0004) for crisp grounded tree & rock shadows without acne!
+   * Tightly fitted, texel-snapped 1024x1024 PCFSoftShadowMap DirectionalLight around playerPos (±34m frustum,
+   * near = 55 / far = 165 for 2x depth precision, and elevation-adaptive bias & normalBias) for crisp
+   * grounded tree & rock shadows with ZERO diagonal shadow acne on AlpineValleyTerrain!
    */
   private updateDirectionalShadowLight(
     atmo: AtmosphereState,
@@ -983,10 +985,12 @@ export class SkyWeatherSystem {
     quality: QualityPreset
   ): void {
     const dir = palette.effectiveLightDir;
-    const safeY = Math.max(dir.y, 0.16);
+    // Clamp minimum shadow-casting sun elevation so grazing angles never produce striped shadow acne
+    const safeY = Math.max(dir.y, 0.24);
     this._lightDir.set(dir.x, safeY, dir.z).normalize();
 
-    const desiredMapSize = quality === 'balanced' ? 1024 : 2048;
+    // Crisp 1024x1024 shadow map saves GPU bandwidth while keeping sharp grounded tree & rock shadows!
+    const desiredMapSize = 1024;
     if (this.sunLight.shadow.mapSize.x !== desiredMapSize) {
       this.sunLight.shadow.mapSize.set(desiredMapSize, desiredMapSize);
       if (this.sunLight.shadow.map) {
@@ -995,23 +999,34 @@ export class SkyWeatherSystem {
       }
     }
 
-    const frustumRadius = quality === 'ultra' ? 48 : quality === 'high' ? 42 : 34;
+    const frustumRadius = quality === 'ultra' ? 38 : 34;
     const sc = this.sunLight.shadow.camera;
-    if (Math.abs(sc.right - frustumRadius) > 0.5) {
+    if (Math.abs(sc.right - frustumRadius) > 0.5 || sc.near !== 55 || sc.far !== 165) {
       sc.left = -frustumRadius;
       sc.right = frustumRadius;
       sc.top = frustumRadius;
       sc.bottom = -frustumRadius;
-      sc.near = 14;
-      sc.far = 220;
+      sc.near = 55;
+      sc.far = 165;
       sc.updateProjectionMatrix();
     }
 
-    // Tight crisp shadow bias for grounded trees & rocks with zero shadow acne
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.018;
+    // Skip directional shadow pass at night, heavy rain/storm, or overcast dusk (eliminates grazing shadow acne!)
+    const isHeavyRainOrStorm =
+      atmo.weather === 'storm' || atmo.rainIntensity > 0.22 || (atmo.cloudCover > 0.68 && atmo.timeOfDay > 17.8);
+    this.sunLight.castShadow =
+      !atmo.isNight &&
+      !isHeavyRainOrStorm &&
+      palette.nightFactor < 0.55 &&
+      palette.effectiveLightIntensity >= 0.44;
 
-    const texelSize = (frustumRadius * 2) / desiredMapSize;
+    // Elevation-adaptive bias & normalBias derived from texelWorld / sin(elev) -> ZERO diagonal shadow acne!
+    const texelWorld = (frustumRadius * 2) / desiredMapSize;
+    const invSin = 1.0 / Math.max(safeY, 0.24);
+    this.sunLight.shadow.normalBias = clamp(0.032 + (texelWorld * invSin) * 0.58, 0.055, 0.13);
+    this.sunLight.shadow.bias = clamp(-0.0014 * invSin, -0.0068, -0.0020);
+
+    const texelSize = texelWorld;
     this._lightRight.set(this._lightDir.z, 0, -this._lightDir.x).normalize();
     this._lightUp.crossVectors(this._lightDir, this._lightRight).normalize();
 
@@ -1029,7 +1044,7 @@ export class SkyWeatherSystem {
 
     this.sunLight.color.lerp(palette.effectiveLightColor, smoothRate);
     this.sunLight.intensity = lerp(this.sunLight.intensity, palette.effectiveLightIntensity, clamp(smoothRate * 1.4, 0, 1));
-    this.sunLight.shadow.radius = lerp(1.45, 1.0, clamp(1.0 - atmo.cloudCover * 0.72, 0, 1));
+    this.sunLight.shadow.radius = lerp(1.65, 1.25, clamp(1.0 - atmo.cloudCover * 0.72, 0, 1));
   }
 
   private createDefaultPalette(): SkyLightingPalette {
@@ -1073,8 +1088,8 @@ export class SkyWeatherSystem {
       fog: false,
       uniforms: {
         uTime: { value: 0 },
-        uSunDir: { value: new THREE.Vector3(0.82, 0.35, 0.36).normalize() },
-        uMoonDir: { value: new THREE.Vector3(0.26, 0.30, -0.92).normalize() },
+        uSunDir: { value: new THREE.Vector3(0.88, 0.36, -0.22).normalize() },
+        uMoonDir: { value: new THREE.Vector3(0.805, 0.270, -0.525).normalize() },
         uSunColor: { value: new THREE.Color(1.0, 0.94, 0.82) },
         uSunElevation: { value: 0.35 },
         uIsNight: { value: 0.0 },
@@ -1297,22 +1312,22 @@ export class SkyWeatherSystem {
             nightSky += vec3(0.062, 0.102, 0.195) * (moonMie * 0.95 + moonGlowTight) * (1.0 - uCloudCover * 0.55) * smoothstep(-0.02, 0.10, dirY);
             nightSky += vec3(0.028, 0.052, 0.115) * moonGlowWide * (1.0 - uCloudCover * 0.50) * smoothstep(-0.01, 0.08, dirY);
 
-            // Luminous cratered silver-blue full/gibbous moon disc cleanly visible above NNE peaks!
-            float moonDisc = smoothstep(0.99905, 0.99952, moonCos);
-            float moonHalo = pow(max(moonCos, 0.0), 96.0) * 0.95 + pow(max(moonCos, 0.0), 22.0) * 0.34;
+            // Luminous cratered silver-blue full/gibbous moon disc cleanly visible above the snowy alpine ridge!
+            float moonDisc = smoothstep(0.99930, 0.99972, moonCos);
+            float moonHalo = pow(max(moonCos, 0.0), 108.0) * 0.90 + pow(max(moonCos, 0.0), 24.0) * 0.32;
             vec3 moonRight = normalize(cross(vec3(0.0, 1.0, 0.0), normalize(uMoonDir)));
             vec3 moonUp = cross(normalize(uMoonDir), moonRight);
             vec2 moonLocal = vec2(dot(dir - normalize(uMoonDir), moonRight), dot(dir - normalize(uMoonDir), moonUp));
-            vec2 moonUv = moonLocal * 54.0;
+            vec2 moonUv = moonLocal * 68.0;
             // Realistic multi-scale lunar maria (dark basalt plains) & bright cratered highlands + subtle gibbous limb shading!
             float maria1 = cloudFbm(moonUv * 1.45 + vec2(2.3, -1.4));
             float maria2 = skyNoise(moonUv * 3.8 + vec2(-3.1, 2.7));
             float craterTex = 0.72 + 0.28 * smoothstep(0.28, 0.74, maria1) + 0.10 * (maria2 - 0.5);
-            float discR = clamp(length(moonLocal) / 0.042, 0.0, 1.0);
+            float discR = clamp(length(moonLocal) / 0.032, 0.0, 1.0);
             float limbShade = sqrt(max(0.0, 1.0 - discR * discR));
-            float gibbousTerm = clamp(0.58 + 0.48 * dot(moonLocal, normalize(vec2(-0.55, 0.83))) * 22.0 + 0.35 * limbShade, 0.35, 1.0);
-            vec3 moonSurfaceCol = mix(vec3(0.72, 0.82, 0.98), vec3(0.96, 0.98, 1.0), craterTex) * (0.85 + 0.25 * limbShade);
-            vec3 moonLightCol = moonSurfaceCol * (moonDisc * 6.4 * craterTex * gibbousTerm) + vec3(0.76, 0.87, 1.0) * moonHalo * 0.95;
+            float gibbousTerm = clamp(0.62 + 0.44 * dot(moonLocal, normalize(vec2(-0.55, 0.83))) * 26.0 + 0.35 * limbShade, 0.42, 1.0);
+            vec3 moonSurfaceCol = mix(vec3(0.74, 0.84, 0.99), vec3(0.97, 0.99, 1.0), craterTex) * (0.86 + 0.24 * limbShade);
+            vec3 moonLightCol = moonSurfaceCol * (moonDisc * 5.8 * craterTex * gibbousTerm) + vec3(0.76, 0.87, 1.0) * moonHalo * 0.92;
             float moonCloudVis = clamp(1.0 - uCloudCover * 0.72 - uRainIntensity * 0.78, 0.05, 1.0);
             nightSky += moonLightCol * moonCloudVis * smoothstep(-0.02, 0.06, dir.y);
 
