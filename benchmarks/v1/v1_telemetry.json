@@ -1,0 +1,38 @@
+{
+  "version": "v1-baseline",
+  "timestamp": "2026-12-30T08:59:09.906Z",
+  "hardware": {
+    "cpu": "Intel Core Ultra 7 155H",
+    "gpu": "Intel Arc Graphics",
+    "browser": "Microsoft Edge (Chromium WebGL2)",
+    "viewport": "1440x699 @ DPR 2.0 (render pixelRatio 1.5)"
+  },
+  "runtimeMeasurements": {
+    "titleScene": { "fps": 29, "frameTimeMs": 34.6, "drawCalls": 1, "triangles": 2, "geometries": 1301, "textures": 80 },
+    "gameplaySpawnMorning": { "fps": 18, "frameTimeMs": 57.0, "drawCalls": 2479, "triangles": 3650404, "geometries": 1308, "textures": 81 },
+    "nightWithCampfireLake": { "fps": 7, "frameTimeMs": 148.9, "drawCalls": 2464, "triangles": 5670929, "geometries": 1578, "textures": 86 }
+  },
+  "worldObjects": {
+    "trees": 283,
+    "choppableTrees": 31,
+    "resources": 139,
+    "wildlife": 23,
+    "usingPhotoscanned": true
+  },
+  "consoleErrors": [
+    "404 favicon.ico (fixed via inline SVG favicon)",
+    "ERR_NETWORK_IO_SUSPENDED (transient during tab idle, zero JS/WebGL/GLSL shader errors)"
+  ],
+  "observedRuntimeIssues": [
+    "Discovery glow spawns huge translucent yellow cylinder directly across the viewport",
+    "Campfire shadow-casting PointLight (6-face cube shadow) tanks FPS to 7 and jumps triangles to 5.67M",
+    "Ambient temperature formula returns unrealistic -6C afternoon and -17C at summit",
+    "Landmark discovery count stays 0/5 despite triggering discovery banner",
+    "Night sky & distant mountains remain overly bright/beige and HUD weather icon shows sun at 21:48",
+    "Deer models look stiff/boxy and wade into Mirrorwater Tarn lake water",
+    "Snowy conifers on Frostspire Summit show oversized white card-like boughs",
+    "Tree canopies (Scots Pine & Spruce) and foreground grass/flowers/berry bush look overly low-poly/stylized",
+    "Distant mountains look low-poly/faceted beige without sharp granite crags & atmospheric blue depth",
+    "Stone axe model looks blocky/dark in first-person view"
+  ]
+}
