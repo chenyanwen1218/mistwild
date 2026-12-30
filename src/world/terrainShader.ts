@@ -10,6 +10,8 @@ export interface TerrainShaderUniforms {
   uRockNormal: { value: THREE.Texture };
   uGrassNormal: { value: THREE.Texture };
   uForestNormal: { value: THREE.Texture };
+  uSnowNormal: { value: THREE.Texture };
+  uTerrainAoRough: { value: THREE.Texture };
   uDetailCaustics: { value: THREE.Texture };
   uWetness: { value: number };
   uRainIntensity: { value: number };
@@ -18,11 +20,16 @@ export interface TerrainShaderUniforms {
   uSunColor: { value: THREE.Color };
   uFogColor: { value: THREE.Color };
   uSunFogColor: { value: THREE.Color };
+  uAerialColor: { value: THREE.Color };
+  uSkyHorizonColor: { value: THREE.Color };
   uFogDensity: { value: number };
   uValleyMistDensity: { value: number };
   uLakeLevel: { value: number };
   uUnderwater: { value: number };
   uLakeColor: { value: THREE.Color };
+  uIsNight: { value: number };
+  uNightFactor: { value: number };
+  uSunIntensity: { value: number };
   uDistantMode: { value: number };
 }
 
@@ -31,24 +38,34 @@ export interface HeightFogSharedUniforms {
   uSunColor: { value: THREE.Color };
   uFogColor: { value: THREE.Color };
   uSunFogColor: { value: THREE.Color };
+  uAerialColor: { value: THREE.Color };
+  uSkyHorizonColor: { value: THREE.Color };
   uFogDensity: { value: number };
   uValleyMistDensity: { value: number };
   uLakeLevel: { value: number };
   uUnderwater: { value: number };
   uLakeColor: { value: THREE.Color };
+  uIsNight: { value: number };
+  uNightFactor: { value: number };
+  uSunIntensity: { value: number };
 }
 
 export function createSharedHeightFogUniforms(lakeLevel = 0): HeightFogSharedUniforms {
   return {
     uSunDir: { value: new THREE.Vector3(0.45, 0.65, -0.6).normalize() },
-    uSunColor: { value: new THREE.Color(1.0, 0.92, 0.8) },
-    uFogColor: { value: new THREE.Color(0.68, 0.78, 0.86) },
-    uSunFogColor: { value: new THREE.Color(0.95, 0.86, 0.72) },
+    uSunColor: { value: new THREE.Color(1.0, 0.94, 0.84) },
+    uFogColor: { value: new THREE.Color(0.44, 0.60, 0.78) },
+    uSunFogColor: { value: new THREE.Color(0.92, 0.84, 0.72) },
+    uAerialColor: { value: new THREE.Color(0.38, 0.54, 0.74) },
+    uSkyHorizonColor: { value: new THREE.Color(0.56, 0.72, 0.88) },
     uFogDensity: { value: 0.0032 },
-    uValleyMistDensity: { value: 0.0055 },
+    uValleyMistDensity: { value: 0.0048 },
     uLakeLevel: { value: lakeLevel },
     uUnderwater: { value: 0 },
-    uLakeColor: { value: new THREE.Color(0.04, 0.22, 0.25) },
+    uLakeColor: { value: new THREE.Color(0.032, 0.18, 0.22) },
+    uIsNight: { value: 0 },
+    uNightFactor: { value: 0 },
+    uSunIntensity: { value: 2.4 },
   };
 }
 
@@ -64,9 +81,25 @@ function createFallbackTexture(r: number, g: number, b: number, a: number, isSRG
   return tex;
 }
 
+function samplePixelsRGBA(tex: THREE.Texture | null | undefined, size: number): Uint8ClampedArray | null {
+  const img = tex?.image as { width?: number; height?: number } | undefined;
+  if (!img || !img.width || !img.height) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img as CanvasImageSource, 0, 0, size, size);
+    return ctx.getImageData(0, 0, size, size).data;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Combines detail noise (R, G) and underwater caustics (B, A) into one tileable RGBA DataTexture
- * to stay comfortably below WebGL2 MAX_TEXTURE_IMAGE_UNITS (16) with zero visual compromise.
+ * to stay comfortably below WebGL2 MAX_TEXTURE_IMAGE_UNITS (16).
  */
 function createPackedDetailCausticsTexture(
   detailNoise: THREE.Texture | null | undefined,
@@ -80,31 +113,14 @@ function createPackedDetailCausticsTexture(
     h = Math.imul(h, 1274126177) >>> 0;
     return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   };
-  const sampleTex = (tex: THREE.Texture | null | undefined): Uint8ClampedArray | null => {
-    const img = tex?.image as { width?: number; height?: number } | undefined;
-    if (!img || !img.width || !img.height) return null;
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = size;
-      canvas.height = size;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(img as CanvasImageSource, 0, 0, size, size);
-      return ctx.getImageData(0, 0, size, size).data;
-    } catch {
-      return null;
-    }
-  };
-
-  const dSrc = sampleTex(detailNoise);
-  const cSrc = sampleTex(caustics);
+  const dSrc = samplePixelsRGBA(detailNoise, size);
+  const cSrc = samplePixelsRGBA(caustics, size);
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const idx = (y * size + x) * 4;
       const u = x / size;
       const v = y / size;
-      // Smooth tileable fallback noise & caustic web
       const nx = Math.sin(u * Math.PI * 8) * Math.cos(v * Math.PI * 6) * 0.25 + rng(x, y) * 0.5 + 0.25;
       const ny = Math.cos(u * Math.PI * 10 + 1.1) * Math.sin(v * Math.PI * 10 - 0.7) * 0.25 + rng(x + 17, y + 31) * 0.5 + 0.25;
       const ca = Math.pow(Math.abs(Math.sin((u + v) * Math.PI * 6) * Math.cos((u - v) * Math.PI * 6)), 1.4);
@@ -138,6 +154,39 @@ function createPackedDetailCausticsTexture(
   return tex;
 }
 
+/**
+ * Packs real scanned AO & roughness textures across terrain biomes into a single RGBA map:
+ * R = rock AO, G = gravel AO, B = forest AO, A = snow roughness/AO.
+ */
+function createPackedTerrainAoRoughTexture(assets: LoadedAssets): THREE.DataTexture {
+  const size = 256;
+  const data = new Uint8Array(size * size * 4);
+  const t = assets?.terrain;
+
+  const rockAo = samplePixelsRGBA(t?.rock?.ao, size) ?? samplePixelsRGBA(t?.rock?.roughness, size);
+  const gravelAo = samplePixelsRGBA(t?.gravel?.ao, size) ?? samplePixelsRGBA(t?.gravel?.roughness, size);
+  const forestAo = samplePixelsRGBA(t?.forest?.ao, size) ?? samplePixelsRGBA(t?.forest?.roughness, size);
+  const snowRough = samplePixelsRGBA(t?.snow?.roughness, size) ?? samplePixelsRGBA(t?.snow?.ao, size);
+
+  for (let i = 0; i < size * size; i++) {
+    const p = i * 4;
+    data[p] = rockAo ? rockAo[p] : 215;
+    data[p + 1] = gravelAo ? gravelAo[p] : 210;
+    data[p + 2] = forestAo ? forestAo[p] : 195;
+    data[p + 3] = snowRough ? snowRough[p] : 165;
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 const FALLBACK_ALBEDO = createFallbackTexture(128, 134, 118, 255, true);
 const FALLBACK_NORMAL = createFallbackTexture(128, 128, 255, 255, false);
 
@@ -154,15 +203,12 @@ export interface TerrainMaterialOptions {
 
 /**
  * Creates an AAA photorealistic PBR terrain material extending THREE.MeshStandardMaterial
- * via onBeforeCompile (strictly <= 12 fragment texture units so it compiles cleanly on ALL GPUs):
- * - Triplanar granite rock albedo & Whiteout normal mapping (zero stretching on steep cliffs)
- * - Multi-biome seamless blending (dark mossy pine-needle forest floor, lush alpine meadow grass
- *   with macro color variation to prevent tiling, wet dark lakeshore pebbles/mud near LAKE_LEVEL,
- *   fractured granite cliffs with upward moss tint, glistening alpine snowline)
- * - Dynamic wetness & rain puddle shader uniforms (uWetness, uRainIntensity, uTime, uSunDir):
- *   darkens soil/rock in rain, drops roughness for wet specular sheen, forms animated
- *   raindrop-rippled puddles in flat spots!
- * - Underwater glacial caustics & height-stratified valley mist aerial perspective.
+ * via onBeforeCompile (strictly <= 13 fragment texture units so it compiles cleanly on ALL WebGL2 GPUs):
+ * - True snow normal map (`assets.terrain.snow.normal`) + cool blue-white crystalline snow (NEVER yellow-beige!)
+ * - Bound `aoMap` + packed per-biome AO/roughness maps + procedural micro-detail grass-blade & pebble normals
+ * - Cool alpine blue-slate granite triplanar shading + strict night darkening (`uIsNight`/`uNightFactor`)
+ *   turning distant peaks into deep midnight alpine indigo-blue `[0.02, 0.035, 0.075]` at night!
+ * - Unified Rayleigh cold-blue aerial perspective by day and deep indigo at night via sharedFog uniforms.
  */
 export function createTerrainMaterial(
   assets: LoadedAssets,
@@ -173,6 +219,11 @@ export function createTerrainMaterial(
   const fog = options.sharedFog ?? createSharedHeightFogUniforms(lakeLevel);
   const t = assets?.terrain;
 
+  const rockAoTex = t?.rock?.ao ?? null;
+  if (rockAoTex) {
+    rockAoTex.channel = 0;
+  }
+
   const uniforms: TerrainShaderUniforms = {
     uGrassAlbedo: { value: t?.grass?.albedo ?? FALLBACK_ALBEDO },
     uForestAlbedo: { value: t?.forest?.albedo ?? FALLBACK_ALBEDO },
@@ -182,6 +233,8 @@ export function createTerrainMaterial(
     uRockNormal: { value: t?.rock?.normal ?? FALLBACK_NORMAL },
     uGrassNormal: { value: t?.grass?.normal ?? FALLBACK_NORMAL },
     uForestNormal: { value: t?.forest?.normal ?? FALLBACK_NORMAL },
+    uSnowNormal: { value: t?.snow?.normal ?? FALLBACK_NORMAL },
+    uTerrainAoRough: { value: createPackedTerrainAoRoughTexture(assets) },
     uDetailCaustics: { value: createPackedDetailCausticsTexture(assets?.detailNoise, assets?.caustics) },
     uWetness: { value: 0.0 },
     uRainIntensity: { value: 0.0 },
@@ -190,11 +243,16 @@ export function createTerrainMaterial(
     uSunColor: fog.uSunColor,
     uFogColor: fog.uFogColor,
     uSunFogColor: fog.uSunFogColor,
+    uAerialColor: fog.uAerialColor,
+    uSkyHorizonColor: fog.uSkyHorizonColor,
     uFogDensity: fog.uFogDensity,
     uValleyMistDensity: fog.uValleyMistDensity,
     uLakeLevel: fog.uLakeLevel,
     uUnderwater: fog.uUnderwater,
     uLakeColor: fog.uLakeColor,
+    uIsNight: fog.uIsNight,
+    uNightFactor: fog.uNightFactor,
+    uSunIntensity: fog.uSunIntensity,
     uDistantMode: { value: isDistant ? 1.0 : 0.0 },
   };
 
@@ -204,10 +262,12 @@ export function createTerrainMaterial(
     metalness: 0.02,
     vertexColors: false,
     fog: true,
-    envMapIntensity: 0.72,
+    aoMap: rockAoTex,
+    aoMapIntensity: 1.0,
+    envMapIntensity: isDistant ? 0.45 : 0.72,
   });
 
-  material.customProgramCacheKey = () => `mistwild-terrain-shader-v4-${isDistant ? 'dist' : 'main'}`;
+  material.customProgramCacheKey = () => `mistwild-terrain-shader-v5-${isDistant ? 'dist' : 'main'}`;
 
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -243,6 +303,8 @@ export function createTerrainMaterial(
       uniform sampler2D uRockNormal;
       uniform sampler2D uGrassNormal;
       uniform sampler2D uForestNormal;
+      uniform sampler2D uSnowNormal;
+      uniform sampler2D uTerrainAoRough;
       uniform sampler2D uDetailCaustics;
 
       uniform float uWetness;
@@ -252,11 +314,16 @@ export function createTerrainMaterial(
       uniform vec3 uSunColor;
       uniform vec3 uFogColor;
       uniform vec3 uSunFogColor;
+      uniform vec3 uAerialColor;
+      uniform vec3 uSkyHorizonColor;
       uniform float uFogDensity;
       uniform float uValleyMistDensity;
       uniform float uLakeLevel;
       uniform float uUnderwater;
       uniform vec3 uLakeColor;
+      uniform float uIsNight;
+      uniform float uNightFactor;
+      uniform float uSunIntensity;
       uniform float uDistantMode;
 
       varying vec3 vTerrainWorldPos;
@@ -293,6 +360,16 @@ export function createTerrainMaterial(
         return v;
       }
 
+      // High-frequency procedural micro-detail bump slope (for alpine grass blades & lakeshore pebbles)
+      vec2 microTerrainBump(vec2 p) {
+        float e = 0.035;
+        float hL = tNoise(p + vec2(-e, 0.0)) * 0.6 + tNoise(p * 2.3 + vec2(1.7, 4.2)) * 0.4;
+        float hR = tNoise(p + vec2( e, 0.0)) * 0.6 + tNoise(p * 2.3 + vec2(1.7 + 2.3 * e, 4.2)) * 0.4;
+        float hD = tNoise(p + vec2(0.0, -e)) * 0.6 + tNoise(p * 2.3 + vec2(1.7, 4.2)) * 0.4;
+        float hU = tNoise(p + vec2(0.0,  e)) * 0.6 + tNoise(p * 2.3 + vec2(1.7, 4.2 + 2.3 * e)) * 0.4;
+        return vec2(hL - hR, hD - hU) / (2.0 * e);
+      }
+
       // Procedural expanding concentric raindrop ripple normal offset
       vec2 raindropRippleNormal(vec2 wp, float time) {
         vec2 accum = vec2(0.0);
@@ -324,6 +401,7 @@ export function createTerrainMaterial(
 
       vec3 wp = vTerrainWorldPos;
       vec3 wn = normalize(vTerrainWorldNormal);
+      float nightAmt = clamp(max(uIsNight, uNightFactor), 0.0, 1.0);
 
       // Unpack baked biome weights and terrain metadata
       float wForest = vBiomeWeights.x;
@@ -335,8 +413,8 @@ export function createTerrainMaterial(
       float moisture = vTerrainMeta.z;
       float shoreDist = vTerrainMeta.w;
 
-      // Organic breakup noise for natural biome transition edges & anti-tiling (R, G of packed texture)
-      float macroNoise = tFbm(wp.xz * 0.028);
+      // Organic breakup noise for natural biome transition edges & anti-tiling
+      float macroNoise = tFbm(wp.xz * (uDistantMode > 0.5 ? 0.014 : 0.028));
       vec4 packedDC = texture2D(uDetailCaustics, wp.xz * 0.14);
       float mesoNoise = packedDC.r;
       float fineNoise = packedDC.g;
@@ -348,11 +426,19 @@ export function createTerrainMaterial(
       bw.y = max(0.0, bw.y - edgeNoise * 0.45 + (macroNoise - 0.5) * 0.16);
       bw.z = max(0.0, bw.z + (fineNoise - 0.5) * 0.22);
       bw.w = max(0.0, bw.w + (mesoNoise - 0.5) * 0.28);
-      float snowMask = smoothstep(0.08, 0.72, wSnow + (macroNoise - 0.5) * 0.28 + (mesoNoise - 0.5) * 0.14);
 
-      // Keep steep vertical cliffs free of flat biome smear; boost rock cleanly
-      float cliffBoost = (1.0 - smoothstep(0.56, 0.80, wn.y)) * (1.0 - snowMask * smoothstep(0.74, 0.92, wn.y));
-      bw.z = clamp(bw.z + cliffBoost * 0.85, 0.0, 1.0);
+      // Slope-controlled crisp alpine snow accumulation (steep granite cliffs shed snow, ledges & cornices hold it!)
+      float snowEdge = wSnow + (macroNoise - 0.5) * 0.32 + (mesoNoise - 0.5) * 0.16;
+      float snowSlopeHold = smoothstep(0.28, 0.72, wn.y + smoothstep(0.45, 0.9, wSnow) * 0.24);
+      float snowMask = smoothstep(0.10, 0.68, snowEdge) * snowSlopeHold;
+
+      // Steep cliffs expose dramatic fractured granite rock faces
+      float cliffBoost = (1.0 - smoothstep(0.54, 0.80, wn.y)) * (1.0 - snowMask * smoothstep(0.70, 0.90, wn.y));
+      // Wind-scoured granite ridge outcrops on Frostspire Summit (y > 23m)
+      float summitWindScour = (1.0 - uDistantMode) * smoothstep(22.0, 29.0, wp.y)
+                            * smoothstep(0.48, 0.76, wn.y + (macroNoise - 0.5) * 0.42)
+                            * (1.0 - smoothstep(33.0, 36.0, wp.y)) * 0.45;
+      bw.z = clamp(bw.z + cliffBoost * 0.92 + summitWindScour, 0.0, 1.0);
       float flatSum = max(bw.x + bw.y + bw.w, 0.0001);
       float nonRock = clamp(1.0 - bw.z, 0.0, 1.0);
       bw.x = (bw.x / flatSum) * nonRock;
@@ -367,64 +453,113 @@ export function createTerrainMaterial(
       wSnow   = snowMask / totalW;
 
       // Anti-tiling warped world UVs at dual scales
-      vec2 uvWarp = (vec2(mesoNoise, fineNoise) - 0.5) * 0.28;
-      vec2 uvMacro = wp.xz * 0.095 + uvWarp * 0.35;
-      vec2 uvMid   = wp.xz * 0.28 + uvWarp * 0.55;
-      vec2 uvFine  = wp.xz * 0.62 - uvWarp * 0.4;
+      vec2 uvWarp = (vec2(mesoNoise, fineNoise) - 0.5) * 0.30;
+      vec2 uvMacro = wp.xz * 0.088 + uvWarp * 0.35;
+      vec2 uvMid   = wp.xz * 0.26 + uvWarp * 0.55;
+      vec2 uvFine  = wp.xz * 0.58 - uvWarp * 0.4;
 
-      // Grass: dual-scale macro + detail with lush alpine hue/brightness variation
+      // Sample packed per-biome AO/Roughness texture
+      vec4 aoRoughFine = texture2D(uTerrainAoRough, uvFine);
+      vec4 aoRoughMid  = texture2D(uTerrainAoRough, uvMid);
+      vec4 aoRough = mix(aoRoughMid, aoRoughFine, 0.45);
+
+      // -----------------------------------------------------------------------
+      // 1. ALPINE MEADOW GRASS (calibrated natural Swiss emerald-olive, harmonized with meadow carpet)
+      // -----------------------------------------------------------------------
       vec3 grassA1 = texture2D(uGrassAlbedo, uvMid).rgb;
-      vec3 grassA2 = texture2D(uGrassAlbedo, uvMacro * 0.43 + vec2(0.37, 0.19)).rgb;
+      vec3 grassA2 = texture2D(uGrassAlbedo, uvMacro * 0.42 + vec2(0.37, 0.19)).rgb;
       vec3 grassAlbedo = mix(grassA1, grassA2, 0.48);
-      // Lush alpine emerald vs sun-warmed olive-gold meadow variation
-      vec3 alpineEmerald = vec3(0.84, 1.06, 0.78);
-      vec3 sunlitOlive   = vec3(1.14, 1.04, 0.74);
-      vec3 meadowTint    = mix(alpineEmerald, sunlitOlive, smoothstep(0.32, 0.72, macroNoise));
-      float grassPatch   = mix(0.84, 1.14, mesoNoise);
-      grassAlbedo *= meadowTint * grassPatch;
+      // Tone down raw bright neon green from leafy_grass scan into natural photorealistic alpine emerald-olive meadow
+      float gLuma = dot(grassAlbedo, vec3(0.299, 0.587, 0.114));
+      vec3 naturalAlpineGrass = mix(vec3(gLuma), grassAlbedo, 0.66) * vec3(0.86, 0.98, 0.72);
+      vec3 alpineEmerald = vec3(0.24, 0.37, 0.15);
+      vec3 sunlitOlive   = vec3(0.38, 0.47, 0.19);
+      vec3 meadowTint    = mix(alpineEmerald, sunlitOlive, smoothstep(0.30, 0.74, macroNoise));
+      float grassPatch   = mix(0.86, 1.12, mesoNoise);
+      grassAlbedo = mix(naturalAlpineGrass * meadowTint * 1.85, meadowTint, 0.34) * grassPatch;
 
-      // Forest floor: rich dark mossy pine needles, dappled earth & warm humus
-      vec3 forestA1 = texture2D(uForestAlbedo, uvMid * 1.18).rgb;
-      vec3 forestA2 = texture2D(uForestAlbedo, uvMacro * 0.62 + vec2(0.11, 0.63)).rgb;
-      vec3 forestAlbedo = mix(forestA1, forestA2, 0.44);
-      forestAlbedo *= mix(vec3(0.68, 0.72, 0.62), vec3(0.94, 0.92, 0.80), macroNoise);
+      // -----------------------------------------------------------------------
+      // 2. PINE NEEDLE FOREST FLOOR (deep dark organic humus + subtle moss pockets)
+      // -----------------------------------------------------------------------
+      vec3 forestA1 = texture2D(uForestAlbedo, uvMid * 1.15).rgb;
+      vec3 forestA2 = texture2D(uForestAlbedo, uvMacro * 0.58 + vec2(0.11, 0.63)).rgb;
+      vec3 forestAlbedo = mix(forestA1, forestA2, 0.45);
+      // Deep rich humus brown darkened & cooled gently in pine shade, with subtle dark olive moss patches
+      vec3 darkHumus = forestAlbedo * vec3(0.56, 0.54, 0.47);
+      vec3 mossPocket = vec3(0.09, 0.14, 0.06) * (0.8 + 0.4 * mesoNoise);
+      float mossPatch = smoothstep(0.48, 0.76, macroNoise + moisture * 0.18) * 0.45;
+      forestAlbedo = mix(darkHumus, mossPocket, mossPatch);
 
-      // Lakeshore & creek gravel pebbles / wet dark mud near LAKE_LEVEL
+      // -----------------------------------------------------------------------
+      // 3. LAKESHORE & CREEK GLACIAL PEBBLES (crystal shoals + wet meniscus darkening)
+      // -----------------------------------------------------------------------
       vec3 gravelA1 = texture2D(uGravelAlbedo, uvFine * 1.05).rgb;
-      vec3 gravelA2 = texture2D(uGravelAlbedo, uvMid * 0.55 + vec2(0.51, 0.27)).rgb;
+      vec3 gravelA2 = texture2D(uGravelAlbedo, uvMid * 0.52 + vec2(0.51, 0.27)).rgb;
       vec3 gravelAlbedo = mix(gravelA1, gravelA2, 0.42);
-      // Wet shoreline tide-line darkening & richness right at Mirrorwater Tarn shore
-      float shoreWetBand = (1.0 - smoothstep(0.05, 1.55, abs(wp.y - uLakeLevel))) * (1.0 - smoothstep(2.5, 8.5, max(shoreDist, 0.0)));
-      float lapPulse = 0.5 + 0.5 * sin(uTime * 1.4 + wp.x * 0.45 + wp.z * 0.38);
-      float activeWetShore = clamp(shoreWetBand * (0.72 + 0.28 * lapPulse), 0.0, 1.0);
-      gravelAlbedo = mix(gravelAlbedo, gravelAlbedo * vec3(0.42, 0.44, 0.40), activeWetShore);
+      // Slightly cool pebble mineral tone & crisp contrast
+      float grLuma = dot(gravelAlbedo, vec3(0.299, 0.587, 0.114));
+      gravelAlbedo = mix(gravelAlbedo, vec3(grLuma * 0.94, grLuma * 0.99, grLuma * 1.05), 0.35);
+      // Wet shoreline meniscus darkening right at Mirrorwater Tarn shore (y ~ 0.0..1.1m)
+      float shoreWetBand = (1.0 - smoothstep(0.04, 1.25, abs(wp.y - uLakeLevel))) * (1.0 - smoothstep(2.0, 7.5, max(shoreDist, 0.0)));
+      float lapPulse = 0.5 + 0.5 * sin(uTime * 1.3 + wp.x * 0.42 + wp.z * 0.35);
+      float activeWetShore = clamp(shoreWetBand * (0.78 + 0.22 * lapPulse), 0.0, 1.0);
+      gravelAlbedo = mix(gravelAlbedo, gravelAlbedo * vec3(0.38, 0.42, 0.41), activeWetShore * 0.92);
 
-      // Triplanar fractured granite rock (zero stretching on steep alpine cliffs!)
-      float rockScale = uDistantMode > 0.5 ? 0.036 : 0.145;
+      // -----------------------------------------------------------------------
+      // 4. COOL ALPINE GRANITE CLIFFS & DISTANT DOLOMITES ROCK FACES (ZERO warm yellow!)
+      // -----------------------------------------------------------------------
+      float rockScale = uDistantMode > 0.5 ? 0.072 : 0.175;
       vec3 triWeights = pow(abs(wn), vec3(4.0));
       triWeights /= max(triWeights.x + triWeights.y + triWeights.z, 0.0001);
-      vec3 rockAlbedoX = texture2D(uRockAlbedo, wp.zy * rockScale + uvWarp * 0.2).rgb;
-      vec3 rockAlbedoY = texture2D(uRockAlbedo, wp.xz * rockScale + uvWarp * 0.2).rgb;
-      vec3 rockAlbedoZ = texture2D(uRockAlbedo, wp.xy * rockScale + uvWarp * 0.2).rgb;
+      vec3 rockAlbedoX = texture2D(uRockAlbedo, wp.zy * rockScale + uvWarp * 0.22).rgb;
+      vec3 rockAlbedoY = texture2D(uRockAlbedo, wp.xz * rockScale + uvWarp * 0.22).rgb;
+      vec3 rockAlbedoZ = texture2D(uRockAlbedo, wp.xy * rockScale + uvWarp * 0.22).rgb;
       vec3 rawRock = rockAlbedoX * triWeights.x + rockAlbedoY * triWeights.y + rockAlbedoZ * triWeights.z;
-      // Desaturate warm brown scan into crisp cool alpine granite grey-slate with natural mineral strata
-      float rockLuma = dot(rawRock, vec3(0.299, 0.587, 0.114));
-      vec3 coolGranite = mix(rawRock, vec3(rockLuma * 0.96, rockLuma * 1.01, rockLuma * 1.09), 0.58);
-      vec3 rockAlbedo = mix(coolGranite, vec3(0.28, 0.31, 0.35) * (0.75 + rockLuma * 0.9), 0.22);
-      float strata = 0.88 + 0.16 * sin(wp.y * 1.15 + macroNoise * 5.0);
-      rockAlbedo *= vec3(0.94, 0.98, 1.05) * strata;
-      // Upward-facing moss & lichen tint on gentler granite ledges below snowline
-      float rockMoss = smoothstep(0.52, 0.88, wn.y) * (1.0 - smoothstep(18.0, 26.0, wp.y)) * smoothstep(0.32, 0.68, macroNoise + moisture * 0.25);
-      vec3 ledgeMossColor = mix(vec3(0.11, 0.19, 0.08), vec3(0.19, 0.26, 0.11), mesoNoise);
-      rockAlbedo = mix(rockAlbedo, ledgeMossColor, rockMoss * 0.62);
 
-      // Glistening alpine snowline (bright cool-white with subtle blue AO crevices & wind drift)
-      float snowScale = uDistantMode > 0.5 ? 0.055 : 0.19;
+      // Strong cool blue-slate alpine granite calibration (completely eliminates warm beige/yellow sandstone!)
+      float rockLuma = dot(rawRock, vec3(0.299, 0.587, 0.114));
+      vec3 coolSlateGranite = vec3(rockLuma * 0.84, rockLuma * 0.95, rockLuma * 1.12);
+      vec3 rockAlbedo = mix(rawRock, coolSlateGranite, uDistantMode > 0.5 ? 0.86 : 0.72);
+      // Deep alpine granite base tone + geological strata bands & vertical couloir fractures on distant peaks
+      vec3 graniteBaseDay = uDistantMode > 0.5 ? vec3(0.16, 0.21, 0.29) : vec3(0.22, 0.26, 0.30);
+      rockAlbedo = mix(rockAlbedo, graniteBaseDay * (0.68 + rockLuma * 1.15), uDistantMode > 0.5 ? 0.46 : 0.28);
+      float strata = 0.86 + 0.18 * sin(wp.y * (uDistantMode > 0.5 ? 0.42 : 1.15) + macroNoise * 5.5);
+      float verticalCouloirs = 1.0;
+      if (uDistantMode > 0.5) {
+        float couloirNoise = tFbm(vec2((wp.x + wp.z) * 0.085, wp.y * 0.016));
+        verticalCouloirs = mix(0.74, 1.14, couloirNoise);
+      }
+      rockAlbedo *= vec3(0.90, 0.97, 1.08) * strata * verticalCouloirs;
+
+      // Subtle alpine lichen & moss on gentler granite ledges below snowline (main valley)
+      float rockMoss = (1.0 - uDistantMode) * smoothstep(0.54, 0.88, wn.y) * (1.0 - smoothstep(19.0, 26.0, wp.y)) * smoothstep(0.32, 0.68, macroNoise + moisture * 0.25);
+      vec3 ledgeMossColor = mix(vec3(0.09, 0.16, 0.07), vec3(0.16, 0.23, 0.10), mesoNoise);
+      rockAlbedo = mix(rockAlbedo, ledgeMossColor, rockMoss * 0.58);
+
+      // Distant lower forested granite slopes (Tier 1 near cliffs & timberline belt, y < 58m)
+      if (uDistantMode > 0.5) {
+        float timberline = (1.0 - smoothstep(36.0, 66.0, wp.y + (macroNoise - 0.5) * 16.0)) * smoothstep(0.34, 0.72, wn.y);
+        float pineCanopyPattern = tFbm(wp.xz * 0.22 + vec2(3.1, 7.4));
+        vec3 distantConiferSlope = mix(vec3(0.06, 0.11, 0.09), vec3(0.11, 0.18, 0.14), pineCanopyPattern);
+        rockAlbedo = mix(rockAlbedo, distantConiferSlope, timberline * (1.0 - wSnow) * 0.88);
+      }
+
+      // -----------------------------------------------------------------------
+      // 5. PRISTINE COOL-BLUE-WHITE CRYSTALLINE ALPINE SNOW (NEVER yellow-beige!)
+      // -----------------------------------------------------------------------
+      float snowScale = uDistantMode > 0.5 ? 0.095 : 0.24;
       vec3 snowA1 = texture2D(uSnowAlbedo, wp.xz * snowScale).rgb;
-      vec3 snowA2 = texture2D(uSnowAlbedo, wp.xz * snowScale * 0.32 + vec2(0.29, 0.71)).rgb;
-      vec3 snowAlbedo = mix(snowA1, snowA2, 0.45);
-      snowAlbedo = mix(snowAlbedo, vec3(0.95, 0.97, 1.0), 0.48);
-      snowAlbedo *= mix(vec3(0.76, 0.85, 0.96), vec3(1.04, 1.03, 1.01), bakedAO);
+      vec3 snowA2 = texture2D(uSnowAlbedo, wp.xz * snowScale * 0.30 + vec2(0.29, 0.71)).rgb;
+      vec3 snowAlbedo = mix(snowA1, snowA2, 0.46);
+      // Remove dark dirt specks from snow_02 and lift cleanly to pristine cool alpine snow white!
+      float sLuma = dot(snowAlbedo, vec3(0.299, 0.587, 0.114));
+      float snowGrain = clamp(sLuma, 0.68, 1.0);
+      vec3 coolPowderSnow = vec3(0.91, 0.955, 1.01) * (0.92 + 0.10 * snowGrain);
+      // Crisp glacial blue in AO crevices, pure crystalline white on sunlit drifts
+      vec3 snowShadowBlue = vec3(0.66, 0.79, 0.96);
+      vec3 snowLitWhite   = vec3(0.98, 0.995, 1.02);
+      float snowCreviceAO = clamp(bakedAO * (0.85 + 0.15 * aoRough.a), 0.25, 1.0);
+      snowAlbedo = mix(coolPowderSnow, mix(snowShadowBlue, snowLitWhite, snowCreviceAO), 0.45);
 
       // Blend all 5 biomes
       vec3 albedo =
@@ -435,10 +570,10 @@ export function createTerrainMaterial(
         snowAlbedo   * wSnow;
 
       // Dynamic rain & surface wetness darkening (porous PBR darkening + lake-shore moisture)
-      float localWetness = clamp(max(uWetness * (0.72 + 0.35 * moisture), activeWetShore), 0.0, 1.0);
-      float porousFactor = (1.0 - wSnow * 0.78);
+      float localWetness = clamp(max(uWetness * (0.75 + 0.30 * moisture), activeWetShore), 0.0, 1.0);
+      float porousFactor = (1.0 - wSnow * 0.82);
       float wetDarken = localWetness * porousFactor;
-      albedo = mix(albedo, pow(max(albedo, vec3(0.001)), vec3(1.48)), wetDarken * 0.85);
+      albedo = mix(albedo, pow(max(albedo, vec3(0.001)), vec3(1.48)), wetDarken * 0.86);
 
       // Procedural rain puddle mask in flat depressions on soil/gravel/meadow/trails
       float puddleCandidate = tFbm(wp.xz * 0.19 + vec2(3.7, 1.9)) * 0.65 + tFbm(wp.xz * 0.47) * 0.35;
@@ -452,7 +587,7 @@ export function createTerrainMaterial(
       // Deep wet puddle bed tint
       albedo = mix(albedo, albedo * 0.42, puddleMask * 0.88);
 
-      // Subtle underwater glacial tint & dancing sunlit caustics below LAKE_LEVEL (B, A of packed texture)
+      // Subtle underwater glacial tint & dancing sunlit caustics below LAKE_LEVEL
       float underLakeDepth = max(0.0, uLakeLevel - wp.y);
       float isLakeBed = smoothstep(0.02, 0.25, underLakeDepth) * (1.0 - smoothstep(0.5, 4.5, max(shoreDist, 0.0)));
       if (isLakeBed > 0.005) {
@@ -463,7 +598,17 @@ export function createTerrainMaterial(
         float caustic = pow(clamp(min(c1.x, c2.y) * 1.45, 0.0, 1.0), 1.35);
         float causticFade = exp(-underLakeDepth * 0.32) * (0.25 + 0.75 * smoothstep(-0.05, 0.25, uSunDir.y));
         albedo *= mix(vec3(1.0), vec3(0.45, 0.88, 0.84), smoothstep(0.0, 3.8, underLakeDepth) * isLakeBed);
-        albedo += uSunColor * caustic * causticFade * isLakeBed * 0.55;
+        albedo += uSunColor * caustic * causticFade * isLakeBed * 0.55 * (1.0 - nightAmt * 0.85);
+      }
+
+      // CRITICAL NIGHT BUG FIX: Distant mountains MUST darken decisively at night into deep midnight alpine indigo-blue!
+      if (nightAmt > 0.005) {
+        vec3 nightDistantAlpine = vec3(0.018, 0.032, 0.072);
+        vec3 nightSnowAlpine    = vec3(0.036, 0.058, 0.115);
+        vec3 distantNightAlbedo = mix(nightDistantAlpine, nightSnowAlpine, wSnow * 0.55);
+        vec3 mainNightAlbedo    = albedo * vec3(0.28, 0.36, 0.58);
+        vec3 nightTarget = mix(mainNightAlbedo, distantNightAlbedo, uDistantMode);
+        albedo = mix(albedo, nightTarget, nightAmt * mix(0.86, 0.96, uDistantMode));
       }
 
       diffuseColor.rgb = albedo;
@@ -474,30 +619,30 @@ export function createTerrainMaterial(
         /* glsl */ `
       #include <roughnessmap_fragment>
 
-      // Physically calibrated biome PBR roughness modulated by micro-grain & luminance crevices
+      // Real per-biome PBR roughness driven by scanned AO/roughness maps + micro-grain variation!
       float lumaA = dot(albedo, vec3(0.299, 0.587, 0.114));
-      float rForest = clamp(0.91 - fineNoise * 0.14 + (0.35 - lumaA) * 0.15, 0.65, 0.98);
-      float rGrass  = clamp(0.88 - mesoNoise * 0.14 + (0.42 - lumaA) * 0.16, 0.62, 0.97);
-      float rGravel = clamp(0.78 - fineNoise * 0.18 + (0.38 - lumaA) * 0.22, 0.44, 0.94);
-      float rRock   = clamp(0.82 - fineNoise * 0.16 + (0.45 - lumaA) * 0.22, 0.46, 0.96);
-      float rSnow   = clamp(0.66 - fineNoise * 0.24, 0.28, 0.88);
+      float rForest = clamp(0.86 + (1.0 - aoRough.b) * 0.12 - fineNoise * 0.10, 0.62, 0.98);
+      float rGrass  = clamp(0.84 - mesoNoise * 0.14 + (0.35 - lumaA) * 0.14, 0.60, 0.97);
+      float rGravel = clamp(0.74 + (1.0 - aoRough.g) * 0.12 - fineNoise * 0.16, 0.42, 0.94);
+      float rRock   = clamp(0.74 + (1.0 - aoRough.r) * 0.14 - fineNoise * 0.14, 0.42, 0.96);
+      float rSnow   = clamp(0.64 - (1.0 - aoRough.a) * 0.22 - fineNoise * 0.14, 0.28, 0.86);
 
       float terrainRough = rForest * wForest + rGrass * wGrass + rGravel * wGravel + rRock * wRock + rSnow * wSnow;
       terrainRough = clamp(terrainRough, 0.22, 0.98);
 
       // Wet specular sheen: porous ground drops roughness noticeably when wet
       float specWet = clamp(max(uWetness * (0.78 + 0.25 * moisture), activeWetShore), 0.0, 1.0) * (1.0 - wSnow * 0.65);
-      terrainRough = mix(terrainRough, 0.16, specWet * 0.82);
+      terrainRough = mix(terrainRough, 0.15, specWet * 0.84);
 
-      // Subtle icy snow glint variation
-      float snowSparkle = smoothstep(0.72, 0.92, fineNoise) * wSnow * (1.0 - uWetness * 0.5);
-      terrainRough = mix(terrainRough, 0.20, snowSparkle * 0.45);
+      // Crystalline alpine snow sparkle glint
+      float snowSparkle = smoothstep(0.70, 0.92, fineNoise) * wSnow * (1.0 - uWetness * 0.5);
+      terrainRough = mix(terrainRough, 0.18, snowSparkle * 0.52);
 
       // Mirror-smooth rain puddles!
-      terrainRough = mix(terrainRough, 0.035, puddleMask * 0.96);
+      terrainRough = mix(terrainRough, 0.032, puddleMask * 0.96);
 
       // Underwater lakebed has smooth refractive sheen
-      terrainRough = mix(terrainRough, 0.25, isLakeBed * 0.7);
+      terrainRough = mix(terrainRough, 0.22, isLakeBed * 0.72);
 
       roughnessFactor = terrainRough;
       `
@@ -507,20 +652,34 @@ export function createTerrainMaterial(
         /* glsl */ `
       #include <normal_fragment_maps>
 
-      // World-space normal perturbation for flat biomes (only 3 normal samplers!)
-      float nStrength = mix(0.85, 0.25, puddleMask) * (1.0 - isLakeBed * 0.4);
-      vec2 nForest = (texture2D(uForestNormal, uvMid * 1.18).xy * 2.0 - 1.0) * ((wForest + wGravel * 0.85) * nStrength);
-      vec2 nGrass  = (texture2D(uGrassNormal,  uvMid).xy * 2.0 - 1.0)       * (wGrass  * nStrength);
-      vec2 nSnow   = (texture2D(uGrassNormal,  wp.xz * (uDistantMode > 0.5 ? 0.05 : 0.19)).xy * 2.0 - 1.0) * (wSnow * 0.45 * nStrength);
+      // World-space micro-detail normal perturbation:
+      // - Forest floor: scanned pine-needle normal
+      // - Alpine grass & lakeshore pebbles: crisp procedural micro-blade & pebble bump normal!
+      // - Snow: TRUE assets.terrain.snow.normal (uSnowNormal) + wind-carved drift micro-detail! (NEVER uGrassNormal!)
+      float nStrength = mix(0.95, 0.22, puddleMask) * (1.0 - isLakeBed * 0.35);
+      vec2 nForest = (texture2D(uForestNormal, uvMid * 1.15).xy * 2.0 - 1.0) * ((wForest + wGravel * 0.82) * nStrength);
+
+      // Tactile procedural micro-detail normals for grass blades & glacial pebbles (near/mid valley)
+      float nearDetailFade = 1.0 - smoothstep(55.0, 145.0, length(wp - cameraPosition));
+      vec2 grassMicroN = microTerrainBump(wp.xz * 7.5) * 0.16 * wGrass * nearDetailFade * nStrength;
+      vec2 pebbleMicroN = microTerrainBump(wp.xz * 12.0 + vec2(4.1, 2.7)) * 0.26 * wGravel * nearDetailFade * nStrength;
+      vec2 nGrass = ((texture2D(uGrassNormal, uvMid).xy * 2.0 - 1.0) * 0.55 * (1.0 - uDistantMode) + grassMicroN) * (wGrass * nStrength) + pebbleMicroN;
+
+      // CRITICAL BUG FIX: Snow uses uSnowNormal (assets.terrain.snow.normal) + fine crystalline grain!
+      float snowNScale = uDistantMode > 0.5 ? 0.095 : 0.24;
+      vec2 snowN1 = texture2D(uSnowNormal, wp.xz * snowNScale).xy * 2.0 - 1.0;
+      vec2 snowN2 = texture2D(uSnowNormal, wp.xz * snowNScale * 2.4 + vec2(0.41, 0.63)).xy * 2.0 - 1.0;
+      vec2 nSnow = (snowN1 * 0.55 + snowN2 * 0.35) * (wSnow * 0.58 * nStrength);
+
       vec2 flatN = nForest + nGrass + nSnow;
 
-      // Ben Golus Whiteout Triplanar Rock Normal (zero stretching on steep cliffs!)
+      // Ben Golus Whiteout Triplanar Rock Normal (zero stretching on steep alpine cliffs & distant granite!)
       vec3 rockPerturbedN = wn;
       if (wRock > 0.01) {
         vec3 tnx = texture2D(uRockNormal, wp.zy * rockScale).xyz * 2.0 - 1.0;
         vec3 tny = texture2D(uRockNormal, wp.xz * rockScale).xyz * 2.0 - 1.0;
         vec3 tnz = texture2D(uRockNormal, wp.xy * rockScale).xyz * 2.0 - 1.0;
-        float rns = 0.95 * (1.0 - puddleMask * 0.85);
+        float rns = (uDistantMode > 0.5 ? 1.15 : 1.05) * (1.0 - puddleMask * 0.85);
         tnx.xy *= rns;
         tny.xy *= rns;
         tnz.xy *= rns;
@@ -528,7 +687,7 @@ export function createTerrainMaterial(
         vec3 wny = vec3(tny.xy + wn.xz, abs(tny.z) * wn.y);
         vec3 wnz = vec3(tnz.xy + wn.xy, abs(tnz.z) * wn.z);
         vec3 triN = normalize(wnx.zyx * triWeights.x + wny.xzy * triWeights.y + wnz.xyz * triWeights.z);
-        rockPerturbedN = normalize(mix(wn, triN, clamp(wRock * 1.15, 0.0, 1.0)));
+        rockPerturbedN = normalize(mix(wn, triN, clamp(wRock * 1.22, 0.0, 1.0)));
       }
 
       // Combine world normal + flat biome detail normal + animated raindrop puddle ripples
@@ -548,41 +707,93 @@ export function createTerrainMaterial(
       .replace(
         '#include <aomap_fragment>',
         /* glsl */ `
-      #include <aomap_fragment>
+      #ifdef USE_AOMAP
+        // Sample bound aoMap directly in world-space + combine with baked horizon AO & packed biome AO!
+        float rockSampledAo = texture2D(aoMap, wp.xz * rockScale).r;
+        float packedBiomeAo = dot(aoRough.rgb, vec3(wRock, wGravel, wForest));
+        float scannedAo = mix(packedBiomeAo, rockSampledAo, clamp(wRock, 0.0, 1.0));
+        float combinedAo = clamp(bakedAO * (0.72 + 0.28 * scannedAo), 0.18, 1.0);
+        combinedAo = mix(combinedAo, 1.0, puddleMask * 0.45);
+        float aoPow = pow(combinedAo, 1.25);
+        reflectedLight.indirectDiffuse *= aoPow;
+        reflectedLight.directDiffuse  *= mix(0.74, 1.0, combinedAo);
+        reflectedLight.indirectSpecular *= mix(0.45, 1.0, combinedAo);
+        reflectedLight.directSpecular  *= mix(0.66, 1.0, combinedAo);
+      #else
+        float ao = clamp(bakedAO, 0.18, 1.0);
+        ao = mix(ao, 1.0, puddleMask * 0.45);
+        float aoPow = pow(ao, 1.25);
+        reflectedLight.indirectDiffuse *= aoPow;
+        reflectedLight.directDiffuse  *= mix(0.74, 1.0, ao);
+        reflectedLight.indirectSpecular *= mix(0.45, 1.0, ao);
+        reflectedLight.directSpecular  *= mix(0.66, 1.0, ao);
+      #endif
 
-      // Baked horizon ambient occlusion (enhanced gently in crevices, softened in mirror puddles)
-      float ao = clamp(bakedAO, 0.18, 1.0);
-      ao = mix(ao, 1.0, puddleMask * 0.45);
-      float aoPow = pow(ao, 1.25);
-      reflectedLight.indirectDiffuse *= aoPow;
-      reflectedLight.directDiffuse  *= mix(0.76, 1.0, ao);
-      reflectedLight.indirectSpecular *= mix(0.45, 1.0, ao);
-      reflectedLight.directSpecular  *= mix(0.68, 1.0, ao);
+      // Pristine cool alpine snow subsurface/crystalline cool bounce (prevents warm sun turning snow yellow-beige!)
+      if (wSnow > 0.05 && nightAmt < 0.85) {
+        float snowDayVis = wSnow * (1.0 - nightAmt);
+        reflectedLight.indirectDiffuse += vec3(0.07, 0.11, 0.17) * snowDayVis * clamp(uSunIntensity * 0.45, 0.15, 1.0);
+        reflectedLight.directDiffuse = mix(reflectedLight.directDiffuse, vec3(dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114))) * vec3(0.96, 0.985, 1.04), wSnow * 0.45);
+      }
+
+      // CRITICAL NIGHT BUG FIX: Clamp distant alpine peaks cleanly to authentic deep midnight indigo-blue [0.02, 0.035, 0.075]!
+      if (nightAmt > 0.05) {
+        vec3 nightAlpineIndigo = mix(vec3(0.015, 0.028, 0.064), vec3(0.032, 0.052, 0.102), wSnow * 0.45);
+        float directLuma = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+        // Keep only delicate cool silver-blue moonlight rim on moonlit distant ridges
+        vec3 moonRim = vec3(0.022, 0.036, 0.068) * clamp(directLuma, 0.0, 0.35);
+        if (uDistantMode > 0.5) {
+          reflectedLight.directDiffuse   = mix(reflectedLight.directDiffuse, moonRim, nightAmt * 0.95);
+          reflectedLight.indirectDiffuse = mix(reflectedLight.indirectDiffuse, nightAlpineIndigo * 0.78, nightAmt * 0.96);
+          reflectedLight.directSpecular *= (1.0 - nightAmt * 0.88);
+          reflectedLight.indirectSpecular *= (1.0 - nightAmt * 0.85);
+        } else {
+          // Main valley at night: rich dark moonlit indigo-slate forest/meadow (never washed-out daylight!)
+          reflectedLight.directDiffuse   *= mix(1.0, 0.42, nightAmt);
+          reflectedLight.indirectDiffuse *= mix(1.0, 0.34, nightAmt);
+          reflectedLight.indirectDiffuse += vec3(0.006, 0.012, 0.028) * nightAmt;
+        }
+      }
       `
       )
       .replace(
         '#include <fog_fragment>',
         /* glsl */ `
       #ifdef USE_FOG
-        // Physically-inspired exponential height fog + sun-inscattered aerial perspective
+        // Unified Rayleigh cold-blue aerial perspective by day, deep midnight indigo at night!
         vec3 toFrag = vTerrainWorldPos - cameraPosition;
         float dist = length(toFrag);
         vec3 viewDirWorld = toFrag / max(dist, 0.0001);
 
         float baseFog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
-        // Height-stratified valley mist hugging Mirrorwater Tarn & alpine hollows (thins cleanly above y=32m!)
+        // Height-stratified valley mist hugging Mirrorwater Tarn & alpine hollows (thins above y=30m)
         float hFrag = max(0.0, vTerrainWorldPos.y - uLakeLevel);
         float hCam  = max(0.0, cameraPosition.y - uLakeLevel);
         float hAvg  = (hFrag + hCam) * 0.5;
-        float heightFactor = exp(-hAvg * 0.065);
-        float mistFog = 1.0 - exp(-uValleyMistDensity * heightFactor * dist * 0.0045);
+        float heightFactor = exp(-hAvg * 0.072);
+        float mistFog = 1.0 - exp(-uValleyMistDensity * heightFactor * dist * 0.0042);
+
+        // Extra Rayleigh aerial perspective blue-shift on distant 3-layer alpine peaks (day vs night!)
+        float distAerial = smoothstep(175.0, 820.0, dist);
+        float rayleighLift = (1.0 - uUnderwater) * distAerial * mix(0.58, 0.72, uDistantMode);
 
         float totalFog = clamp(max(baseFog, mistFog), 0.0, 1.0);
 
-        // Mie sun-inscatter warm glow when looking near the sun direction
+        // Mie sun-inscatter warm glow ONLY by day (NEVER warm beige glow at 21:48 night!)
         float sunAmt = max(dot(viewDirWorld, normalize(uSunDir)), 0.0);
-        float mieGlow = pow(sunAmt, 6.0) * 0.55 + pow(sunAmt, 28.0) * 0.45;
-        vec3 aerialColor = mix(uFogColor, uSunFogColor, mieGlow * (1.0 - uUnderwater));
+        float dayMieMask = (1.0 - nightAmt);
+        float mieGlow = (pow(sunAmt, 6.0) * 0.34 + pow(sunAmt, 26.0) * 0.32) * dayMieMask;
+        vec3 baseAerial = mix(uFogColor, uAerialColor, distAerial * (1.0 - uUnderwater));
+        vec3 aerialColor = mix(baseAerial, uSunFogColor, mieGlow * (1.0 - uUnderwater));
+
+        if (nightAmt > 0.05) {
+          vec3 nightAerial = mix(vec3(0.014, 0.026, 0.062), vec3(0.022, 0.038, 0.082), distAerial);
+          float moonAmt = max(dot(viewDirWorld, normalize(uSunDir)), 0.0);
+          aerialColor = mix(aerialColor, nightAerial + vec3(0.012, 0.020, 0.038) * pow(moonAmt, 8.0), nightAmt);
+          totalFog = clamp(max(totalFog, distAerial * mix(0.55, 0.78, uDistantMode)), 0.0, 0.96);
+        } else {
+          totalFog = clamp(max(totalFog, rayleighLift * (0.42 + 0.35 * baseFog)), 0.0, 0.94);
+        }
 
         if (uUnderwater > 0.5) {
           float uwFog = 1.0 - exp(-0.068 * dist);
@@ -591,6 +802,17 @@ export function createTerrainMaterial(
         }
 
         gl_FragColor.rgb = mix(gl_FragColor.rgb, aerialColor, totalFog);
+
+        // Final ironclad night ceiling on distant alpine peaks so they NEVER glow beige at 21:48!
+        if (nightAmt > 0.25 && uDistantMode > 0.5 && uUnderwater < 0.5) {
+          float maxNightLum = mix(0.115, 0.155, wSnow * 0.6);
+          float curLum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
+          if (curLum > maxNightLum) {
+            gl_FragColor.rgb *= maxNightLum / curLum;
+          }
+          vec3 deepNightAlpine = mix(vec3(0.016, 0.030, 0.070), vec3(0.032, 0.052, 0.105), wSnow * 0.45);
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, deepNightAlpine, nightAmt * 0.78);
+        }
       #endif
         `
       );

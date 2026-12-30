@@ -1,0 +1,51 @@
+{
+  "version": "v2-wave1",
+  "timestamp": "2026-12-30T10:25:25.000Z",
+  "hardware": {
+    "cpu": "Intel Core Ultra 7 155H",
+    "gpu": "Intel Arc Graphics",
+    "browser": "Microsoft Edge (Chromium WebGL2)",
+    "viewport": "1440x699 @ DPR 2.0 (render pixelRatio 1.15)"
+  },
+  "runtimeMeasurements": {
+    "titleScene": { "fps": 41, "frameTimeMs": 24.4, "drawCalls": 521, "triangles": 2584834, "geometries": 300, "textures": 100 },
+    "gameplaySpawnMorning": { "fps": 40, "frameTimeMs": 24.9, "drawCalls": 563, "triangles": 2589488, "geometries": 301, "textures": 100 },
+    "lakeShoreGoldenHour": { "fps": 47, "frameTimeMs": 21.3, "drawCalls": 377, "triangles": 993026, "geometries": 299, "textures": 100 },
+    "rainyDuskCampfire": { "fps": 39, "frameTimeMs": 25.5, "drawCalls": 526, "triangles": 2466436, "geometries": 313, "textures": 100 },
+    "frostspireSummit": { "fps": 40, "frameTimeMs": 24.7, "drawCalls": 607, "triangles": 2544355, "geometries": 315, "textures": 101 },
+    "nightWithCampfireLake": { "fps": 38, "frameTimeMs": 26.6, "drawCalls": 568, "triangles": 2461504, "geometries": 326, "textures": 101 }
+  },
+  "v1ToV2Deltas": {
+    "spawnMorningFps": "18 -> 40 (+122%)",
+    "spawnMorningDrawCalls": "2479 -> 563 (-77.3%)",
+    "lakeShoreGoldenFps": "~18 -> 47 (+161%)",
+    "rainyDuskCampfireFps": "7 -> 39 (+457%)",
+    "nightCampfireLakeFps": "7 -> 38 (+443%)",
+    "nightCampfireLakeTriangles": "5,670,929 -> 2,461,504 (-56.6%, true including reflection+shadow+main+post!)",
+    "ambientTempAfternoon": "-6C -> +16C (fixed)",
+    "ambientTempSummit": "-17C -> +9C (fixed)",
+    "landmarkDiscoveryCount": "0/5 broken -> 5/5 live synced (fixed)",
+    "consoleErrors": "0 JS, 0 WebGL, 0 GLSL, 0 404"
+  },
+  "verifiedFixes": [
+    "HDRI PMREM IBL active on scene.environment",
+    "Night 21:48 deep velvet indigo sky + luminous warm amber campfire + lunar reflection + moon icon + 6C realistic temp",
+    "Deleted 6.5m yellow discovery cylinder completely",
+    "Lake water has screen-space refraction revealing submerged drowned logs + real-time planar reflections + zero white pool border + warm campfire lake reflection",
+    "3-layer jagged granite & snow alpine distant mountains + clean white snow + organic snow-laden spruce boughs",
+    "26,000-blade curved alpine meadow grass carpet + realistic leafy berry bushes + non-emissive wildflowers",
+    "Sculpted Alpine Red Deer strictly on dry land (zero deer in lake or campfire)",
+    "Anatomical leather-gloved first-person hands using 512px PBR assets.tools + dedicated Layer 1 light",
+    "Swiss alpine parchment topographic map with zero label overlap + 5/5 unlocked journal",
+    "Canteen water charges + 3 alpine clothing recipes + Surveyor Camp shelter + fixed temperature lapse & diurnal curve"
+  ],
+  "remainingKnownGapsForRound2AndWave2": [
+    "Peak triangle count during planar reflection + fpTools Layer 1 + shadow pass is still ~2.5M (fpTools Layer 1 alone adds ~268 DC & 1.58M tris -> merge hand/tool meshes to gain +12-15 FPS and lock 60 FPS everywhere!)",
+    "Frostspire Summit (-62, -74) has 2 close spruce trees right in front of the summit camera lens and steep cliff slide risk; needs 12m scenic clearing around summit beacon & smoother summit ridge footing",
+    "Close-up conifer foliage silhouette still shows slightly sharp triangular edges on nearest foreground spruce/pine needles and bright lime-green cast in direct sunlight; needs deeper photographic dark-pine albedo, finer feathery needle alpha & softer depth transitions",
+    "Foreground meadow grass still has visible repeating clump spacing in close foreground (02_gameplay_spawn) and slightly bright minty-green tint in direct sun; needs denser micro-blade tuft packing + richer earthy pine-olive variation",
+    "Lake water refraction & caustics on bottom look slightly regular/grid-like in shallow foreground (03_lake_shore) and distant shore bank is slightly smooth beige strip; needs organic noise-warped caustics + denser mossy lakeshore boulders & reeds",
+    "Abandoned Surveyor Camp & Standing Stones & Frostspire Beacon visual detail can be elevated further into true 'stop-the-scroll' storytelling landmarks",
+    "First-person hands in resting pose still show slightly exposed upright fingertips at very bottom edge; slightly lower + natural inward palm angle will look 100% cinema-grade, plus test Stone Axe / Bow / Tree Felling / Shelter / Summit Beacon Firestorm visually!"
+  ]
+}

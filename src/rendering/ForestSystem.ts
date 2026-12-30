@@ -6,10 +6,16 @@ import {
   Vec3,
   WORLD_CONFIG,
 } from '../types/game';
-import type { LoadedAssets } from '../assets/TextureLibrary';
+import {
+  LoadedAssets,
+  cloneAoMapForUv1,
+  ensureUv1,
+  extractInstancedPartsFromGltf,
+} from '../assets/TextureLibrary';
 import type { ITerrainSystem } from '../world/TerrainSystem';
 import {
   ForestShaderUniforms,
+  createAlpineSnowflakeMaterial,
   createConiferDepthMaterial,
   createConiferNeedleTexture,
   createForestShaderUniforms,
@@ -18,30 +24,50 @@ import {
 } from './forestShaders';
 
 type TreeSpecies = 'spruce' | 'pine' | 'fir' | 'snag';
+type LiveConiferSpecies = 'spruce' | 'pine' | 'fir';
 
-interface HeroTreeVisual {
+interface HeroTreeState {
   id: string;
   instance: TreeInstance;
-  pivot: THREE.Group; // positioned at (x, y, z), rotated Y toward fall direction
-  body: THREE.Group; // rotated X during parabolic fall
-  stump: THREE.Group; // revealed once falling/felled
-  shadowDisc: THREE.Mesh;
-  shudderUniform: { value: number };
+  species: LiveConiferSpecies;
+  slot: number;
+  stumpSlot: number;
+  shadowSlot: number;
   shudderTimer: number;
   shudderDirX: number;
   shudderDirZ: number;
   lastHealthSeen: number;
   baseY: number;
   slopeLift: number;
+  fallYaw: number;
+  baseTrunkScale: THREE.Vector3;
+  baseCanopyScale: THREE.Vector3;
+  shadowScale: number;
+  isDynamicPromotion: boolean;
+}
+
+interface HeroSpeciesBatch {
+  species: LiveConiferSpecies;
+  trunkMesh: THREE.InstancedMesh;
+  foliageMesh: THREE.InstancedMesh;
+  aShudderAttr: THREE.InstancedBufferAttribute;
+  capacity: number;
+  usedSlots: number;
+  slotToTreeId: Array<string | null>;
+  treeIdToSlot: Map<string, number>;
+  standingTrunkMatrices: Array<THREE.Matrix4 | null>;
+  standingCanopyMatrices: Array<THREE.Matrix4 | null>;
 }
 
 interface InstancedBatch {
   species: TreeSpecies;
-  variant: number;
+  sectorKey: string;
   trunkMesh: THREE.InstancedMesh;
   foliageMesh: THREE.InstancedMesh | null;
   treeIds: string[];
   matrices: THREE.Matrix4[];
+  canopyMatrices: (THREE.Matrix4 | null)[];
+  castShadow: boolean;
 }
 
 // Deterministic fast PRNG (Mulberry32)
@@ -64,6 +90,8 @@ function hashStr(s: string): number {
   return h >>> 0;
 }
 
+const ZERO_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
+
 export class ForestSystem {
   public group: THREE.Group;
   public trees: TreeInstance[] = [];
@@ -72,22 +100,37 @@ export class ForestSystem {
   private assets: LoadedAssets | null = null;
   private uniforms: ForestShaderUniforms = createForestShaderUniforms();
 
-  private instancedBatches: InstancedBatch[] = [];
-  private heroVisuals = new Map<string, HeroTreeVisual>();
+  private scenicBatches: InstancedBatch[] = [];
+  private heroBatches = new Map<LiveConiferSpecies, HeroSpeciesBatch>();
+  private heroTreeStates = new Map<string, HeroTreeState>();
   private initialTreeSnapshots: TreeInstance[] = [];
 
-  // Cached shared geometries & materials
-  private sharedNeedleTextures: Record<'spruce' | 'pine' | 'fir', { albedo: THREE.Texture; normal: THREE.Texture; roughness: THREE.Texture }> | null = null;
+  // Shared instanced stump & shadow pools for hero choppable trees
+  private heroStumpMesh: THREE.InstancedMesh | null = null;
+  private heroStumpCapacity = 44;
+  private heroStumpUsed = 0;
+  private heroShadowDiscMesh: THREE.InstancedMesh | null = null;
+  private heroShadowCapacity = 44;
+  private heroShadowUsed = 0;
   private sharedContactShadowTex: THREE.Texture | null = null;
+
+  // Shared materials & geometries
   private trunkMaterials = new Map<string, THREE.MeshStandardMaterial>();
-  private foliageMaterials = new Map<string, THREE.MeshStandardMaterial>();
-  private depthMaterials = new Map<string, THREE.MeshDepthMaterial>();
+  private scenicFoliageMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  private heroFoliageMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  private scenicDepthMaterials = new Map<string, THREE.MeshDepthMaterial>();
+  private heroDepthMaterials = new Map<string, THREE.MeshDepthMaterial>();
   private snagMaterial: THREE.MeshStandardMaterial | null = null;
-  private stumpBarkMaterial: THREE.MeshStandardMaterial | null = null;
+  private heroStumpMaterial: THREE.MeshStandardMaterial | null = null;
   private stumpHeartwoodMaterial: THREE.MeshStandardMaterial | null = null;
   private stumpMossMaterial: THREE.MeshStandardMaterial | null = null;
-  private heroTreeCounter = 0;
+
+  // Frostspire Summit drifting alpine snowflake particles
+  private summitSnowPoints: THREE.Points | null = null;
+  private summitSnowMat: THREE.ShaderMaterial | null = null;
+  private cachedCamera: THREE.PerspectiveCamera | null = null;
   private fallbackShadowTex: THREE.Texture | null = null;
+  private ownedMaterials: THREE.Material[] = [];
 
   constructor() {
     this.group = new THREE.Group();
@@ -100,95 +143,39 @@ export class ForestSystem {
     this.clearSceneObjects();
 
     this.trees = [];
-    this.instancedBatches = [];
-    this.heroVisuals.clear();
+    this.scenicBatches = [];
+    this.heroBatches.clear();
+    this.heroTreeStates.clear();
     this.initialTreeSnapshots = [];
-    this.heroTreeCounter = 0;
+    this.heroStumpUsed = 0;
+    this.heroShadowUsed = 0;
+    this.cachedCamera = null;
 
     this.sharedContactShadowTex = assets.contactShadow || this.createFallbackContactShadow();
 
-    // Create rich species-specific conifer needle-cluster textures
-    this.sharedNeedleTextures = {
-      spruce: createConiferNeedleTexture('spruce'),
-      pine: createConiferNeedleTexture('pine'),
-      fir: createConiferNeedleTexture('fir'),
-    };
-
-    // Build shared PBR materials with custom wind, SSS, wetness & snowline shaders
+    // Build shared PBR materials using 1024px botanical needle textures from TextureLibrary (or fallback)
     this.buildSharedMaterials(assets);
 
-    // Generate scenic instanced forest (~250 trees) + ~30 choppable hero conifers
+    // Generate scenic forest (~252 trees) + ~30 choppable hero conifers
     const rng = createRng(20260412);
     const scenicTrees = this.populateScenicForest(terrain, rng);
     const heroTrees = this.populateHeroChoppableTrees(terrain, rng);
 
-    // Combine into public trees array (hero trees first so players/physics/survival find them immediately)
+    // Public trees array: hero trees first so players/physics/survival find them immediately
     this.trees.push(...heroTrees, ...scenicTrees);
     this.initialTreeSnapshots = this.trees.map((t) => ({ ...t }));
 
-    // Build instanced meshes for scenic trees (4 species x 2 variants)
+    // 1. Build spatially partitioned, frustum-culled instanced scenic forest
     this.buildInstancedForest(scenicTrees);
 
-    // Scatter photoscanned forest-floor heritage props (mossy stumps & fallen dead logs) when available
+    // 2. Build instanced photoscanned forest-floor heritage props (stumps & dead logs: 2 Draw Calls!)
     this.scatterForestFloorHeritageProps(terrain, assets, rng);
 
-    // Build individual articulated visuals for the 30 choppable hero conifers
-    for (const hero of heroTrees) {
-      this.createHeroTreeVisual(hero);
-    }
-  }
+    // 3. Build batched, shared-material instanced pools for all ~30 choppable hero conifers
+    this.buildInstancedHeroForest(heroTrees);
 
-  private scatterForestFloorHeritageProps(
-    terrain: ITerrainSystem,
-    assets: LoadedAssets,
-    rng: () => number
-  ): void {
-    const stumpModel = assets.models?.stump;
-    const deadLogModel = assets.models?.dead_log;
-    if (!stumpModel && !deadLogModel) return;
-
-    const propGroup = new THREE.Group();
-    propGroup.name = 'ForestFloorHeritageProps';
-
-    if (stumpModel) {
-      let placed = 0;
-      for (let i = 0; i < 90 && placed < 16; i++) {
-        const x = (rng() - 0.5) * 170;
-        const z = (rng() - 0.5) * 150 - 10;
-        if (this.blocksSpawnVista(x, z)) continue;
-        const site = this.isValidTreeSite(x, z, terrain, 0.05);
-        if (!site.valid) continue;
-        const stump = stumpModel.clone(true);
-        const sc = 0.75 + rng() * 0.55;
-        stump.scale.setScalar(sc);
-        stump.position.set(x, site.y - 0.05, z);
-        stump.rotation.y = rng() * Math.PI * 2;
-        propGroup.add(stump);
-        placed++;
-      }
-    }
-
-    if (deadLogModel) {
-      let placed = 0;
-      for (let i = 0; i < 90 && placed < 12; i++) {
-        const x = (rng() - 0.5) * 160;
-        const z = (rng() - 0.5) * 140 - 12;
-        if (this.blocksSpawnVista(x, z)) continue;
-        const site = this.isValidTreeSite(x, z, terrain, 0.02);
-        if (!site.valid) continue;
-        const log = deadLogModel.clone(true);
-        const sc = 0.78 + rng() * 0.45;
-        log.scale.setScalar(sc);
-        log.position.set(x, site.y - 0.06, z);
-        log.rotation.y = rng() * Math.PI * 2;
-        propGroup.add(log);
-        placed++;
-      }
-    }
-
-    if (propGroup.children.length > 0) {
-      this.group.add(propGroup);
-    }
+    // 4. Build subtle Frostspire Summit alpine snowflake flurry particles (1 Draw Call, y > 22m)
+    this.buildSummitSnowflakes();
   }
 
   private createFallbackContactShadow(): THREE.Texture {
@@ -210,91 +197,237 @@ export class ForestSystem {
   private buildSharedMaterials(assets: LoadedAssets): void {
     const bark = assets.bark;
     const wood = assets.wood;
+    const barkAoUv1 = cloneAoMapForUv1(bark?.ao);
+    const woodAoUv1 = cloneAoMapForUv1(wood?.ao);
 
-    // 1. Bark trunk material (photo-scanned / procedural PBR bark + mossy base + wetness/snow)
+    // 1. Bark trunk PBR materials (ensureUv1 used on all trunk/stump geometries so aoMap works!)
     const trunkMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0x8e735c),
-      map: bark?.albedo ?? null,
-      normalMap: bark?.normal ?? null,
-      normalScale: new THREE.Vector2(1.65, 1.65),
-      roughnessMap: bark?.roughness ?? null,
-      roughness: 0.94,
-      aoMap: bark?.ao ?? null,
-      aoMapIntensity: 0.95,
-      vertexColors: true,
-    });
-    patchConiferBarkMaterial(trunkMat, this.uniforms);
-    this.trunkMaterials.set('living', trunkMat);
-
-    // Scots Pine iconic warm reddish-cinnamon fissured upper bark
-    const pineTrunkMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xa87154),
+      color: new THREE.Color(0xb89d84),
       map: bark?.albedo ?? null,
       normalMap: bark?.normal ?? null,
       normalScale: new THREE.Vector2(1.75, 1.75),
       roughnessMap: bark?.roughness ?? null,
-      roughness: 0.92,
-      aoMap: bark?.ao ?? null,
-      aoMapIntensity: 0.9,
+      roughness: 0.94,
+      aoMap: barkAoUv1,
+      aoMapIntensity: 0.92,
+      vertexColors: true,
+    });
+    patchConiferBarkMaterial(trunkMat, this.uniforms);
+    this.trunkMaterials.set('living', trunkMat);
+    this.ownedMaterials.push(trunkMat);
+
+    // Iconic warm reddish-cinnamon upper bark of Alpine Scots Pine (Pinus sylvestris)
+    const pineTrunkMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xd48e68),
+      map: bark?.albedo ?? null,
+      normalMap: bark?.normal ?? null,
+      normalScale: new THREE.Vector2(1.85, 1.85),
+      roughnessMap: bark?.roughness ?? null,
+      roughness: 0.90,
+      aoMap: barkAoUv1,
+      aoMapIntensity: 0.90,
       vertexColors: true,
     });
     patchConiferBarkMaterial(pineTrunkMat, this.uniforms);
     this.trunkMaterials.set('pine', pineTrunkMat);
+    this.ownedMaterials.push(pineTrunkMat);
 
-    // Weathered silvery-grey dead snag trunk material
-    this.snagMaterial = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0x9b9388),
+    // Weathered silvery-grey dead alpine snag trunk
+    const snagMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xbcb5ab),
       map: bark?.albedo ?? null,
       normalMap: bark?.normal ?? null,
-      normalScale: new THREE.Vector2(1.3, 1.3),
+      normalScale: new THREE.Vector2(1.35, 1.35),
       roughnessMap: bark?.roughness ?? null,
       roughness: 0.96,
+      aoMap: barkAoUv1,
+      aoMapIntensity: 0.88,
       vertexColors: true,
     });
-    patchConiferBarkMaterial(this.snagMaterial, this.uniforms);
+    patchConiferBarkMaterial(snagMat, this.uniforms);
+    this.snagMaterial = snagMat;
+    this.ownedMaterials.push(snagMat);
 
-    // Stump materials (bark exterior, pale splintered fresh wood heartwood, moss rim)
-    this.stumpBarkMaterial = trunkMat;
-    this.stumpHeartwoodMaterial = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xc9a476),
+    // Unified hero stump material (bark + splintered pale heartwood via vertex colors & wood PBR)
+    const stumpMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xc7a47e),
       map: wood?.albedo ?? null,
       normalMap: wood?.normal ?? null,
-      roughness: 0.86,
+      normalScale: new THREE.Vector2(1.3, 1.3),
+      roughnessMap: wood?.roughness ?? null,
+      roughness: 0.88,
+      aoMap: woodAoUv1,
+      aoMapIntensity: 0.85,
+      vertexColors: true,
     });
-    this.stumpMossMaterial = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0x3f5832),
-      roughness: 0.95,
-    });
+    this.heroStumpMaterial = stumpMat;
+    this.stumpHeartwoodMaterial = stumpMat;
+    this.stumpMossMaterial = new THREE.MeshStandardMaterial({ color: 0x3f5832, roughness: 0.95 });
+    this.ownedMaterials.push(stumpMat, this.stumpMossMaterial);
 
-    // 2. Conifer needle foliage PBR materials (Spruce, Pine, Fir — luminous natural alpine greens!)
-    const speciesConfig: Array<{ key: 'spruce' | 'pine' | 'fir'; color: number; roughness: number; sway: number; tint: number }> = [
-      { key: 'spruce', color: 0xeef6ec, roughness: 0.74, sway: 0.95, tint: 0.14 },
-      { key: 'pine', color: 0xf4f6e4, roughness: 0.7, sway: 1.15, tint: 0.15 },
-      { key: 'fir', color: 0xe4f2ec, roughness: 0.76, sway: 0.85, tint: 0.13 },
+    // 2. Photorealistic Alpine Conifer Needle Foliage Materials (shared across all scenic & hero trees!)
+    const fol = assets.foliage;
+    const speciesConfig: Array<{
+      key: LiveConiferSpecies;
+      color: number;
+      roughness: number;
+      sway: number;
+      tint: number;
+      tex: { albedo: THREE.Texture; normal: THREE.Texture; roughness: THREE.Texture };
+    }> = [
+      {
+        key: 'spruce',
+        color: 0xf2f8ec,
+        roughness: 0.76,
+        sway: 0.92,
+        tint: 0.12,
+        tex: fol?.spruceNeedleAlbedo
+          ? { albedo: fol.spruceNeedleAlbedo, normal: fol.spruceNeedleNormal, roughness: fol.spruceNeedleRoughness }
+          : fol?.needleAlbedo
+          ? { albedo: fol.needleAlbedo, normal: fol.needleNormal, roughness: fol.needleRoughness }
+          : createConiferNeedleTexture('spruce'),
+      },
+      {
+        key: 'pine',
+        color: 0xf8fae4,
+        roughness: 0.72,
+        sway: 1.12,
+        tint: 0.14,
+        tex: fol?.pineNeedleAlbedo
+          ? { albedo: fol.pineNeedleAlbedo, normal: fol.pineNeedleNormal, roughness: fol.pineNeedleRoughness }
+          : createConiferNeedleTexture('pine'),
+      },
+      {
+        key: 'fir',
+        color: 0xe4f6ec,
+        roughness: 0.78,
+        sway: 0.84,
+        tint: 0.11,
+        tex: fol?.firNeedleAlbedo
+          ? { albedo: fol.firNeedleAlbedo, normal: fol.firNeedleNormal, roughness: fol.firNeedleRoughness }
+          : createConiferNeedleTexture('fir'),
+      },
     ];
 
     for (const cfg of speciesConfig) {
-      const tex = this.sharedNeedleTextures![cfg.key];
-      const mat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(cfg.color),
-        map: tex.albedo,
-        normalMap: tex.normal,
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughnessMap: tex.roughness,
-        roughness: cfg.roughness,
-        metalness: 0.0,
-        alphaTest: 0.26,
-        side: THREE.DoubleSide,
-        vertexColors: true,
-      });
-      patchConiferFoliageMaterial(mat, this.uniforms, {
-        swayMultiplier: cfg.sway,
-        tintStrength: cfg.tint,
-      });
-      this.foliageMaterials.set(cfg.key, mat);
+      const makeFoliageMat = (useInstancedShudder: boolean): THREE.MeshStandardMaterial => {
+        const mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(cfg.color),
+          map: cfg.tex.albedo,
+          normalMap: cfg.tex.normal,
+          normalScale: new THREE.Vector2(0.75, 0.75),
+          roughnessMap: cfg.tex.roughness,
+          roughness: cfg.roughness,
+          metalness: 0.0,
+          emissive: new THREE.Color(0x000000),
+          emissiveIntensity: 0.0,
+          alphaTest: 0.22,
+          alphaToCoverage: true,
+          side: THREE.DoubleSide,
+          vertexColors: true,
+        });
+        patchConiferFoliageMaterial(mat, this.uniforms, {
+          swayMultiplier: cfg.sway,
+          tintStrength: cfg.tint,
+          useInstancedShudder,
+        });
+        this.ownedMaterials.push(mat);
+        return mat;
+      };
 
-      const depthMat = createConiferDepthMaterial(tex.albedo, 0.26, this.uniforms, cfg.sway);
-      this.depthMaterials.set(cfg.key, depthMat);
+      this.scenicFoliageMaterials.set(cfg.key, makeFoliageMat(false));
+      this.scenicDepthMaterials.set(cfg.key, createConiferDepthMaterial(cfg.tex.albedo, 0.24, this.uniforms, cfg.sway, false));
+      this.heroFoliageMaterials.set(cfg.key, makeFoliageMat(true));
+      this.heroDepthMaterials.set(cfg.key, createConiferDepthMaterial(cfg.tex.albedo, 0.24, this.uniforms, cfg.sway, true));
+      this.ownedMaterials.push(this.scenicDepthMaterials.get(cfg.key)!, this.heroDepthMaterials.get(cfg.key)!);
+    }
+  }
+
+  /**
+   * Instances decimated photoscanned `stump` and `dead_log` GLTF models using batched InstancedMeshes
+   * (2 Draw Calls total, castShadow = false for distant forest decor, frustumCulled = true!).
+   */
+  private scatterForestFloorHeritageProps(
+    terrain: ITerrainSystem,
+    assets: LoadedAssets,
+    rng: () => number
+  ): void {
+    const stumpModel = assets.models?.stump;
+    const deadLogModel = assets.models?.dead_log;
+    if (!stumpModel && !deadLogModel) return;
+
+    const propGroup = new THREE.Group();
+    propGroup.name = 'ForestFloorHeritageProps';
+    const dummy = new THREE.Object3D();
+
+    if (stumpModel) {
+      const stumpMatrices: THREE.Matrix4[] = [];
+      for (let i = 0; i < 110 && stumpMatrices.length < 18; i++) {
+        const x = (rng() - 0.5) * 175;
+        const z = (rng() - 0.5) * 155 - 10;
+        if (this.blocksSpawnVista(x, z)) continue;
+        const site = this.isValidTreeSite(x, z, terrain, 0.04);
+        if (!site.valid) continue;
+        const sc = 0.72 + rng() * 0.55;
+        dummy.position.set(x, site.y - 0.04, z);
+        dummy.rotation.set(0, rng() * Math.PI * 2, 0);
+        dummy.scale.setScalar(sc);
+        dummy.updateMatrix();
+        stumpMatrices.push(dummy.matrix.clone());
+      }
+
+      if (stumpMatrices.length > 0) {
+        const parts = extractInstancedPartsFromGltf(stumpModel);
+        for (const part of parts) {
+          const im = new THREE.InstancedMesh(part.geometry, part.material, stumpMatrices.length);
+          for (let i = 0; i < stumpMatrices.length; i++) {
+            im.setMatrixAt(i, stumpMatrices[i]);
+          }
+          im.instanceMatrix.needsUpdate = true;
+          im.castShadow = false;
+          im.receiveShadow = true;
+          im.frustumCulled = true;
+          im.computeBoundingSphere();
+          propGroup.add(im);
+        }
+      }
+    }
+
+    if (deadLogModel) {
+      const logMatrices: THREE.Matrix4[] = [];
+      for (let i = 0; i < 100 && logMatrices.length < 14; i++) {
+        const x = (rng() - 0.5) * 165;
+        const z = (rng() - 0.5) * 145 - 12;
+        if (this.blocksSpawnVista(x, z)) continue;
+        const site = this.isValidTreeSite(x, z, terrain, 0.02);
+        if (!site.valid) continue;
+        const sc = 0.78 + rng() * 0.46;
+        dummy.position.set(x, site.y - 0.05, z);
+        dummy.rotation.set(0, rng() * Math.PI * 2, 0);
+        dummy.scale.setScalar(sc);
+        dummy.updateMatrix();
+        logMatrices.push(dummy.matrix.clone());
+      }
+
+      if (logMatrices.length > 0) {
+        const parts = extractInstancedPartsFromGltf(deadLogModel);
+        for (const part of parts) {
+          const im = new THREE.InstancedMesh(part.geometry, part.material, logMatrices.length);
+          for (let i = 0; i < logMatrices.length; i++) {
+            im.setMatrixAt(i, logMatrices[i]);
+          }
+          im.instanceMatrix.needsUpdate = true;
+          im.castShadow = false;
+          im.receiveShadow = true;
+          im.frustumCulled = true;
+          im.computeBoundingSphere();
+          propGroup.add(im);
+        }
+      }
+    }
+
+    if (propGroup.children.length > 0) {
+      this.group.add(propGroup);
     }
   }
 
@@ -306,7 +439,6 @@ export class ForestSystem {
     const sx = WORLD_CONFIG.SPAWN_POS.x; // -14
     const sz = WORLD_CONFIG.SPAWN_POS.z; // 38
 
-    // Immediate spawn bluff clearing (including title camera orbit)
     const distSpawn = Math.hypot(x - sx, z - sz);
     if (distSpawn < 15.0) return true;
 
@@ -314,14 +446,11 @@ export class ForestSystem {
     const cairn = DEFAULT_LANDMARKS[0].position;
     if (Math.hypot(x - cairn.x, z - cairn.z) < 10.5) return true;
 
-    // Wide, breathtaking unobstructed sightline bowl from Spawn (-14, 38) across Mirrorwater Tarn (26, -18),
-    // northern alpine ridge (8, -24) and Frostspire Summit (-64, -78)!
+    // Wide unobstructed sightline bowl from Spawn (-14, 38) across Mirrorwater Tarn (26, -18) & Frostspire Summit (-64, -78)
     if (z < sz + 4 && z > -46) {
-      const dz = sz - z; // positive going north from spawn
+      const dz = sz - z;
       if (dz > -4 && dz < 86) {
-        // Left edge of vista cone: line from spawn (-14, 38) to Frostspire slope (-36, -34)
         const leftEdgeX = sx - dz * 0.42 - 4.0;
-        // Right edge of vista cone: line from spawn (-14, 38) to east shore of Mirrorwater Tarn (36, -12)
         const rightEdgeX = sx + dz * 0.88 + 8.0;
         if (x > leftEdgeX && x < rightEdgeX) {
           return true;
@@ -329,7 +458,7 @@ export class ForestSystem {
       }
     }
 
-    // Clear Mirrorwater Tarn shoreline vista edge (prevent tall trees right on the front viewing bank)
+    // Clear Mirrorwater Tarn shoreline vista edge
     const lakeDx = (x - WORLD_CONFIG.LAKE_CENTER.x) / (WORLD_CONFIG.LAKE_RADIUS_X + 5);
     const lakeDz = (z - WORLD_CONFIG.LAKE_CENTER.z) / (WORLD_CONFIG.LAKE_RADIUS_Z + 5);
     if (lakeDx * lakeDx + lakeDz * lakeDz < 1.08) return true;
@@ -350,26 +479,37 @@ export class ForestSystem {
     return false;
   }
 
-  private isValidTreeSite(x: number, z: number, terrain: ITerrainSystem, minWaterDepth = 0.14): { valid: boolean; y: number } {
+  private isValidTreeSite(
+    x: number,
+    z: number,
+    terrain: ITerrainSystem,
+    minWaterDepth = 0.14,
+    allowHighSnowline = false
+  ): { valid: boolean; y: number } {
     if (!terrain.isInsideBounds(x, z)) return { valid: false, y: 0 };
 
     const y = terrain.getHeight(x, z);
     if (!Number.isFinite(y)) return { valid: false, y: 0 };
 
-    // Keep alpine treeline below Frostspire Summit snow peak (above ~25.5m rock & snow take over)
-    if (y > 25.5 || y < 0.35) return { valid: false, y };
+    // Allow snow-laden spruces & weathered snags climbing up the lower Frostspire slope below the rocky peak!
+    const maxAlt = allowHighSnowline ? 28.8 : 26.2;
+    if (y > maxAlt || y < 0.35) return { valid: false, y };
 
-    // Keep out of Mirrorwater Tarn lake & creek channel
     const waterDepth = terrain.getWaterDepth(x, z);
     if (waterDepth > minWaterDepth) return { valid: false, y };
 
-    // Steep granite cliffs stay bare rock
     const slope = terrain.getSlope(x, z);
     if (slope > 0.72) return { valid: false, y };
 
-    // Respect landmark clearings (Surveyor Camp, Standing Stones, Summit Beacon, Cairn)
     for (const lm of DEFAULT_LANDMARKS) {
-      const clearR = lm.id === 'standing_stones' ? 9.5 : lm.id === 'surveyor_ruin' ? 10.5 : lm.id === 'frostspire_summit' ? 14 : 8.5;
+      const clearR =
+        lm.id === 'standing_stones'
+          ? 9.5
+          : lm.id === 'surveyor_ruin'
+          ? 10.5
+          : lm.id === 'frostspire_summit'
+          ? 11.5
+          : 8.5;
       if (Math.hypot(x - lm.position.x, z - lm.position.z) < clearR) {
         return { valid: false, y };
       }
@@ -380,8 +520,8 @@ export class ForestSystem {
 
   private populateScenicForest(terrain: ITerrainSystem, rng: () => number): TreeInstance[] {
     const list: TreeInstance[] = [];
-    const targetCount = 252;
-    const minDistSq = 4.4 * 4.4;
+    const targetCount = 248;
+    const minDistSq = 4.5 * 4.5;
     const cellSize = 5.0;
     const grid = new Map<string, Array<{ x: number; z: number }>>();
 
@@ -412,31 +552,38 @@ export class ForestSystem {
       arr.push({ x, z });
     };
 
-    // Organic forest grove anchors framing the 440m x 440m alpine valley
-    const groves: Array<{ cx: number; cz: number; rx: number; rz: number; count: number; speciesBias: TreeSpecies }> = [
+    const groves: Array<{
+      cx: number;
+      cz: number;
+      rx: number;
+      rz: number;
+      count: number;
+      speciesBias: TreeSpecies;
+      allowHigh?: boolean;
+    }> = [
       // Western Mountain Fir & Spruce Woods around Standing Stones
       { cx: -82, cz: 18, rx: 54, rz: 62, count: 46, speciesBias: 'fir' },
-      { cx: -92, cz: -32, rx: 52, rz: 58, count: 44, speciesBias: 'spruce' },
+      { cx: -92, cz: -32, rx: 52, rz: 58, count: 42, speciesBias: 'spruce' },
       // Eastern Scots Pine Ridge & terrace above Surveyor Camp
-      { cx: 84, cz: -18, rx: 54, rz: 65, count: 48, speciesBias: 'pine' },
-      { cx: 72, cz: 44, rx: 48, rz: 48, count: 36, speciesBias: 'pine' },
-      // Northern Ridge slopes framing Mirrorwater Tarn & creek gorge (below snowline)
-      { cx: 12, cz: -88, rx: 62, rz: 48, count: 42, speciesBias: 'spruce' },
-      { cx: -32, cz: -68, rx: 42, rz: 44, count: 30, speciesBias: 'fir' },
-      // Southern overlook flanking woods (left & right of Spawn Vista — framing without blocking!)
+      { cx: 84, cz: -18, rx: 54, rz: 65, count: 46, speciesBias: 'pine' },
+      { cx: 72, cz: 44, rx: 48, rz: 48, count: 34, speciesBias: 'pine' },
+      // Northern Ridge & Frostspire snowline flank (snow-laden alpine spruces & snags!)
+      { cx: 12, cz: -88, rx: 62, rz: 48, count: 40, speciesBias: 'spruce' },
+      { cx: -34, cz: -68, rx: 40, rz: 40, count: 34, speciesBias: 'spruce', allowHigh: true },
+      // Southern overlook flanking woods (left & right framing Spawn Vista cleanly!)
       { cx: -46, cz: 58, rx: 34, rz: 30, count: 18, speciesBias: 'spruce' },
       { cx: 26, cz: 66, rx: 32, rz: 28, count: 16, speciesBias: 'pine' },
-      // Far outer valley wilderness rim for 360-degree immersion
-      { cx: -110, cz: 92, rx: 58, rz: 46, count: 14, speciesBias: 'fir' },
-      { cx: 106, cz: -88, rx: 56, rz: 46, count: 14, speciesBias: 'spruce' },
+      // Far outer valley wilderness rim
+      { cx: -110, cz: 92, rx: 58, rz: 46, count: 12, speciesBias: 'fir' },
+      { cx: 106, cz: -88, rx: 56, rz: 46, count: 12, speciesBias: 'spruce' },
     ];
 
     const pickSpecies = (bias: TreeSpecies, y: number): TreeSpecies => {
       const r = rng();
-      if (y > 18.5 && r < 0.28) return 'snag'; // Weathered snags near upper alpine timberline
-      if (bias === 'spruce') return r < 0.64 ? 'spruce' : r < 0.82 ? 'fir' : r < 0.94 ? 'pine' : 'snag';
-      if (bias === 'pine') return r < 0.62 ? 'pine' : r < 0.84 ? 'spruce' : r < 0.95 ? 'fir' : 'snag';
-      return r < 0.62 ? 'fir' : r < 0.82 ? 'spruce' : r < 0.94 ? 'pine' : 'snag';
+      if (y > 19.5 && r < 0.26) return 'snag';
+      if (bias === 'spruce') return r < 0.66 ? 'spruce' : r < 0.84 ? 'fir' : r < 0.94 ? 'pine' : 'snag';
+      if (bias === 'pine') return r < 0.64 ? 'pine' : r < 0.84 ? 'spruce' : r < 0.95 ? 'fir' : 'snag';
+      return r < 0.64 ? 'fir' : r < 0.84 ? 'spruce' : r < 0.95 ? 'pine' : 'snag';
     };
 
     for (const g of groves) {
@@ -449,7 +596,7 @@ export class ForestSystem {
         const z = g.cz + Math.sin(angle) * g.rz * dist;
 
         if (this.blocksSpawnVista(x, z)) continue;
-        const site = this.isValidTreeSite(x, z, terrain);
+        const site = this.isValidTreeSite(x, z, terrain, 0.12, Boolean(g.allowHigh));
         if (!site.valid) continue;
         if (!canPlace(x, z)) continue;
 
@@ -457,9 +604,9 @@ export class ForestSystem {
         placedInGrove++;
 
         const species = pickSpecies(g.speciesBias, site.y);
-        const scale = 0.82 + rng() * 0.58;
-        const baseHeight = species === 'pine' ? 14.5 : species === 'spruce' ? 13.8 : species === 'fir' ? 12.2 : 9.2;
-        const baseRadius = species === 'pine' ? 0.36 : species === 'spruce' ? 0.34 : species === 'fir' ? 0.38 : 0.28;
+        const scale = 0.80 + rng() * 0.56;
+        const baseHeight = species === 'pine' ? 14.2 : species === 'spruce' ? 13.6 : species === 'fir' ? 12.4 : 9.4;
+        const baseRadius = species === 'pine' ? 0.30 : species === 'spruce' ? 0.27 : species === 'fir' ? 0.31 : 0.24;
         const height = baseHeight * scale * (0.9 + rng() * 0.22);
         const radius = baseRadius * scale;
 
@@ -489,44 +636,43 @@ export class ForestSystem {
   }
 
   /**
-   * Places ~30 individually choppable hero pines, spruces & firs along the playable valley floor:
-   * reachable from spawn, clearly visible framing the meadow/lake sides without blocking the Tarn vista.
+   * Places ~30 individually choppable hero pines, spruces & firs along the playable valley floor
+   * with slender, natural botanical silhouettes framing (never blocking!) Mirrorwater Tarn.
    */
   private populateHeroChoppableTrees(terrain: ITerrainSystem, rng: () => number): TreeInstance[] {
     const list: TreeInstance[] = [];
-    // Carefully composed valley-floor & overlook-flanking hero conifer sites
-    const curatedSites: Array<{ x: number; z: number; species: TreeSpecies; scale: number }> = [
-      // Near-spawn flank pines & spruces (immediately discoverable & choppable, framing vista!)
-      { x: -24.5, z: 32.0, species: 'spruce', scale: 1.04 },
-      { x: -26.5, z: 24.5, species: 'pine', scale: 1.1 },
-      { x: -23.5, z: 16.0, species: 'fir', scale: 0.98 },
-      { x: -30.0, z: 12.0, species: 'spruce', scale: 1.02 },
-      { x: 4.5, z: 35.0, species: 'pine', scale: 1.08 },
-      { x: 10.5, z: 31.5, species: 'spruce', scale: 0.98 },
-      { x: 14.5, z: 26.5, species: 'pine', scale: 1.05 },
-      { x: 18.0, z: 32.5, species: 'fir', scale: 0.94 },
+    const curatedSites: Array<{ x: number; z: number; species: LiveConiferSpecies; scale: number }> = [
+      // Near-spawn flank spruces & pines (graceful dark-forest framing at edges of 01_title.jpg & 02_gameplay_spawn.jpg!)
+      { x: -25.5, z: 32.5, species: 'spruce', scale: 1.04 },
+      { x: -27.0, z: 24.5, species: 'pine', scale: 1.08 },
+      { x: -24.0, z: 15.5, species: 'fir', scale: 0.98 },
+      { x: -31.0, z: 11.5, species: 'spruce', scale: 1.02 },
+      { x: 6.5, z: 35.5, species: 'pine', scale: 1.06 },
+      { x: 12.5, z: 32.0, species: 'spruce', scale: 0.98 },
+      { x: 16.5, z: 26.5, species: 'pine', scale: 1.04 },
+      { x: 20.0, z: 32.5, species: 'fir', scale: 0.95 },
 
-      // Southern meadow & far lakeside flanks (keeping central Tarn vista 100% OPEN!)
-      { x: -22.5, z: 19.5, species: 'pine', scale: 1.04 },
-      { x: -28.0, z: 9.0, species: 'spruce', scale: 0.96 },
-      { x: -26.5, z: 0.5, species: 'fir', scale: 1.02 },
-      { x: -21.5, z: -9.5, species: 'pine', scale: 1.06 },
-      { x: 27.5, z: 22.5, species: 'pine', scale: 1.0 },
-      { x: 35.0, z: 19.0, species: 'spruce', scale: 0.96 },
-      { x: 43.5, z: 12.5, species: 'pine', scale: 1.12 },
-      { x: 48.5, z: 3.5, species: 'pine', scale: 1.04 },
+      // Southern meadow & far lakeside flanks
+      { x: -23.5, z: 19.5, species: 'pine', scale: 1.04 },
+      { x: -28.5, z: 8.5, species: 'spruce', scale: 0.96 },
+      { x: -27.0, z: 0.0, species: 'fir', scale: 1.02 },
+      { x: -22.0, z: -10.0, species: 'pine', scale: 1.05 },
+      { x: 28.5, z: 22.5, species: 'pine', scale: 1.0 },
+      { x: 35.5, z: 19.0, species: 'spruce', scale: 0.96 },
+      { x: 43.5, z: 12.5, species: 'pine', scale: 1.1 },
+      { x: 48.5, z: 3.5, species: 'pine', scale: 1.03 },
 
       // Western valley woods edge
-      { x: -32.0, z: 4.0, species: 'fir', scale: 1.06 },
-      { x: -35.0, z: -5.0, species: 'spruce', scale: 1.0 },
-      { x: -30.5, z: -14.0, species: 'fir', scale: 1.08 },
-      { x: -37.5, z: -22.0, species: 'spruce', scale: 1.04 },
-      { x: -41.0, z: -9.0, species: 'pine', scale: 1.05 },
+      { x: -32.5, z: 3.5, species: 'fir', scale: 1.05 },
+      { x: -35.5, z: -5.5, species: 'spruce', scale: 1.0 },
+      { x: -31.0, z: -14.5, species: 'fir', scale: 1.07 },
+      { x: -38.0, z: -22.5, species: 'spruce', scale: 1.04 },
+      { x: -41.5, z: -9.5, species: 'pine', scale: 1.04 },
 
       // Eastern lakeside & Surveyor Camp perimeter
-      { x: 54.0, z: -12.0, species: 'pine', scale: 1.12 },
+      { x: 54.0, z: -12.0, species: 'pine', scale: 1.1 },
       { x: 55.5, z: -26.0, species: 'spruce', scale: 1.02 },
-      { x: 47.0, z: -34.0, species: 'pine', scale: 1.08 },
+      { x: 47.0, z: -34.0, species: 'pine', scale: 1.06 },
       { x: 22.0, z: -42.5, species: 'spruce', scale: 0.98 },
       { x: 10.0, z: -46.5, species: 'fir', scale: 1.04 },
 
@@ -535,17 +681,15 @@ export class ForestSystem {
       { x: -24.0, z: -46.0, species: 'fir', scale: 0.96 },
       { x: -34.0, z: -52.0, species: 'spruce', scale: 0.94 },
       { x: -45.0, z: -42.0, species: 'pine', scale: 0.98 },
-      { x: 2.0, z: -52.0, species: 'pine', scale: 1.06 },
+      { x: 2.0, z: -52.0, species: 'pine', scale: 1.05 },
     ];
 
     for (let i = 0; i < curatedSites.length; i++) {
       const s = curatedSites[i];
-      // Jitter slightly and ensure dry land
       let px = s.x + (rng() - 0.5) * 1.4;
       let pz = s.z + (rng() - 0.5) * 1.4;
       let site = this.isValidTreeSite(px, pz, terrain, 0.05);
       if (!site.valid) {
-        // Nudge slightly away from water if needed
         for (let tries = 0; tries < 8 && !site.valid; tries++) {
           px = s.x + (rng() - 0.5) * 5.0;
           pz = s.z + (rng() - 0.5) * 5.0;
@@ -558,8 +702,8 @@ export class ForestSystem {
         site = { valid: true, y: Math.max(0.4, terrain.getHeight(px, pz)) };
       }
 
-      const baseHeight = s.species === 'pine' ? 14.2 : s.species === 'spruce' ? 13.4 : 11.8;
-      const baseRadius = s.species === 'pine' ? 0.36 : s.species === 'spruce' ? 0.35 : 0.39;
+      const baseHeight = s.species === 'pine' ? 13.8 : s.species === 'spruce' ? 13.4 : 12.2;
+      const baseRadius = s.species === 'pine' ? 0.30 : s.species === 'spruce' ? 0.27 : 0.31;
       const scale = s.scale * (0.94 + rng() * 0.14);
       const height = baseHeight * scale;
       const radius = baseRadius * scale;
@@ -589,20 +733,19 @@ export class ForestSystem {
   }
 
   // ===========================================================================
-  // PHOTOREALISTIC CONIFER GEOMETRY BUILDERS (Trunk + Layered Drooping Boughs)
+  // BOTANICAL CONIFER GEOMETRY BUILDERS (Slender Trunks + Feathery Multi-Sprig Crowns)
   // ===========================================================================
 
   private buildTrunkGeometry(species: TreeSpecies, seed: number, detail: 'hero' | 'scenic'): THREE.BufferGeometry {
     const rng = createRng(seed);
-    const height = 1.0; // Normalized 0..1 height, scaled by (radius, treeHeight, radius)
-    const radialSegs = detail === 'hero' ? 10 : 7;
-    const heightSegs = detail === 'hero' ? 10 : 7;
+    const height = 1.0;
+    const radialSegs = detail === 'hero' ? 8 : 6;
+    const heightSegs = detail === 'hero' ? 8 : 6;
 
-    // Scots Pine & Dead Snag have slightly thicker sculpted trunks and subtle natural crook
     const isSnag = species === 'snag';
     const isPine = species === 'pine';
-    const crookX = (rng() - 0.5) * (isSnag ? 0.16 : isPine ? 0.06 : 0.04);
-    const crookZ = (rng() - 0.5) * (isSnag ? 0.16 : isPine ? 0.06 : 0.04);
+    const crookX = (rng() - 0.5) * (isSnag ? 0.14 : isPine ? 0.075 : 0.032);
+    const crookZ = (rng() - 0.5) * (isSnag ? 0.14 : isPine ? 0.075 : 0.032);
 
     const positions: number[] = [];
     const normals: number[] = [];
@@ -610,53 +753,46 @@ export class ForestSystem {
     const colors: number[] = [];
     const indices: number[] = [];
 
-    const ringCount = heightSegs + 1;
     const vertCountPerRing = radialSegs + 1;
 
     for (let iy = 0; iy <= heightSegs; iy++) {
       const t = iy / heightSegs;
       const y = t * height;
 
-      // Flared root buttress at base + organic taper
+      // Slender authentic alpine conifer trunk taper with subtle root buttress
       let rad: number;
       if (isSnag) {
-        rad = t < 0.12 ? 1.0 + (0.12 - t) * 4.5 : Math.max(0.08, 1.0 - Math.pow(t, 0.85) * 0.78);
-        if (t > 0.86) rad *= 0.62 + Math.sin(iy * 2.1) * 0.25; // jagged broken snag crown
+        rad = t < 0.12 ? 1.0 + (0.12 - t) * 3.6 : Math.max(0.065, 1.0 - Math.pow(t, 0.85) * 0.82);
+        if (t > 0.84) rad *= 0.65 + Math.sin(iy * 2.3) * 0.24;
       } else if (isPine) {
-        rad = t < 0.1 ? 1.0 + (0.1 - t) * 3.8 : Math.max(0.14, 1.0 - Math.pow(t, 1.05) * 0.82);
+        rad = t < 0.1 ? 1.0 + (0.1 - t) * 3.0 : Math.max(0.13, 1.0 - Math.pow(t, 1.1) * 0.80);
       } else {
-        rad = t < 0.1 ? 1.0 + (0.1 - t) * 4.2 : Math.max(0.08, 1.0 - Math.pow(t, 0.78) * 0.92);
+        rad = t < 0.1 ? 1.0 + (0.1 - t) * 3.2 : Math.max(0.055, 1.0 - Math.pow(t, 0.8) * 0.94);
       }
 
       const bendFactor = t * t;
       const cx = crookX * bendFactor;
       const cz = crookZ * bendFactor;
 
-      // Mossy green-brown darkening near trunk root base
-      const mossStrength = Math.max(0, 1 - t * 5.2);
-      const shade = 0.72 + t * 0.28;
-      const rCol = shade * (1 - mossStrength * 0.44);
-      const gCol = shade * (1 - mossStrength * 0.18);
-      const bCol = shade * (1 - mossStrength * 0.48);
+      // Dark mossy root collar at base -> rich dark fissured bark -> warm sunlit upper bark
+      const mossStrength = Math.max(0, 1 - t * 4.8);
+      const shade = 0.68 + t * 0.32;
+      const rCol = shade * (1 - mossStrength * 0.42) * (isPine && t > 0.42 ? 1.18 : 1.0);
+      const gCol = shade * (1 - mossStrength * 0.16) * (isPine && t > 0.42 ? 1.04 : 1.0);
+      const bCol = shade * (1 - mossStrength * 0.45) * (isPine && t > 0.42 ? 0.88 : 1.0);
 
       for (let ix = 0; ix <= radialSegs; ix++) {
         const u = ix / radialSegs;
         const angle = u * Math.PI * 2;
-
-        // Gnarled buttress lobes near base & vertical bark ridges
-        const buttress = t < 0.16 ? (1 - t / 0.16) * 0.36 * (0.5 + 0.5 * Math.cos(angle * 4 + seed)) : 0;
-        const barkRidge = 1.0 + Math.sin(angle * 5 + iy * 0.9 + seed) * 0.07;
+        const buttress = t < 0.15 ? (1 - t / 0.15) * 0.34 * (0.5 + 0.5 * Math.cos(angle * 4 + seed)) : 0;
+        const barkRidge = 1.0 + Math.sin(angle * 5 + iy * 0.9 + seed) * 0.08;
         const finalRad = rad * barkRidge + buttress;
 
         const px = cx + Math.cos(angle) * finalRad;
         const pz = cz + Math.sin(angle) * finalRad;
-        const nx = Math.cos(angle);
-        const nz = Math.sin(angle);
-
         positions.push(px, y, pz);
-        normals.push(nx, 0.12 * (1 - t), nz);
-        // Bark tiling: crisp vertical pine/spruce bark texture
-        uvs.push(u * 1.1, t * 6.2);
+        normals.push(Math.cos(angle), 0.1 * (1 - t), Math.sin(angle));
+        uvs.push(u * 1.1, t * 6.0);
         colors.push(rCol, gCol, bCol);
       }
     }
@@ -667,8 +803,7 @@ export class ForestSystem {
         const b = a + 1;
         const c = (iy + 1) * vertCountPerRing + ix;
         const d = c + 1;
-        indices.push(a, c, b);
-        indices.push(b, c, d);
+        indices.push(a, c, b, b, c, d);
       }
     }
 
@@ -679,17 +814,235 @@ export class ForestSystem {
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.setIndex(indices);
     geo.computeVertexNormals();
-    return geo;
+    return ensureUv1(geo);
   }
 
   /**
-   * Builds a lush multi-layered drooping conifer bough-skirt geometry in normalized space
-   * (y in 0..1, crown radius scaled cleanly when instanced/scaled by tree height).
-   * Each bough is a 3D arched drooping branch with intersecting needle fronds so silhouettes
-   * look authentically feathery from every angle, NEVER geometric cones!
+   * Builds slender dark-bark ascending/drooping structural woody limbs & dead lower branch stubs
+   * (merged directly into trunk geometry so boughs attach organically to real branches!).
+   */
+  private buildStructuralBranchesGeometry(species: TreeSpecies, seed: number): THREE.BufferGeometry {
+    const rng = createRng(seed + 991);
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const uvs: number[] = [];
+    const colors: number[] = [];
+    const indices: number[] = [];
+
+    const isSnag = species === 'snag';
+    const isPine = species === 'pine';
+
+    const addWoodyLimb = (
+      x0: number,
+      y0: number,
+      z0: number,
+      x1: number,
+      y1: number,
+      z1: number,
+      r0: number,
+      r1: number,
+      shade: number
+    ) => {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const dz = z1 - z0;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      const fx = dx / len;
+      const fy = dy / len;
+      const fz = dz / len;
+
+      // Two orthogonal vectors perpendicular to limb direction
+      const upX = Math.abs(fy) > 0.9 ? 1 : 0;
+      const upY = Math.abs(fy) > 0.9 ? 0 : 1;
+      let rx = fy * 0 - fz * upY;
+      let ry = fz * upX - fx * 0;
+      let rz = fx * upY - fy * upX;
+      const rLen = Math.hypot(rx, ry, rz) || 1;
+      rx /= rLen;
+      ry /= rLen;
+      rz /= rLen;
+      const ux = fy * rz - fz * ry;
+      const uy = fz * rx - fx * rz;
+      const uz = fx * ry - fy * rx;
+
+      const b = positions.length / 3;
+      const ring0 = [
+        [x0 + rx * r0, y0 + ry * r0, z0 + rz * r0],
+        [x0 - rx * r0, y0 - ry * r0, z0 - rz * r0],
+        [x0 + ux * r0, y0 + uy * r0, z0 + uz * r0],
+        [x0 - ux * r0, y0 - uy * r0, z0 - uz * r0],
+      ];
+      const ring1 = [
+        [x1 + rx * r1, y1 + ry * r1, z1 + rz * r1],
+        [x1 - rx * r1, y1 - ry * r1, z1 - rz * r1],
+        [x1 + ux * r1, y1 + uy * r1, z1 + uz * r1],
+        [x1 - ux * r1, y1 - uy * r1, z1 - uz * r1],
+      ];
+      for (let k = 0; k < 4; k++) {
+        positions.push(ring0[k][0], ring0[k][1], ring0[k][2]);
+        normals.push(k === 0 ? rx : k === 1 ? -rx : 0, k === 2 ? uy : 0.3, k === 0 ? rz : k === 1 ? -rz : uz);
+        uvs.push(k * 0.25, 0.25);
+        colors.push(shade, shade * 0.94, shade * 0.88);
+
+        positions.push(ring1[k][0], ring1[k][1], ring1[k][2]);
+        normals.push(k === 0 ? rx : k === 1 ? -rx : 0, k === 2 ? uy : 0.3, k === 0 ? rz : k === 1 ? -rz : uz);
+        uvs.push(k * 0.25, 0.45);
+        colors.push(shade * 1.05, shade * 0.98, shade * 0.92);
+      }
+      for (let k = 0; k < 4; k++) {
+        const n = (k + 1) % 4;
+        const i0 = b + k * 2;
+        const i1 = b + k * 2 + 1;
+        const i2 = b + n * 2;
+        const i3 = b + n * 2 + 1;
+        indices.push(i0, i1, i2, i2, i1, i3);
+      }
+    };
+
+    if (isSnag) {
+      // 11 gnarled bare broken dead limbs jutting organically out of the weathered trunk
+      const count = 11;
+      for (let i = 0; i < count; i++) {
+        const t = i / (count - 1);
+        const y = 0.26 + t * 0.62 + (rng() - 0.5) * 0.04;
+        const az = i * 2.39996 + rng() * 0.5;
+        const len = (0.18 + rng() * 0.16) * (1 - t * 0.45);
+        const rTrunk = Math.max(0.22, 0.95 * (1 - y * 0.78));
+        const ca = Math.cos(az);
+        const sa = Math.sin(az);
+        addWoodyLimb(
+          ca * rTrunk,
+          y,
+          sa * rTrunk,
+          ca * (rTrunk + len),
+          y + (rng() - 0.4) * 0.08,
+          sa * (rTrunk + len),
+          0.24 * (1 - t * 0.5),
+          0.08,
+          0.72
+        );
+      }
+    } else if (isPine) {
+      // Gnarled iconic Scots Pine upper limbs supporting airy needle-cloud tufts + 4 lower dead stubs
+      const crookX = (rng() - 0.5) * 0.065;
+      const crookZ = (rng() - 0.5) * 0.065;
+      for (let i = 0; i < 9; i++) {
+        const frac = i / 8;
+        const y = 0.48 + frac * 0.42 + (rng() - 0.5) * 0.04;
+        const az = i * 2.39996 + rng() * 0.4;
+        const limbR = (0.55 + (1 - Math.abs(frac - 0.32)) * 0.58) * (0.85 + rng() * 0.28);
+        const cx = crookX * y * y;
+        const cz = crookZ * y * y;
+        addWoodyLimb(
+          cx + Math.cos(az) * 0.35,
+          y,
+          cz + Math.sin(az) * 0.35,
+          cx + Math.cos(az) * limbR,
+          y + 0.04 + rng() * 0.05,
+          cz + Math.sin(az) * limbR,
+          0.22 * (1 - frac * 0.55),
+          0.07,
+          0.78 + frac * 0.22
+        );
+      }
+      for (let i = 0; i < 4; i++) {
+        const y = 0.2 + i * 0.08 + rng() * 0.03;
+        const az = i * 2.1 + rng() * 0.6;
+        addWoodyLimb(
+          Math.cos(az) * 0.65,
+          y,
+          Math.sin(az) * 0.65,
+          Math.cos(az) * 1.45,
+          y - 0.01,
+          Math.sin(az) * 1.45,
+          0.16,
+          0.06,
+          0.62
+        );
+      }
+    } else {
+      // Spruce & Fir: delicate dead lower stubs + structural woody branch limbs radiating through the crown
+      const deadStubs = 5;
+      for (let i = 0; i < deadStubs; i++) {
+        const y = 0.11 + (i / deadStubs) * 0.11 + rng() * 0.02;
+        const az = i * 2.39996 + rng() * 0.6;
+        const len = 0.55 + rng() * 0.55;
+        const rT = Math.max(0.35, 0.95 * (1 - y * 1.1));
+        addWoodyLimb(
+          Math.cos(az) * rT,
+          y,
+          Math.sin(az) * rT,
+          Math.cos(az) * (rT + len),
+          y - 0.025,
+          Math.sin(az) * (rT + len),
+          0.11,
+          0.035,
+          0.56
+        );
+      }
+
+      const isFir = species === 'fir';
+      const limbTiers = 6;
+      for (let t = 0; t < limbTiers; t++) {
+        const frac = t / (limbTiers - 1);
+        const y = (isFir ? 0.19 : 0.24) + frac * 0.66;
+        const env = Math.pow(1.0 - frac * 0.92, 0.88);
+        const maxR = (isFir ? 2.55 : 2.25) * env;
+        const limbsInTier = 4;
+        const azOff = t * 2.39996 + rng() * 0.3;
+        for (let b = 0; b < limbsInTier; b++) {
+          const az = azOff + (b / limbsInTier) * Math.PI * 2 + (rng() - 0.5) * 0.25;
+          const len = maxR * (0.82 + rng() * 0.26);
+          const rT = Math.max(0.12, 0.9 * (1 - y * 0.88));
+          // Two-segment arched drooping woody branch (trunk -> arched mid -> slightly drooped tip)
+          const midR = len * 0.56;
+          const tipR = len;
+          const archY = y + len * 0.018;
+          const tipY = y - len * (isFir ? 0.028 : 0.045);
+          addWoodyLimb(
+            Math.cos(az) * rT,
+            y,
+            Math.sin(az) * rT,
+            Math.cos(az) * midR,
+            archY,
+            Math.sin(az) * midR,
+            Math.max(0.04, 0.16 * (1 - frac * 0.6)),
+            Math.max(0.025, 0.09 * (1 - frac * 0.6)),
+            0.64
+          );
+          addWoodyLimb(
+            Math.cos(az) * midR,
+            archY,
+            Math.sin(az) * midR,
+            Math.cos(az) * tipR,
+            tipY,
+            Math.sin(az) * tipR,
+            Math.max(0.025, 0.09 * (1 - frac * 0.6)),
+            0.02,
+            0.68
+          );
+        }
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return ensureUv1(geo);
+  }
+
+  /**
+   * Builds slender, natural, feathery alpine conifer needle-sprig canopies (350-600 tris per tree!).
+   * - Compact drooping crossed needle sprigs (NEVER giant jagged flat green paper planes!)
+   * - Deep shadowed canopy interior AO -> luminous warm-lit outer needle tips in vertex colors
+   * - Dedicated `aSnowCatch` attribute so snow accumulates organically ONLY on upper outer bough ridges
    */
   private buildCanopyGeometry(
-    species: 'spruce' | 'pine' | 'fir' | 'snag',
+    species: TreeSpecies,
     seed: number,
     detail: 'hero' | 'scenic'
   ): THREE.BufferGeometry | null {
@@ -701,24 +1054,29 @@ export class ForestSystem {
     const uvs: number[] = [];
     const colors: number[] = [];
     const swayArr: number[] = [];
+    const snowCatchArr: number[] = [];
     const indices: number[] = [];
 
-    // Curved 2-segment drooping conifer frond ribbon (6 vertices, 4 triangles)
-    const addDroopingBough = (
+    /**
+     * Adds one slender feathery botanical needle-sprig card (2 triangles, 4 vertices)
+     * with baked canopy AO vertex color gradient (dark core -> sunlit tip) & accurate snow-catch flag.
+     */
+    const addNeedleSprigCard = (
       ox: number,
       oy: number,
       oz: number,
       azimuth: number,
       length: number,
-      width: number,
+      halfWidth: number,
       droop: number,
-      archUp: number,
+      pitchUp: number,
       rollTilt: number,
       swayBase: number,
       phase: number,
-      innerShade: number,
-      outerShade: number,
-      frondPitchExtra = 0
+      innerCol: [number, number, number],
+      outerCol: [number, number, number],
+      normalUpY: number,
+      snowCatch: number
     ) => {
       const ca = Math.cos(azimuth);
       const sa = Math.sin(azimuth);
@@ -727,213 +1085,340 @@ export class ForestSystem {
 
       const tiltSin = Math.sin(rollTilt);
       const tiltCos = Math.cos(rollTilt);
-      const nx = ca * 0.28 - px * tiltSin * 0.62;
-      const ny = tiltCos * 0.86 + frondPitchExtra;
-      const nz = sa * 0.28 - pz * tiltSin * 0.62;
+
+      // Accurate outward-and-upward branch normal (NEVER hardcoded straight up for underside sprigs!)
+      const nyRaw = Math.max(-0.35, Math.min(0.92, normalUpY));
+      const horizN = Math.sqrt(Math.max(0.05, 1.0 - nyRaw * nyRaw));
+      const nx = ca * horizN * 0.82 - px * tiltSin * 0.35;
+      const ny = nyRaw * tiltCos + 0.12;
+      const nz = sa * horizN * 0.82 - pz * tiltSin * 0.35;
       const nLen = Math.hypot(nx, ny, nz) || 1;
       const nnx = nx / nLen;
       const nny = ny / nLen;
       const nnz = nz / nLen;
 
-      const y0 = oy;
-      const y1 = oy + archUp - droop * 0.14;
-      const y2 = oy + archUp * 0.2 - droop;
-
-      const r0 = 0.0;
-      const r1 = length * 0.54;
-      const r2 = length;
-
-      const w0 = width * 0.86;
-      const w1 = width * 1.0;
-      const w2 = width * 0.74;
+      // Origin at sprig base (v = 0), tip radiating outward along azimuth (v = 1)
+      const yBase = oy;
+      const yTip = oy + pitchUp - droop;
+      const rBase = 0.0;
+      const rTip = length;
 
       const baseIdx = positions.length / 3;
-
-      const pts: Array<[number, number, number, number, number, number, number, number, number, number]> = [
-        [ox + ca * r0 - px * w0, y0 - Math.abs(w0) * 0.08, oz + sa * r0 - pz * w0, 0, 0, swayBase * 0.78, innerShade * 0.96, innerShade, innerShade * 0.95, 0.85],
-        [ox + ca * r0 + px * w0, y0 + Math.abs(w0) * 0.08, oz + sa * r0 + pz * w0, 1, 0, swayBase * 0.78, innerShade * 0.96, innerShade, innerShade * 0.95, 0.85],
-        [ox + ca * r1 - px * w1, y1 - Math.abs(w1) * 0.14, oz + sa * r1 - pz * w1, 0, 0.52, swayBase * 0.9, (innerShade + outerShade) * 0.48, (innerShade + outerShade) * 0.5, (innerShade + outerShade) * 0.47, 0.42],
-        [ox + ca * r1 + px * w1, y1 + Math.abs(w1) * 0.14, oz + sa * r1 + pz * w1, 1, 0.52, swayBase * 0.9, (innerShade + outerShade) * 0.48, (innerShade + outerShade) * 0.5, (innerShade + outerShade) * 0.47, 0.42],
-        [ox + ca * r2 - px * w2, y2 - Math.abs(w2) * 0.06, oz + sa * r2 - pz * w2, 0, 1.0, swayBase * 1.12, outerShade * 0.98, outerShade, outerShade * 0.96, 0.05],
-        [ox + ca * r2 + px * w2, y2 + Math.abs(w2) * 0.06, oz + sa * r2 + pz * w2, 1, 1.0, swayBase * 1.12, outerShade * 0.98, outerShade, outerShade * 0.96, 0.05],
+      const sprigPts: Array<[number, number, number, number, number, number, [number, number, number], number]> = [
+        [
+          ox + ca * rBase - px * halfWidth * 0.78,
+          yBase - halfWidth * 0.22 * tiltSin,
+          oz + sa * rBase - pz * halfWidth * 0.78,
+          0.0,
+          0.0,
+          swayBase * 0.72,
+          [innerCol[0], innerCol[1], innerCol[2]],
+          snowCatch * 0.45,
+        ],
+        [
+          ox + ca * rBase + px * halfWidth * 0.78,
+          yBase + halfWidth * 0.22 * tiltSin,
+          oz + sa * rBase + pz * halfWidth * 0.78,
+          1.0,
+          0.0,
+          swayBase * 0.72,
+          [innerCol[0], innerCol[1], innerCol[2]],
+          snowCatch * 0.45,
+        ],
+        [
+          ox + ca * rTip - px * halfWidth * 1.0,
+          yTip - halfWidth * 0.26 * tiltSin,
+          oz + sa * rTip - pz * halfWidth * 1.0,
+          0.0,
+          1.0,
+          swayBase * 1.12,
+          [outerCol[0], outerCol[1], outerCol[2]],
+          snowCatch,
+        ],
+        [
+          ox + ca * rTip + px * halfWidth * 1.0,
+          yTip + halfWidth * 0.26 * tiltSin,
+          oz + sa * rTip + pz * halfWidth * 1.0,
+          1.0,
+          1.0,
+          swayBase * 1.12,
+          [outerCol[0], outerCol[1], outerCol[2]],
+          snowCatch,
+        ],
       ];
 
-      for (let i = 0; i < pts.length; i++) {
-        const p = pts[i];
+      for (let i = 0; i < 4; i++) {
+        const p = sprigPts[i];
         positions.push(p[0], p[1], p[2]);
         normals.push(nnx, nny, nnz);
         uvs.push(p[3], p[4]);
-        colors.push(p[6], p[7], p[8]);
-        swayArr.push(p[5], phase + p[9] * 0.35);
+        colors.push(p[6][0], p[6][1], p[6][2]);
+        swayArr.push(p[5], phase);
+        snowCatchArr.push(p[7]);
       }
 
-      indices.push(baseIdx, baseIdx + 1, baseIdx + 2);
-      indices.push(baseIdx + 1, baseIdx + 3, baseIdx + 2);
-      indices.push(baseIdx + 2, baseIdx + 3, baseIdx + 4);
-      indices.push(baseIdx + 3, baseIdx + 5, baseIdx + 4);
+      indices.push(baseIdx, baseIdx + 1, baseIdx + 2, baseIdx + 1, baseIdx + 3, baseIdx + 2);
     };
 
     if (species === 'spruce' || species === 'fir') {
       const isFir = species === 'fir';
-      const tierCount = detail === 'hero' ? (isFir ? 13 : 14) : (isFir ? 10 : 11);
-      const yStart = isFir ? 0.14 : 0.18;
-      const yEnd = 0.985;
-      const maxCrownR = isFir ? 0.25 : 0.215;
+      // Lush, dramatic Alpine Norway Spruce & Mountain Silver Fir!
+      // Built with:
+      // 1) Deep dark-evergreen ragged inner conifer core mantle (ZERO bare trunk gaps from any angle!)
+      // 2) Dense overlapping SWEEPING DOWNWARD-DRAPING feathery spruce boughs (tilted 40-65 deg down,
+      //    NEVER flat horizontal saucers or origami paper planes!)
+      const maxCrownR = isFir ? 0.235 : 0.212;
+      const crookX = (rng() - 0.5) * 0.026;
+      const crookZ = (rng() - 0.5) * 0.026;
 
-      const crookX = (rng() - 0.5) * 0.032;
-      const crookZ = (rng() - 0.5) * 0.032;
+      // Part A: Ragged organic inner dark-evergreen core mantle (y = 0.22..0.95, ~56 tris!)
+      // Guarantees rich dark botanical interior volume from both ground level AND Frostspire Summit!
+      const coreSides = 6;
+      const coreRings = 5;
+      for (let r = 0; r < coreRings; r++) {
+        const f0 = r / coreRings;
+        const f1 = (r + 1) / coreRings;
+        const y0 = (isFir ? 0.18 : 0.23) + f0 * 0.74;
+        const y1 = (isFir ? 0.18 : 0.23) + f1 * 0.74;
+        const env0 = Math.pow(1.0 - f0 * 0.92, 0.88);
+        const env1 = Math.pow(1.0 - f1 * 0.92, 0.88);
+        const rad0 = Math.max(0.018, maxCrownR * 0.62 * env0);
+        const rad1 = Math.max(0.010, maxCrownR * 0.62 * env1);
+        const innerShade0 = 0.28 + f0 * 0.12;
+        const innerShade1 = 0.28 + f1 * 0.12;
+        const ca0 = crookX * y0 * y0;
+        const cz0 = crookZ * y0 * y0;
+        const ca1 = crookX * y1 * y1;
+        const cz1 = crookZ * y1 * y1;
+
+        for (let s = 0; s < coreSides; s++) {
+          const a0 = (s / coreSides) * Math.PI * 2 + r * 0.25;
+          const a1 = ((s + 1) / coreSides) * Math.PI * 2 + r * 0.25;
+          const rag0 = 0.82 + Math.sin(s * 2.7 + r * 1.9 + seed) * 0.22;
+          const rag1 = 0.82 + Math.sin(((s + 1) % coreSides) * 2.7 + r * 1.9 + seed) * 0.22;
+          const azMid = (a0 + a1) * 0.5;
+          const nx = Math.cos(azMid) * 0.85;
+          const nz = Math.sin(azMid) * 0.85;
+          const baseIdx = positions.length / 3;
+
+          const vPts: Array<[number, number, number, number, number, number, number]> = [
+            [ca0 + Math.cos(a0) * rad0 * rag0, y0 - 0.025, cz0 + Math.sin(a0) * rad0 * rag0, 0, 0, 0.22 + f0 * 0.3, innerShade0],
+            [ca0 + Math.cos(a1) * rad0 * rag1, y0 - 0.025, cz0 + Math.sin(a1) * rad0 * rag1, 1, 0, 0.22 + f0 * 0.3, innerShade0],
+            [ca1 + Math.cos(a0) * rad1 * rag0, y1 + 0.015, cz1 + Math.sin(a0) * rad1 * rag0, 0, 1, 0.22 + f1 * 0.3, innerShade1 * 1.15],
+            [ca1 + Math.cos(a1) * rad1 * rag1, y1 + 0.015, cz1 + Math.sin(a1) * rad1 * rag1, 1, 1, 0.22 + f1 * 0.3, innerShade1 * 1.15],
+          ];
+          for (let k = 0; k < 4; k++) {
+            const p = vPts[k];
+            positions.push(p[0], p[1], p[2]);
+            normals.push(nx, 0.25, nz);
+            uvs.push(p[3] * 0.8, p[4] * 0.65);
+            colors.push(p[6] * 0.92, p[6] * 1.04, p[6] * 0.88);
+            swayArr.push(p[5], azMid * 1.4);
+            snowCatchArr.push(0.04); // inner dark evergreen core stays rich deep pine green!
+          }
+          indices.push(baseIdx, baseIdx + 1, baseIdx + 2, baseIdx + 1, baseIdx + 3, baseIdx + 2);
+        }
+      }
+
+      // Part B: Dense overlapping sweeping DOWNWARD-DRAPING feathery spruce/fir boughs!
+      const tierCount = detail === 'hero' ? (isFir ? 15 : 16) : isFir ? 13 : 14;
+      const yStart = isFir ? 0.14 : 0.18;
+      const yEnd = 0.975;
 
       for (let t = 0; t < tierCount; t++) {
         const frac = t / (tierCount - 1);
         const y = yStart + frac * (yEnd - yStart);
 
-        // Graceful natural alpine conifer silhouette (fuller mid-skirt, gentle organic taper)
         const envelope = isFir
-          ? Math.pow(1.0 - frac * 0.91, 0.84) * (0.94 + Math.sin(frac * Math.PI) * 0.16)
-          : Math.pow(1.0 - frac * 0.95, 0.92) * (0.92 + Math.sin(frac * Math.PI) * 0.15);
+          ? Math.pow(1.0 - frac * 0.92, 0.82) * (0.94 + Math.sin(frac * Math.PI) * 0.14)
+          : Math.pow(1.0 - frac * 0.95, 0.88) * (0.92 + Math.sin(frac * Math.PI) * 0.15);
 
-        const whorlR = Math.max(0.025, maxCrownR * envelope * (0.9 + rng() * 0.22));
-        const boughsInWhorl = detail === 'hero' ? (frac < 0.78 ? 7 : 5) : (frac < 0.8 ? 6 : 4);
+        const whorlR = Math.max(0.048, maxCrownR * envelope * (0.88 + rng() * 0.24));
+        const boughsInWhorl = detail === 'hero' ? (frac < 0.78 ? 5 : 4) : frac < 0.74 ? 5 : 3;
         const azOffset = t * 2.39996 + rng() * 0.42;
 
         const cx = crookX * y * y;
         const cz = crookZ * y * y;
-        const innerShade = 0.78 + frac * 0.16;
-        const outerShade = 1.02 + frac * 0.14;
-        const swayBase = 0.2 + frac * 0.74;
+
+        // Deep rich dark evergreen interior -> warm sunlit outer spruce needle tips
+        const coreBrightness = 0.44 + frac * 0.16;
+        const innerCol: [number, number, number] = [
+          coreBrightness * 0.94,
+          coreBrightness * 1.05,
+          coreBrightness * 0.90,
+        ];
+        const tipBrightness = 1.02 + frac * 0.20;
+        const outerCol: [number, number, number] = [
+          tipBrightness * (1.04 + (rng() - 0.5) * 0.08),
+          tipBrightness * (1.06 + (rng() - 0.5) * 0.06),
+          tipBrightness * (0.92 + (rng() - 0.5) * 0.06),
+        ];
+        const swayBase = 0.24 + frac * 0.72;
 
         for (let b = 0; b < boughsInWhorl; b++) {
-          const az = azOffset + (b / boughsInWhorl) * Math.PI * 2 + (rng() - 0.5) * 0.22;
-          const bLen = whorlR * (0.86 + rng() * 0.26);
-          const bWidth = bLen * (isFir ? 0.5 : 0.46);
-          // Natural gentle evergreen drape (NOT harsh pointy downward spikes!)
-          const droop = bLen * (isFir ? 0.14 + rng() * 0.14 : 0.22 + rng() * 0.16);
-          const archUp = bLen * (isFir ? 0.16 : 0.12);
-          const phase = az * 1.7 + y * 4.5 + seed * 0.1;
+          const az = azOffset + (b / boughsInWhorl) * Math.PI * 2 + (rng() - 0.5) * 0.26;
+          const branchY = y + (rng() - 0.5) * 0.032;
+          const bLen = whorlR * (0.88 + rng() * 0.28);
+          const phase = az * 1.8 + y * 4.8 + seed * 0.1;
 
-          // Primary lush horizontal-drooping bough drape
-          addDroopingBough(
-            cx,
-            y + (rng() - 0.5) * 0.022,
-            cz,
-            az,
-            bLen,
-            bWidth,
-            droop,
-            archUp,
-            (rng() - 0.5) * 0.24,
-            swayBase,
+          // Sweeping downward-drooping spruce sprigs! (NEVER flat horizontal plates!)
+          const sprigLen = Math.max(0.082, bLen * (0.76 + rng() * 0.16));
+          const sprigHalfW = Math.max(0.044, sprigLen * (isFir ? 0.52 : 0.46));
+          // Strong graceful downward alpine conifer droop so boughs overlap vertically into a lush spire!
+          const droopAmt = bLen * (isFir ? 0.48 + rng() * 0.22 : 0.64 + rng() * 0.26);
+          const archUpAmt = bLen * (isFir ? 0.12 : 0.08);
+
+          const ca = Math.cos(az);
+          const sa = Math.sin(az);
+
+          // Sprig 1: Inner sweeping bough connecting core mantle to mid-crown
+          const innerStartR = bLen * 0.16;
+          const innerMid: [number, number, number] = [
+            (innerCol[0] + outerCol[0]) * 0.46,
+            (innerCol[1] + outerCol[1]) * 0.48,
+            (innerCol[2] + outerCol[2]) * 0.44,
+          ];
+          addNeedleSprigCard(
+            cx + ca * innerStartR,
+            branchY + 0.008,
+            cz + sa * innerStartR,
+            az + (rng() - 0.5) * 0.22,
+            sprigLen * 0.92,
+            sprigHalfW * 0.96,
+            droopAmt * 1.08,
+            archUpAmt * 0.5,
+            (rng() - 0.5) * 0.55,
+            swayBase * 0.72,
             phase,
-            innerShade,
-            outerShade
+            innerCol,
+            innerMid,
+            0.28, // outer-tilted drooping bough surface
+            0.22
           );
 
-          // Soft angled underside filler frond giving rich 3D conifer body from eye level
-          addDroopingBough(
-            cx + Math.cos(az) * bLen * 0.14,
-            y - 0.014,
-            cz + Math.sin(az) * bLen * 0.14,
-            az + 0.32,
-            bLen * 0.84,
-            bWidth * 0.92,
-            droop * 1.15,
-            archUp * 0.45,
-            0.36 + (rng() - 0.5) * 0.16,
-            swayBase * 0.9,
-            phase + 1.3,
-            innerShade * 0.94,
-            outerShade * 0.98,
-            0.12
+          // Sprig 2: Outer dramatic downward-sweeping feathery spruce bough reaching to jagged outer silhouette
+          const outerStartR = bLen * 0.42;
+          addNeedleSprigCard(
+            cx + ca * outerStartR,
+            branchY + archUpAmt * 0.35,
+            cz + sa * outerStartR,
+            az,
+            sprigLen * 1.06,
+            sprigHalfW * 1.02,
+            droopAmt * 1.15,
+            archUpAmt * 0.2,
+            (rng() - 0.5) * 0.48,
+            swayBase * 1.05,
+            phase + 0.6,
+            innerMid,
+            outerCol,
+            0.44 + frac * 0.14, // gently upward-facing outer slope -> catches pillowy snow WITHOUT flat saucer look!
+            0.72 + frac * 0.22
+          );
+
+          // Sprig 3: Crossed steeper-drooping side frond giving full 3D conical volume from eye level & summit view!
+          const midStartR = bLen * 0.30;
+          const isUpperSprig = (b + t) % 2 === 0;
+          const tiltedRoll = isUpperSprig ? 0.72 + rng() * 0.26 : -0.72 - rng() * 0.26;
+          addNeedleSprigCard(
+            cx + ca * midStartR,
+            branchY + (isUpperSprig ? 0.01 : -0.02),
+            cz + sa * midStartR,
+            az + (isUpperSprig ? 0.30 : -0.34) + (rng() - 0.5) * 0.18,
+            sprigLen * 0.96,
+            sprigHalfW * 0.96,
+            droopAmt * 1.22,
+            isUpperSprig ? archUpAmt * 0.5 : -archUpAmt * 0.15,
+            tiltedRoll,
+            swayBase * 0.92,
+            phase + 1.35,
+            [innerCol[0] * 1.1, innerCol[1] * 1.12, innerCol[2] * 1.08],
+            isUpperSprig ? outerCol : [outerCol[0] * 0.78, outerCol[1] * 0.84, outerCol[2] * 0.78],
+            isUpperSprig ? 0.32 : -0.22,
+            isUpperSprig ? 0.46 + frac * 0.22 : 0.06
           );
         }
       }
 
-      // Delicate lush leader crown spire at apex
+      // Lush feathery leader crown spire at apex
       for (let s = 0; s < 4; s++) {
-        const az = (s / 4) * Math.PI * 2;
-        addDroopingBough(
-          0,
-          0.985,
-          0,
+        const az = (s / 4) * Math.PI * 2 + rng() * 0.25;
+        const apexCol: [number, number, number] = [1.10, 1.16, 0.98];
+        addNeedleSprigCard(
+          crookX * 0.95,
+          0.945,
+          crookZ * 0.95,
           az,
-          0.052,
-          0.036,
-          -0.03,
-          0.012,
-          0.22,
-          1.08,
+          0.072,
+          0.042,
+          0.028, // drooping gently from apex spire
+          0.015,
+          0.35,
+          1.05,
           s * 1.5,
-          0.96,
-          1.16,
-          0.18
+          [0.74, 0.82, 0.70],
+          apexCol,
+          0.56,
+          0.85
         );
       }
     } else if (species === 'pine') {
-      // Iconic alpine Scots Pine: tall cinnamon-brown lower trunk crowned by multiple asymmetrical,
-      // airy sunlit pine-needle cloud tufts with blue sky filtering cleanly between limbs!
-      const crookX = (rng() - 0.5) * 0.055;
-      const crookZ = (rng() - 0.5) * 0.055;
+      // Iconic Alpine Scots Pine (Pinus sylvestris):
+      // Sculptural irregular 3D pine-needle fascicle tufts anchored directly along gnarled upper limbs,
+      // with crisp blue sky filtering gracefully between organic windswept highland pine clouds!
+      const crookX = (rng() - 0.5) * 0.068;
+      const crookZ = (rng() - 0.5) * 0.068;
 
-      // 6 distinct airy crown clusters (irregular sculpted highland pine silhouette, NEVER a solid mushroom!)
-      const tuftCount = detail === 'hero' ? 7 : 5;
-      const tufts: Array<{ ox: number; oy: number; oz: number; rad: number; azBase: number }> = [];
-      for (let k = 0; k < tuftCount; k++) {
-        const frac = k / Math.max(1, tuftCount - 1);
-        const oy = 0.56 + frac * 0.39 + (rng() - 0.5) * 0.05;
-        const radFromTrunk = k === tuftCount - 1 ? 0.02 : 0.055 + (1 - frac) * 0.085 + rng() * 0.045;
-        const az = k * 2.39996 + rng() * 0.55;
+      const clusterCount = detail === 'hero' ? 8 : 7;
+      const clusters: Array<{ ox: number; oy: number; oz: number; rad: number; azBase: number }> = [];
+      for (let k = 0; k < clusterCount; k++) {
+        const frac = k / (clusterCount - 1);
+        const oy = 0.52 + frac * 0.43 + (rng() - 0.5) * 0.04;
+        const radFromTrunk = k === clusterCount - 1 ? 0.018 : 0.052 + (1 - frac) * 0.088 + rng() * 0.042;
+        const az = k * 2.39996 + rng() * 0.50;
         const cx = crookX * oy * oy + Math.cos(az) * radFromTrunk;
         const cz = crookZ * oy * oy + Math.sin(az) * radFromTrunk;
-        const tuftRad = (k === tuftCount - 1 ? 0.13 : 0.16 + (1 - Math.abs(frac - 0.35)) * 0.085) * (0.88 + rng() * 0.26);
-        tufts.push({ ox: cx, oy, oz: cz, rad: tuftRad, azBase: az });
+        const tuftRad = (k === clusterCount - 1 ? 0.115 : 0.128 + (1 - Math.abs(frac - 0.34)) * 0.056) * (0.86 + rng() * 0.24);
+        clusters.push({ ox: cx, oy, oz: cz, rad: tuftRad, azBase: az });
       }
 
-      for (let ti = 0; ti < tufts.length; ti++) {
-        const tf = tufts[ti];
-        const sprays = detail === 'hero' ? 6 : 5;
-        for (let b = 0; b < sprays; b++) {
-          const az = tf.azBase + (b / sprays) * Math.PI * 2 + (rng() - 0.5) * 0.35;
-          const bLen = tf.rad * (0.78 + rng() * 0.38);
-          const bWidth = bLen * 0.44;
-          const droop = bLen * (0.08 + rng() * 0.16);
-          const archUp = bLen * (0.18 + rng() * 0.14);
-          const phase = az * 2.1 + tf.oy * 5.2 + ti;
+      for (let ci = 0; ci < clusters.length; ci++) {
+        const cl = clusters[ci];
+        const upperCrown = cl.oy > 0.74;
+        const coreCol: [number, number, number] = [0.50 + cl.oy * 0.14, 0.60 + cl.oy * 0.14, 0.43 + cl.oy * 0.10];
+        const sunCol: [number, number, number] = [
+          1.08 + cl.oy * 0.16 + (rng() - 0.5) * 0.08,
+          1.14 + cl.oy * 0.14 + (rng() - 0.5) * 0.06,
+          0.88 + cl.oy * 0.10,
+        ];
 
-          // Airy outward arching pine-needle spray
-          addDroopingBough(
-            tf.ox,
-            tf.oy + (rng() - 0.5) * 0.024,
-            tf.oz,
+        // 6 compact anchored criss-crossed pine-needle sprays per cluster (never detached floating balls!)
+        const sprays = 6;
+        for (let b = 0; b < sprays; b++) {
+          const az = cl.azBase + (b / sprays) * Math.PI * 2 + (rng() - 0.5) * 0.32;
+          const ca = Math.cos(az);
+          const sa = Math.sin(az);
+          const bLen = cl.rad * (0.84 + rng() * 0.34);
+          const bHalfW = bLen * 0.56;
+          const isUp = b === 0 || b === 3;
+
+          addNeedleSprigCard(
+            cl.ox,
+            cl.oy + (b % 2 === 0 ? 0.015 : -0.018),
+            cl.oz,
             az,
             bLen,
-            bWidth,
-            droop,
-            archUp,
-            (rng() - 0.5) * 0.22,
-            0.65 + tf.oy * 0.45,
-            phase,
-            0.82,
-            1.08
+            bHalfW,
+            isUp ? -0.022 : bLen * (0.28 + rng() * 0.18),
+            isUp ? bLen * 0.26 : bLen * 0.08,
+            isUp ? 0.68 + rng() * 0.22 : (b % 2 === 0 ? 0.32 : -0.52),
+            0.65 + cl.oy * 0.42,
+            az * 2.0 + cl.oy * 5.0 + ci,
+            coreCol,
+            isUp ? sunCol : [sunCol[0] * 0.90, sunCol[1] * 0.95, sunCol[2] * 0.88],
+            isUp ? 0.56 : -0.12,
+            isUp && upperCrown ? 0.68 : 0.12
           );
-          // Angled upper-needle tuft for sculpted 3D pine cloud volume
-          if (b % 2 === 0 || detail === 'hero') {
-            addDroopingBough(
-              tf.ox + Math.cos(az) * bLen * 0.25,
-              tf.oy + 0.02,
-              tf.oz + Math.sin(az) * bLen * 0.25,
-              az + 0.55,
-              bLen * 0.74,
-              bWidth * 0.82,
-              droop * 0.4,
-              archUp * 1.25,
-              0.42,
-              0.7 + tf.oy * 0.42,
-              phase + 1.7,
-              0.9,
-              1.14,
-              0.22
-            );
-          }
         }
       }
     }
@@ -944,83 +1429,13 @@ export class ForestSystem {
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.setAttribute('aSway', new THREE.Float32BufferAttribute(swayArr, 2));
-    geo.setIndex(indices);
-    geo.computeVertexNormals();
-    return geo;
-  }
-
-  /**
-   * Builds gnarled weathered bare side branches for Dead Snag and lower trunk branch stubs for Scots Pine.
-   */
-  private buildBranchStubsGeometry(species: TreeSpecies, seed: number): THREE.BufferGeometry {
-    const rng = createRng(seed + 991);
-    const positions: number[] = [];
-    const normals: number[] = [];
-    const uvs: number[] = [];
-    const colors: number[] = [];
-    const indices: number[] = [];
-
-    const branchCount = species === 'snag' ? 9 : 5;
-    const yMin = species === 'snag' ? 0.26 : 0.24;
-    const yMax = species === 'snag' ? 0.88 : 0.52;
-    const baseRad = species === 'snag' ? 0.14 : 0.22;
-
-    for (let i = 0; i < branchCount; i++) {
-      const t = i / Math.max(1, branchCount - 1);
-      const y = yMin + t * (yMax - yMin) + (rng() - 0.5) * 0.04;
-      const az = i * 2.39996 + rng() * 0.6;
-      const len = (species === 'snag' ? 0.16 : 0.1) * (0.65 + rng() * 0.7);
-      const tiltY = (rng() - 0.35) * 0.14;
-      const r0 = baseRad * (0.35 - t * 0.14);
-      const r1 = r0 * 0.32;
-
-      const ca = Math.cos(az);
-      const sa = Math.sin(az);
-      const px = -sa;
-      const pz = ca;
-
-      const x0 = ca * baseRad * (1.0 - t * 0.5);
-      const z0 = sa * baseRad * (1.0 - t * 0.5);
-      const x1 = x0 + ca * len;
-      const y1 = y + tiltY;
-      const z1 = z0 + sa * len;
-
-      const b = positions.length / 3;
-      // 2-sided tapered twig box (4 verts)
-      const pts = [
-        [x0 - px * r0, y - r0 * 0.5, z0 - pz * r0],
-        [x0 + px * r0, y + r0 * 0.5, z0 + pz * r0],
-        [x1 - px * r1, y1 - r1 * 0.5, z1 - pz * r1],
-        [x1 + px * r1, y1 + r1 * 0.5, z1 + pz * r1],
-        // Vertical thickness
-        [x0 - px * r0, y + r0 * 0.8, z0 - pz * r0],
-        [x0 + px * r0, y - r0 * 0.3, z0 + pz * r0],
-        [x1 - px * r1, y1 + r1 * 0.6, z1 - pz * r1],
-        [x1 + px * r1, y1 - r1 * 0.2, z1 + pz * r1],
-      ];
-      for (let k = 0; k < pts.length; k++) {
-        positions.push(pts[k][0], pts[k][1], pts[k][2]);
-        normals.push(k % 2 === 0 ? px : -px, 0.3, k % 2 === 0 ? pz : -pz);
-        uvs.push(k % 2, k < 4 ? 0 : 1);
-        const sh = 0.62 + (k >= 4 ? 0.1 : 0);
-        colors.push(sh, sh * 0.95, sh * 0.9);
-      }
-      indices.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
-      indices.push(b + 4, b + 6, b + 5, b + 5, b + 6, b + 7);
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setAttribute('aSnowCatch', new THREE.Float32BufferAttribute(snowCatchArr, 1));
     geo.setIndex(indices);
     geo.computeVertexNormals();
     return geo;
   }
 
   private buildSplinteredStumpGeometry(radius: number): { barkGeo: THREE.BufferGeometry; heartGeo: THREE.BufferGeometry } {
-    // Jagged splintered timber stump (~0.42m tall) with vertical split wood shards
     const stumpH = 0.44;
     const sides = 10;
     const positions: number[] = [];
@@ -1032,6 +1447,7 @@ export class ForestSystem {
     const heartPositions: number[] = [];
     const heartNormals: number[] = [];
     const heartUvs: number[] = [];
+    const heartColors: number[] = [];
     const heartIndices: number[] = [];
 
     for (let i = 0; i <= sides; i++) {
@@ -1052,7 +1468,6 @@ export class ForestSystem {
         const k = i * 2;
         indices.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
 
-        // Fresh splintered pale wood heartwood cap + vertical spikes
         const aNext = ((i + 1) / sides) * Math.PI * 2;
         const shardHNext = stumpH + ((i + 1) % 2 === 0 ? 0.14 : -0.04) * (0.6 + Math.sin((i + 1) * 2.7) * 0.4);
         const idx = heartPositions.length / 3;
@@ -1061,6 +1476,8 @@ export class ForestSystem {
         heartPositions.push(Math.cos(aNext) * rTop * 0.98, shardHNext, Math.sin(aNext) * rTop * 0.98);
         heartNormals.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
         heartUvs.push(0.5, 0.5, 0.5 + ca * 0.45, 0.5 + sa * 0.45, 0.5 + Math.cos(aNext) * 0.45, 0.5 + Math.sin(aNext) * 0.45);
+        // Pale warm freshly splintered pine heartwood
+        heartColors.push(1.05, 0.96, 0.84, 1.0, 0.91, 0.78, 0.96, 0.88, 0.75);
         heartIndices.push(idx, idx + 1, idx + 2);
       }
     }
@@ -1077,44 +1494,58 @@ export class ForestSystem {
     heartGeo.setAttribute('position', new THREE.Float32BufferAttribute(heartPositions, 3));
     heartGeo.setAttribute('normal', new THREE.Float32BufferAttribute(heartNormals, 3));
     heartGeo.setAttribute('uv', new THREE.Float32BufferAttribute(heartUvs, 2));
+    heartGeo.setAttribute('color', new THREE.Float32BufferAttribute(heartColors, 3));
     heartGeo.setIndex(heartIndices);
     heartGeo.computeVertexNormals();
 
     return { barkGeo, heartGeo };
   }
 
+  /**
+   * Builds spatially partitioned (4 valley quadrants x species + distant non-shadow-casting rim)
+   * instanced scenic forest with `frustumCulled = true` and computed bounding spheres!
+   */
   private buildInstancedForest(scenicTrees: TreeInstance[]): void {
-    // Group scenic trees by species + variant (0 or 1) for natural silhouette diversity with minimal draw calls
-    const buckets = new Map<string, TreeInstance[]>();
+    const buckets = new Map<string, { species: TreeSpecies; castShadow: boolean; trees: TreeInstance[] }>();
+
     for (const t of scenicTrees) {
-      const variant = hashStr(t.id) % 2;
-      const key = `${t.species}_${variant}`;
-      let arr = buckets.get(key);
-      if (!arr) {
-        arr = [];
-        buckets.set(key, arr);
+      const distFromValley = Math.hypot(t.x - 2, t.z + 4);
+      const isOuterRim = distFromValley >= 104;
+      let sector: string;
+      let castShadow: boolean;
+      if (t.species === 'snag') {
+        sector = 'SNAG';
+        castShadow = false;
+      } else if (isOuterRim) {
+        sector = t.x < 2 ? 'WRIM' : 'ERIM';
+        castShadow = false;
+      } else {
+        sector = `${t.x < 2 ? 'W' : 'E'}${t.z < -8 ? 'N' : 'S'}`;
+        castShadow = true;
       }
-      arr.push(t);
+      const key = `${sector}_${t.species}`;
+      let entry = buckets.get(key);
+      if (!entry) {
+        entry = { species: t.species, castShadow, trees: [] };
+        buckets.set(key, entry);
+      }
+      entry.trees.push(t);
     }
 
     const dummy = new THREE.Object3D();
 
-    for (const [key, groupTrees] of buckets.entries()) {
+    for (const [key, entry] of buckets.entries()) {
+      const groupTrees = entry.trees;
       if (groupTrees.length === 0) continue;
-      const [speciesStr, variantStr] = key.split('_');
-      const species = speciesStr as TreeSpecies;
-      const variant = Number(variantStr);
+      const species = entry.species;
       const seed = hashStr(key) + 4041;
 
-      const trunkGeo = this.buildTrunkGeometry(species, seed, 'scenic');
-      // Merge snag/pine bare side branches directly into trunk geometry for instancing!
-      if (species === 'snag' || species === 'pine') {
-        const stubGeo = this.buildBranchStubsGeometry(species, seed);
-        const merged = this.mergeGeometries([trunkGeo, stubGeo]);
-        trunkGeo.copy(merged);
-        merged.dispose();
-        stubGeo.dispose();
-      }
+      const trunkBase = this.buildTrunkGeometry(species, seed, 'scenic');
+      const branchBase = this.buildStructuralBranchesGeometry(species, seed);
+      const trunkGeo = this.mergeGeometries([trunkBase, branchBase]);
+      trunkBase.dispose();
+      branchBase.dispose();
+      ensureUv1(trunkGeo);
 
       const trunkMat =
         species === 'snag'
@@ -1124,32 +1555,30 @@ export class ForestSystem {
           : this.trunkMaterials.get('living')!;
 
       const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, groupTrees.length);
-      trunkMesh.castShadow = true;
+      trunkMesh.castShadow = entry.castShadow;
       trunkMesh.receiveShadow = true;
-      trunkMesh.frustumCulled = false;
+      trunkMesh.frustumCulled = true;
 
       let foliageMesh: THREE.InstancedMesh | null = null;
       if (species !== 'snag') {
         const canopyGeo = this.buildCanopyGeometry(species, seed + 77, 'scenic')!;
-        const canopyMat = this.foliageMaterials.get(species)!;
+        const canopyMat = this.scenicFoliageMaterials.get(species)!;
         foliageMesh = new THREE.InstancedMesh(canopyGeo, canopyMat, groupTrees.length);
-        foliageMesh.castShadow = true;
+        foliageMesh.castShadow = entry.castShadow;
         foliageMesh.receiveShadow = true;
-        foliageMesh.customDepthMaterial = this.depthMaterials.get(species);
-        foliageMesh.frustumCulled = false;
+        foliageMesh.customDepthMaterial = this.scenicDepthMaterials.get(species);
+        foliageMesh.frustumCulled = true;
       }
 
       const matrices: THREE.Matrix4[] = [];
+      const canopyMatrices: (THREE.Matrix4 | null)[] = [];
       const treeIds: string[] = [];
 
       for (let i = 0; i < groupTrees.length; i++) {
         const t = groupTrees[i];
         dummy.position.set(t.x, t.y, t.z);
         dummy.rotation.set(0, t.rotationY, 0);
-        // Trunk scaled horizontally by trunkRadius, vertically by treeHeight;
-        // Canopy normalized in XZ around crownRadius proportional to treeHeight
-        const trunkR = t.radius;
-        dummy.scale.set(trunkR, t.height, trunkR);
+        dummy.scale.set(t.radius, t.height, t.radius);
         dummy.updateMatrix();
         const trunkMat4 = dummy.matrix.clone();
         matrices.push(trunkMat4);
@@ -1157,30 +1586,254 @@ export class ForestSystem {
         trunkMesh.setMatrixAt(i, trunkMat4);
 
         if (foliageMesh) {
-          const crownScale = t.height * (t.species === 'pine' ? 1.05 : t.species === 'fir' ? 1.02 : 0.96);
+          // Lush, natural alpine conifer crown proportional to height (full feathery spruces & sculpted pines!)
+          const crownScale = t.height * (t.species === 'pine' ? 1.04 : t.species === 'fir' ? 1.04 : 1.00);
           dummy.position.set(t.x, t.y, t.z);
           dummy.rotation.set(0, t.rotationY, 0);
           dummy.scale.set(crownScale, t.height, crownScale);
           dummy.updateMatrix();
-          foliageMesh.setMatrixAt(i, dummy.matrix);
+          const canMat4 = dummy.matrix.clone();
+          canopyMatrices.push(canMat4);
+          foliageMesh.setMatrixAt(i, canMat4);
+        } else {
+          canopyMatrices.push(null);
         }
       }
 
       trunkMesh.instanceMatrix.needsUpdate = true;
-      if (foliageMesh) foliageMesh.instanceMatrix.needsUpdate = true;
+      trunkMesh.computeBoundingSphere();
+      if (foliageMesh) {
+        foliageMesh.instanceMatrix.needsUpdate = true;
+        foliageMesh.computeBoundingSphere();
+      }
 
       this.group.add(trunkMesh);
       if (foliageMesh) this.group.add(foliageMesh);
 
-      this.instancedBatches.push({
+      this.scenicBatches.push({
         species,
-        variant,
+        sectorKey: key,
         trunkMesh,
         foliageMesh,
         treeIds,
         matrices,
+        canopyMatrices,
+        castShadow: entry.castShadow,
       });
     }
+  }
+
+  /**
+   * Builds shared-material instanced hero conifer pools with a single `aShudder` InstancedBufferAttribute
+   * per species (replaces 26+ cloned materials & ~175 Draw Calls with 7 Draw Calls!).
+   */
+  private buildInstancedHeroForest(heroTrees: TreeInstance[]): void {
+    // Pre-build unified hero stump pool & hero contact shadow pool (1 Draw Call each!)
+    const { barkGeo, heartGeo } = this.buildSplinteredStumpGeometry(0.30);
+    const stumpMerged = this.mergeGeometries([barkGeo, heartGeo]);
+    barkGeo.dispose();
+    heartGeo.dispose();
+    ensureUv1(stumpMerged);
+
+    this.heroStumpMesh = new THREE.InstancedMesh(stumpMerged, this.heroStumpMaterial!, this.heroStumpCapacity);
+    this.heroStumpMesh.castShadow = false;
+    this.heroStumpMesh.receiveShadow = true;
+    this.heroStumpMesh.frustumCulled = false;
+    for (let i = 0; i < this.heroStumpCapacity; i++) {
+      this.heroStumpMesh.setMatrixAt(i, ZERO_MATRIX);
+    }
+    this.heroStumpMesh.instanceMatrix.needsUpdate = true;
+    this.group.add(this.heroStumpMesh);
+
+    const shadowGeo = new THREE.PlaneGeometry(1, 1);
+    shadowGeo.rotateX(-Math.PI / 2);
+    const shadowMat = new THREE.MeshBasicMaterial({
+      map: this.sharedContactShadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.56,
+    });
+    this.ownedMaterials.push(shadowMat);
+    this.heroShadowDiscMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, this.heroShadowCapacity);
+    this.heroShadowDiscMesh.castShadow = false;
+    this.heroShadowDiscMesh.receiveShadow = false;
+    this.heroShadowDiscMesh.frustumCulled = false;
+    for (let i = 0; i < this.heroShadowCapacity; i++) {
+      this.heroShadowDiscMesh.setMatrixAt(i, ZERO_MATRIX);
+    }
+    this.heroShadowDiscMesh.instanceMatrix.needsUpdate = true;
+    this.group.add(this.heroShadowDiscMesh);
+
+    // Group hero trees by species (spruce, pine, fir)
+    const bySpecies: Record<LiveConiferSpecies, TreeInstance[]> = { spruce: [], pine: [], fir: [] };
+    for (const t of heroTrees) {
+      if (t.species === 'spruce' || t.species === 'pine' || t.species === 'fir') {
+        bySpecies[t.species].push(t);
+      }
+    }
+
+    const dummy = new THREE.Object3D();
+    const shadowDummy = new THREE.Object3D();
+
+    const speciesList: LiveConiferSpecies[] = ['spruce', 'pine', 'fir'];
+    for (let si = 0; si < speciesList.length; si++) {
+      const species = speciesList[si];
+      const list = bySpecies[species];
+      if (list.length === 0) continue;
+
+      const capacity = list.length + 6; // +6 spare slots if scenic trees are dynamically chopped!
+      const seed = 8123 + si * 997 + hashStr(species);
+
+      const trunkBase = this.buildTrunkGeometry(species, seed, 'hero');
+      const branchBase = this.buildStructuralBranchesGeometry(species, seed + 500);
+      const trunkGeo = this.mergeGeometries([trunkBase, branchBase]);
+      trunkBase.dispose();
+      branchBase.dispose();
+      ensureUv1(trunkGeo);
+
+      const canopyGeo = this.buildCanopyGeometry(species, seed + 77, 'hero')!;
+      const aShudderArr = new Float32Array(capacity);
+      const aShudderAttr = new THREE.InstancedBufferAttribute(aShudderArr, 1);
+      aShudderAttr.setUsage(THREE.DynamicDrawUsage);
+      canopyGeo.setAttribute('aShudder', aShudderAttr);
+
+      const trunkMat = species === 'pine' ? this.trunkMaterials.get('pine')! : this.trunkMaterials.get('living')!;
+      const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, capacity);
+      trunkMesh.castShadow = true;
+      trunkMesh.receiveShadow = true;
+      trunkMesh.frustumCulled = true;
+
+      const foliageMesh = new THREE.InstancedMesh(canopyGeo, this.heroFoliageMaterials.get(species)!, capacity);
+      foliageMesh.castShadow = true;
+      foliageMesh.receiveShadow = true;
+      foliageMesh.customDepthMaterial = this.heroDepthMaterials.get(species);
+      foliageMesh.frustumCulled = true;
+
+      for (let i = 0; i < capacity; i++) {
+        trunkMesh.setMatrixAt(i, ZERO_MATRIX);
+        foliageMesh.setMatrixAt(i, ZERO_MATRIX);
+      }
+
+      const batch: HeroSpeciesBatch = {
+        species,
+        trunkMesh,
+        foliageMesh,
+        aShudderAttr,
+        capacity,
+        usedSlots: 0,
+        slotToTreeId: new Array(capacity).fill(null),
+        treeIdToSlot: new Map<string, number>(),
+        standingTrunkMatrices: new Array(capacity).fill(null),
+        standingCanopyMatrices: new Array(capacity).fill(null),
+      };
+
+      for (const tree of list) {
+        this.registerHeroTreeInBatch(batch, tree, dummy, shadowDummy);
+      }
+
+      trunkMesh.instanceMatrix.needsUpdate = true;
+      foliageMesh.instanceMatrix.needsUpdate = true;
+      trunkMesh.computeBoundingSphere();
+      foliageMesh.computeBoundingSphere();
+
+      this.group.add(trunkMesh, foliageMesh);
+      this.heroBatches.set(species, batch);
+    }
+  }
+
+  private registerHeroTreeInBatch(
+    batch: HeroSpeciesBatch,
+    tree: TreeInstance,
+    dummy: THREE.Object3D,
+    shadowDummy: THREE.Object3D,
+    isDynamicPromotion = false
+  ): HeroTreeState {
+    const slot = batch.usedSlots++;
+    batch.slotToTreeId[slot] = tree.id;
+    batch.treeIdToSlot.set(tree.id, slot);
+
+    const baseTrunkScale = new THREE.Vector3(tree.radius, tree.height, tree.radius);
+    const crownScale = tree.height * (tree.species === 'pine' ? 1.04 : tree.species === 'fir' ? 1.04 : 1.00);
+    const baseCanopyScale = new THREE.Vector3(crownScale, tree.height, crownScale);
+
+    dummy.position.set(tree.x, tree.y, tree.z);
+    dummy.rotation.set(0, tree.rotationY, 0);
+    dummy.scale.copy(baseTrunkScale);
+    dummy.updateMatrix();
+    const trunkM = dummy.matrix.clone();
+    batch.standingTrunkMatrices[slot] = trunkM;
+    batch.trunkMesh.setMatrixAt(slot, trunkM);
+
+    dummy.scale.copy(baseCanopyScale);
+    dummy.updateMatrix();
+    const canopyM = dummy.matrix.clone();
+    batch.standingCanopyMatrices[slot] = canopyM;
+    batch.foliageMesh.setMatrixAt(slot, canopyM);
+
+    const stumpSlot = this.heroStumpUsed++;
+    const shadowSlot = this.heroShadowUsed++;
+    const shadowScale = Math.max(1.4, tree.radius * 5.6);
+    if (this.heroShadowDiscMesh && shadowSlot < this.heroShadowCapacity) {
+      shadowDummy.position.set(tree.x, tree.y + 0.06, tree.z);
+      shadowDummy.rotation.set(0, 0, 0);
+      shadowDummy.scale.set(shadowScale, 1, shadowScale);
+      shadowDummy.updateMatrix();
+      this.heroShadowDiscMesh.setMatrixAt(shadowSlot, shadowDummy.matrix);
+    }
+
+    const state: HeroTreeState = {
+      id: tree.id,
+      instance: tree,
+      species: batch.species,
+      slot,
+      stumpSlot,
+      shadowSlot,
+      shudderTimer: 0,
+      shudderDirX: 1,
+      shudderDirZ: 0,
+      lastHealthSeen: tree.health,
+      baseY: tree.y,
+      slopeLift: 0,
+      fallYaw: tree.rotationY,
+      baseTrunkScale,
+      baseCanopyScale,
+      shadowScale,
+      isDynamicPromotion,
+    };
+    this.heroTreeStates.set(tree.id, state);
+    return state;
+  }
+
+  /**
+   * Subtle GPU drifting alpine snowflake flurries around Frostspire Summit (y > 22m, 1 Draw Call).
+   */
+  private buildSummitSnowflakes(): void {
+    const count = 420;
+    const positions = new Float32Array(count * 3);
+    const seeds = new Float32Array(count);
+    const rng = createRng(770419);
+
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (rng() - 0.5) * 28;
+      positions[i * 3 + 1] = (rng() - 0.5) * 12;
+      positions[i * 3 + 2] = (rng() - 0.5) * 28;
+      seeds[i] = rng();
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1e6);
+
+    this.summitSnowMat = createAlpineSnowflakeMaterial(this.uniforms);
+    this.ownedMaterials.push(this.summitSnowMat);
+
+    this.summitSnowPoints = new THREE.Points(geo, this.summitSnowMat);
+    this.summitSnowPoints.name = 'FrostspireSnowflakes';
+    this.summitSnowPoints.frustumCulled = false;
+    this.summitSnowPoints.castShadow = false;
+    this.summitSnowPoints.visible = false;
+    this.group.add(this.summitSnowPoints);
   }
 
   private mergeGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
@@ -1193,6 +1846,7 @@ export class ForestSystem {
     const pos = new Float32Array(totalVerts * 3);
     const norm = new Float32Array(totalVerts * 3);
     const uv = new Float32Array(totalVerts * 2);
+    const uv1 = new Float32Array(totalVerts * 2);
     const col = new Float32Array(totalVerts * 3);
     const idx = new Uint32Array(totalIdx);
 
@@ -1202,11 +1856,14 @@ export class ForestSystem {
       const p = g.attributes.position;
       const n = g.attributes.normal;
       const u = g.attributes.uv;
+      const u1 = g.attributes.uv1;
       const c = g.attributes.color;
       const count = p.count;
       pos.set(p.array as Float32Array, vOff * 3);
       if (n) norm.set(n.array as Float32Array, vOff * 3);
       if (u) uv.set(u.array as Float32Array, vOff * 2);
+      if (u1) uv1.set(u1.array as Float32Array, vOff * 2);
+      else if (u) uv1.set(u.array as Float32Array, vOff * 2);
       if (c) col.set(c.array as Float32Array, vOff * 3);
       else col.fill(1, vOff * 3, (vOff + count) * 3);
 
@@ -1223,116 +1880,15 @@ export class ForestSystem {
     out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     out.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
     out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    out.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
     out.setAttribute('color', new THREE.BufferAttribute(col, 3));
     out.setIndex(new THREE.BufferAttribute(idx, 1));
     return out;
   }
 
-  private createHeroTreeVisual(tree: TreeInstance): void {
-    const idx = this.heroTreeCounter++;
-    const seed = hashStr(tree.id) + 8123;
-
-    const pivot = new THREE.Group();
-    pivot.position.set(tree.x, tree.y, tree.z);
-    pivot.rotation.y = tree.rotationY;
-
-    const body = new THREE.Group();
-
-    // Higher-detail sculpted trunk + gnarled pine branch stubs
-    const trunkGeo = this.buildTrunkGeometry(tree.species, seed, 'hero');
-    const trunkMat =
-      tree.species === 'pine'
-        ? this.trunkMaterials.get('pine')!
-        : this.trunkMaterials.get('living')!;
-    const trunkMesh = new THREE.Mesh(trunkGeo, trunkMat);
-    trunkMesh.scale.set(tree.radius, tree.height, tree.radius);
-    trunkMesh.castShadow = true;
-    trunkMesh.receiveShadow = true;
-    body.add(trunkMesh);
-
-    if (tree.species === 'pine') {
-      const stubGeo = this.buildBranchStubsGeometry('pine', seed);
-      const stubMesh = new THREE.Mesh(stubGeo, trunkMat);
-      stubMesh.scale.set(tree.radius * 1.4, tree.height, tree.radius * 1.4);
-      stubMesh.castShadow = true;
-      body.add(stubMesh);
-    }
-
-    // Dedicated shudder uniform so this individual hero tree shakes realistically on axe blows
-    const shudderUniform = { value: 0 };
-    if (tree.species !== 'snag') {
-      const canopyGeo = this.buildCanopyGeometry(tree.species, seed + 55, 'hero')!;
-      const baseCanopyMat = this.foliageMaterials.get(tree.species)!;
-      const canopyMat = baseCanopyMat.clone();
-      patchConiferFoliageMaterial(canopyMat, this.uniforms, {
-        shudderUniform,
-        swayMultiplier: tree.species === 'pine' ? 1.15 : 1.0,
-        tintStrength: 0.12,
-      });
-      const canopyMesh = new THREE.Mesh(canopyGeo, canopyMat);
-      const crownScale = tree.height * (tree.species === 'pine' ? 1.06 : tree.species === 'fir' ? 1.04 : 0.98);
-      canopyMesh.scale.set(crownScale, tree.height, crownScale);
-      canopyMesh.castShadow = true;
-      canopyMesh.receiveShadow = true;
-      canopyMesh.customDepthMaterial = this.depthMaterials.get(tree.species);
-      body.add(canopyMesh);
-    }
-
-    pivot.add(body);
-
-    // Splintered stump (hidden until tree begins felling)
-    const stump = new THREE.Group();
-    const { barkGeo, heartGeo } = this.buildSplinteredStumpGeometry(tree.radius);
-    const stumpBark = new THREE.Mesh(barkGeo, this.stumpBarkMaterial!);
-    const stumpHeart = new THREE.Mesh(heartGeo, this.stumpHeartwoodMaterial!);
-    stumpBark.castShadow = true;
-    stumpBark.receiveShadow = true;
-    stumpHeart.receiveShadow = true;
-    // Subtle moss ring around severed stump roots
-    const mossRim = new THREE.Mesh(
-      new THREE.RingGeometry(tree.radius * 1.05, tree.radius * 1.85, 12),
-      this.stumpMossMaterial!
-    );
-    mossRim.rotation.x = -Math.PI / 2;
-    mossRim.position.y = 0.03;
-    stump.add(stumpBark, stumpHeart, mossRim);
-    stump.visible = false;
-
-    // Grounded contact shadow disc under trunk roots
-    const shadowDisc = new THREE.Mesh(
-      new THREE.PlaneGeometry(tree.radius * 6.5, tree.radius * 6.5),
-      new THREE.MeshBasicMaterial({
-        map: this.sharedContactShadowTex,
-        transparent: true,
-        depthWrite: false,
-        opacity: 0.65,
-      })
-    );
-    shadowDisc.rotation.x = -Math.PI / 2;
-    shadowDisc.position.set(tree.x, tree.y + 0.08, tree.z);
-
-    this.group.add(pivot, stump, shadowDisc);
-
-    this.heroVisuals.set(tree.id, {
-      id: tree.id,
-      instance: tree,
-      pivot,
-      body,
-      stump,
-      shadowDisc,
-      shudderUniform,
-      shudderTimer: 0,
-      shudderDirX: 1,
-      shudderDirZ: 0,
-      lastHealthSeen: tree.health,
-      baseY: tree.y,
-      slopeLift: 0,
-    });
-  }
-
   /**
    * Handles axe hit on a tree.
-   * Triggers shudder on non-fatal hits, and initiates a 2.6s parabolic timber-felling arc when felled.
+   * Triggers shudder via `aShudder` on shared hero pool, and initiates a 2.6s parabolic fall when felled.
    */
   public chopTree(id: string, hitDirX: number, hitDirZ: number): { felled: boolean; fallPos?: Vec3 } {
     const tree = this.trees.find((t) => t.id === id);
@@ -1344,11 +1900,28 @@ export class ForestSystem {
     const dirX = len > 1e-4 ? hitDirX / len : 1;
     const dirZ = len > 1e-4 ? hitDirZ / len : 0;
 
-    // Support BOTH caller conventions without double-decrementing:
-    // 1) Caller did NOT decrement tree.health yet -> we decrement by 1 here.
-    // 2) Caller ALREADY decremented tree.health right before calling chopTree -> honor their value.
-    const visual = this.heroVisuals.get(id);
-    if (visual) {
+    let visual = this.heroTreeStates.get(id);
+
+    // Ensure tree has a live hero pool slot (dynamically promote scenic tree if chopped directly!)
+    if (!visual) {
+      tree.health = Math.max(0, tree.health - 1);
+      if (tree.species !== 'snag') {
+        const heroSpecies: LiveConiferSpecies = tree.species;
+        const batch = this.heroBatches.get(heroSpecies);
+        if (batch && batch.usedSlots < batch.capacity) {
+          const dummy = new THREE.Object3D();
+          const shadowDummy = new THREE.Object3D();
+          tree.isChoppable = true;
+          visual = this.registerHeroTreeInBatch(batch, tree, dummy, shadowDummy, true);
+          batch.trunkMesh.instanceMatrix.needsUpdate = true;
+          batch.foliageMesh.instanceMatrix.needsUpdate = true;
+          batch.trunkMesh.computeBoundingSphere();
+          batch.foliageMesh.computeBoundingSphere();
+          if (this.heroShadowDiscMesh) this.heroShadowDiscMesh.instanceMatrix.needsUpdate = true;
+        }
+      }
+      this.hideInstancedTreeById(id);
+    } else {
       if (tree.health >= visual.lastHealthSeen) {
         tree.health = Math.max(0, tree.health - 1);
       }
@@ -1356,9 +1929,6 @@ export class ForestSystem {
       visual.shudderTimer = 0.55;
       visual.shudderDirX = dirX;
       visual.shudderDirZ = dirZ;
-    } else {
-      // Instanced scenic tree fallback if chopped directly
-      tree.health = Math.max(0, tree.health - 1);
     }
 
     if (tree.health > 0) {
@@ -1371,7 +1941,6 @@ export class ForestSystem {
     tree.fallDirX = dirX;
     tree.fallDirZ = dirZ;
 
-    // Compute target fall landing point along parabolic trajectory
     const fallDist = tree.height * 0.48;
     let fx = tree.x + dirX * fallDist;
     let fz = tree.z + dirZ * fallDist;
@@ -1381,25 +1950,29 @@ export class ForestSystem {
     }
     const fy = this.terrain ? this.terrain.getHeight(fx, fz) : tree.y;
 
-    // Ensure hero visual exists (dynamically convert instanced tree into choppable visual if needed)
-    if (!visual) {
-      tree.isChoppable = true;
-      this.createHeroTreeVisual(tree);
-      this.hideInstancedTreeById(id);
-    }
+    if (visual) {
+      visual.fallYaw = Math.atan2(dirX, dirZ);
 
-    const activeVisual = this.heroVisuals.get(id);
-    if (activeVisual) {
-      // Rotate fallPivot so local +Z aligns with (dirX, dirZ)
-      activeVisual.pivot.rotation.y = Math.atan2(dirX, dirZ);
-      activeVisual.stump.position.set(tree.x, tree.y, tree.z);
-      activeVisual.stump.visible = true;
+      // Reveal splintered stump at base
+      if (this.heroStumpMesh && visual.stumpSlot < this.heroStumpCapacity) {
+        const stumpDummy = new THREE.Object3D();
+        stumpDummy.position.set(tree.x, tree.y, tree.z);
+        stumpDummy.rotation.set(0, tree.rotationY, 0);
+        stumpDummy.scale.setScalar(Math.max(0.75, tree.scale));
+        stumpDummy.updateMatrix();
+        this.heroStumpMesh.setMatrixAt(visual.stumpSlot, stumpDummy.matrix);
+        this.heroStumpMesh.instanceMatrix.needsUpdate = true;
+      }
+      // Hide ground contact shadow disc once falling
+      if (this.heroShadowDiscMesh && visual.shadowSlot < this.heroShadowCapacity) {
+        this.heroShadowDiscMesh.setMatrixAt(visual.shadowSlot, ZERO_MATRIX);
+        this.heroShadowDiscMesh.instanceMatrix.needsUpdate = true;
+      }
 
-      // Sample terrain slope along fall direction so trunk rests flush on hills
       const aheadX = tree.x + dirX * Math.min(3.5, tree.height * 0.32);
       const aheadZ = tree.z + dirZ * Math.min(3.5, tree.height * 0.32);
       const aheadY = this.terrain ? this.terrain.getHeight(aheadX, aheadZ) : tree.y;
-      activeVisual.slopeLift = Math.max(0, aheadY - tree.y);
+      visual.slopeLift = Math.max(0, aheadY - tree.y);
     }
 
     return {
@@ -1409,22 +1982,47 @@ export class ForestSystem {
   }
 
   private hideInstancedTreeById(id: string): void {
-    const zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
-    for (const batch of this.instancedBatches) {
+    for (const batch of this.scenicBatches) {
       const idx = batch.treeIds.indexOf(id);
       if (idx !== -1) {
-        batch.trunkMesh.setMatrixAt(idx, zeroMat);
+        batch.trunkMesh.setMatrixAt(idx, ZERO_MATRIX);
         batch.trunkMesh.instanceMatrix.needsUpdate = true;
         if (batch.foliageMesh) {
-          batch.foliageMesh.setMatrixAt(idx, zeroMat);
+          batch.foliageMesh.setMatrixAt(idx, ZERO_MATRIX);
           batch.foliageMesh.instanceMatrix.needsUpdate = true;
         }
       }
     }
   }
 
-  public update(dt: number, elapsed: number, atmo: AtmosphereState): void {
-    // Update shared wind, sunlight, wetness & alpine snowline shader uniforms
+  private resolvePlayerPosition(explicit?: Vec3): THREE.Vector3 | null {
+    if (explicit) {
+      this.uniforms.uPlayerPos.value.set(explicit.x, explicit.y, explicit.z);
+      return this.uniforms.uPlayerPos.value;
+    }
+    if (!this.cachedCamera && this.group.parent) {
+      for (const child of this.group.parent.children) {
+        if (child instanceof THREE.PerspectiveCamera) {
+          this.cachedCamera = child;
+          break;
+        }
+      }
+    }
+    if (this.cachedCamera) {
+      this.cachedCamera.getWorldPosition(this.uniforms.uPlayerPos.value);
+      return this.uniforms.uPlayerPos.value;
+    }
+    return this.uniforms.uPlayerPos.value;
+  }
+
+  public update(dt: number, elapsed: number, atmo: AtmosphereState, playerPos?: Vec3): void {
+    // Compute smooth physical night factor (0 = bright daylight, 1 = deep starry night)
+    const nightFactor = atmo.isNight
+      ? 1.0
+      : atmo.sunElevation < 0.12
+      ? Math.max(0, Math.min(1, 1.0 - Math.max(0, atmo.sunElevation) / 0.12))
+      : 0.0;
+
     this.uniforms.uTime.value = elapsed;
     this.uniforms.uWindSpeed.value = atmo.windSpeed;
     this.uniforms.uWindDir.value.set(atmo.windDirX, atmo.windDirZ);
@@ -1434,29 +2032,41 @@ export class ForestSystem {
     this.uniforms.uSunColor.value.setRGB(atmo.sunColor[0], atmo.sunColor[1], atmo.sunColor[2]);
     this.uniforms.uSunIntensity.value = atmo.sunIntensity;
     this.uniforms.uWetness.value = atmo.wetness;
-    this.uniforms.uSnowLineY.value = 22.0 + (atmo.isNight ? -1.5 : 0);
+    this.uniforms.uSnowLineY.value = atmo.isNight ? 21.5 : 22.8;
     this.uniforms.uSnowAmount.value =
-      atmo.weather === 'storm' || atmo.rainIntensity > 0.7 ? 0.8 : atmo.isNight ? 0.6 : 0.45;
+      atmo.weather === 'storm' || atmo.rainIntensity > 0.7 ? 0.8 : atmo.isNight ? 0.62 : 0.48;
+    this.uniforms.uNightFactor.value = nightFactor;
 
-    // Update each hero choppable tree (axe hit shudders + 2.6s parabolic timber-felling arc)
-    for (const visual of this.heroVisuals.values()) {
+    const pPos = this.resolvePlayerPosition(playerPos);
+    if (this.summitSnowPoints && pPos) {
+      this.summitSnowPoints.visible = pPos.y > this.uniforms.uSnowLineY.value - 2.2;
+    }
+
+    // Update hero choppable trees (shudders via aShudder InstancedBufferAttribute + 2.6s parabolic timber fall)
+    const dummy = new THREE.Object3D();
+    const shudderDirtyBatches = new Set<HeroSpeciesBatch>();
+    const matrixDirtyBatches = new Set<HeroSpeciesBatch>();
+
+    for (const visual of this.heroTreeStates.values()) {
       const tree = visual.instance;
+      const batch = this.heroBatches.get(visual.species);
+      if (!batch) continue;
 
-      // Detect external health drops (e.g. if SurvivalSystem decremented health directly)
       if (tree.state === 'standing' && tree.health < visual.lastHealthSeen) {
         visual.lastHealthSeen = tree.health;
         visual.shudderTimer = 0.55;
       }
 
-      // Decay axe-hit shudder vibration
       if (visual.shudderTimer > 0) {
         visual.shudderTimer = Math.max(0, visual.shudderTimer - dt * 1.85);
-        visual.shudderUniform.value = visual.shudderTimer * visual.shudderTimer;
-      } else if (visual.shudderUniform.value !== 0) {
-        visual.shudderUniform.value = 0;
+        const val = visual.shudderTimer * visual.shudderTimer;
+        batch.aShudderAttr.setX(visual.slot, val);
+        shudderDirtyBatches.add(batch);
+      } else if (batch.aShudderAttr.getX(visual.slot) !== 0) {
+        batch.aShudderAttr.setX(visual.slot, 0);
+        shudderDirtyBatches.add(batch);
       }
 
-      // Realistic 2.6s parabolic timber-felling arc
       if (tree.state === 'falling') {
         tree.fallProgress = Math.min(1, tree.fallProgress + dt / 2.6);
         const t = tree.fallProgress;
@@ -1464,44 +2074,66 @@ export class ForestSystem {
         let angle: number;
         let lateralSway = 0;
         if (t < 0.16) {
-          // Phase 1: wood fibers creaking & initial lean
           const p = t / 0.16;
           angle = p * p * 0.13 + Math.sin(p * Math.PI * 3) * 0.015 * (1 - p);
         } else if (t < 0.92) {
-          // Phase 2: accelerating parabolic gravity fall (cubic-quadratic timber drop)
           const p = (t - 0.16) / 0.76;
           angle = 0.13 + Math.pow(p, 2.15) * 1.38;
           lateralSway = Math.sin(p * Math.PI) * 0.045;
         } else {
-          // Phase 3: ground thud & subtle settle bounce
           const p = (t - 0.92) / 0.08;
           const bounce = Math.sin(p * Math.PI) * (1 - p) * 0.065;
           angle = 1.51 + Math.sin(p * Math.PI * 0.5) * 0.05 - bounce;
         }
 
         tree.fallAngle = angle;
-        visual.body.rotation.x = angle;
-        visual.body.rotation.z = lateralSway;
+        const liftY = visual.slopeLift > 0.01 ? Math.sin(angle) * visual.slopeLift * 0.45 : 0;
 
-        // Subtle realistic root pivot lift when falling uphill
-        if (visual.slopeLift > 0.01) {
-          visual.body.position.y = Math.sin(angle) * visual.slopeLift * 0.45;
-        }
+        // Compose exact parabolic fall matrix around tree base aligned with fallYaw
+        dummy.position.set(tree.x, visual.baseY, tree.z);
+        dummy.rotation.set(0, visual.fallYaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+
+        const fallTransform = new THREE.Matrix4();
+        const liftMat = new THREE.Matrix4().makeTranslation(0, liftY, 0);
+        const rotMat = new THREE.Matrix4().makeRotationX(angle);
+        const swayMat = new THREE.Matrix4().makeRotationZ(lateralSway);
+        fallTransform.multiply(dummy.matrix).multiply(liftMat).multiply(rotMat).multiply(swayMat);
+
+        const scaleT = new THREE.Matrix4().makeScale(
+          visual.baseTrunkScale.x,
+          visual.baseTrunkScale.y,
+          visual.baseTrunkScale.z
+        );
+        batch.trunkMesh.setMatrixAt(visual.slot, new THREE.Matrix4().multiplyMatrices(fallTransform, scaleT));
+
+        const scaleC = new THREE.Matrix4().makeScale(
+          visual.baseCanopyScale.x,
+          visual.baseCanopyScale.y,
+          visual.baseCanopyScale.z
+        );
+        batch.foliageMesh.setMatrixAt(visual.slot, new THREE.Matrix4().multiplyMatrices(fallTransform, scaleC));
+        matrixDirtyBatches.add(batch);
 
         if (t >= 1.0) {
           tree.state = 'felled';
           tree.fallProgress = 1.0;
           tree.fallAngle = 1.56;
-          visual.body.rotation.x = 1.56;
-          visual.body.rotation.z = 0;
-          visual.shudderUniform.value = 0;
+          batch.aShudderAttr.setX(visual.slot, 0);
+          shudderDirtyBatches.add(batch);
         }
       }
+    }
+
+    for (const b of shudderDirtyBatches) b.aShudderAttr.needsUpdate = true;
+    for (const b of matrixDirtyBatches) {
+      b.trunkMesh.instanceMatrix.needsUpdate = true;
+      b.foliageMesh.instanceMatrix.needsUpdate = true;
     }
   }
 
   public reset(): void {
-    // Restore all trees to pristine standing state & restore any hidden instanced trees
     for (let i = 0; i < this.trees.length; i++) {
       const snap = this.initialTreeSnapshots[i];
       if (snap) {
@@ -1514,18 +2146,44 @@ export class ForestSystem {
       }
     }
 
-    // Restore instanced matrices
-    for (const batch of this.instancedBatches) {
+    // Restore scenic instanced forest matrices
+    for (const batch of this.scenicBatches) {
       for (let i = 0; i < batch.matrices.length; i++) {
         batch.trunkMesh.setMatrixAt(i, batch.matrices[i]);
-        if (batch.foliageMesh) batch.foliageMesh.setMatrixAt(i, batch.matrices[i]);
+        if (batch.foliageMesh && batch.canopyMatrices[i]) {
+          batch.foliageMesh.setMatrixAt(i, batch.canopyMatrices[i]!);
+        }
       }
       batch.trunkMesh.instanceMatrix.needsUpdate = true;
       if (batch.foliageMesh) batch.foliageMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Restore hero choppable trees
-    for (const visual of this.heroVisuals.values()) {
+    // Restore hero instanced pools, zero all shudders, hide all stumps, restore contact shadows
+    const restoredHeroBatches = new Set<HeroSpeciesBatch>();
+    const shadowDummy = new THREE.Object3D();
+    const toDeleteDynamic: string[] = [];
+
+    for (const visual of this.heroTreeStates.values()) {
+      const batch = this.heroBatches.get(visual.species);
+      if (visual.isDynamicPromotion) {
+        if (batch) {
+          batch.trunkMesh.setMatrixAt(visual.slot, ZERO_MATRIX);
+          batch.foliageMesh.setMatrixAt(visual.slot, ZERO_MATRIX);
+          batch.aShudderAttr.setX(visual.slot, 0);
+          restoredHeroBatches.add(batch);
+        }
+        if (this.heroStumpMesh && visual.stumpSlot < this.heroStumpCapacity) {
+          this.heroStumpMesh.setMatrixAt(visual.stumpSlot, ZERO_MATRIX);
+        }
+        if (this.heroShadowDiscMesh && visual.shadowSlot < this.heroShadowCapacity) {
+          this.heroShadowDiscMesh.setMatrixAt(visual.shadowSlot, ZERO_MATRIX);
+        }
+        const snap = this.initialTreeSnapshots.find((s) => s.id === visual.id);
+        if (snap) Object.assign(visual.instance, snap);
+        toDeleteDynamic.push(visual.id);
+        continue;
+      }
+
       const snap = this.initialTreeSnapshots.find((s) => s.id === visual.id);
       if (snap) {
         Object.assign(visual.instance, snap);
@@ -1537,14 +2195,39 @@ export class ForestSystem {
       }
       visual.lastHealthSeen = visual.instance.health;
       visual.shudderTimer = 0;
-      visual.shudderUniform.value = 0;
-      visual.pivot.position.set(visual.instance.x, visual.baseY, visual.instance.z);
-      visual.pivot.rotation.set(0, visual.instance.rotationY, 0);
-      visual.body.position.set(0, 0, 0);
-      visual.body.rotation.set(0, 0, 0);
-      visual.stump.visible = false;
-      visual.shadowDisc.visible = true;
+
+      if (batch) {
+        const slot = visual.slot;
+        const standT = batch.standingTrunkMatrices[slot];
+        const standC = batch.standingCanopyMatrices[slot];
+        if (standT) batch.trunkMesh.setMatrixAt(slot, standT);
+        if (standC) batch.foliageMesh.setMatrixAt(slot, standC);
+        batch.aShudderAttr.setX(slot, 0);
+        restoredHeroBatches.add(batch);
+      }
+
+      if (this.heroStumpMesh && visual.stumpSlot < this.heroStumpCapacity) {
+        this.heroStumpMesh.setMatrixAt(visual.stumpSlot, ZERO_MATRIX);
+      }
+      if (this.heroShadowDiscMesh && visual.shadowSlot < this.heroShadowCapacity) {
+        shadowDummy.position.set(visual.instance.x, visual.baseY + 0.06, visual.instance.z);
+        shadowDummy.scale.set(visual.shadowScale, 1, visual.shadowScale);
+        shadowDummy.updateMatrix();
+        this.heroShadowDiscMesh.setMatrixAt(visual.shadowSlot, shadowDummy.matrix);
+      }
     }
+
+    for (const dynId of toDeleteDynamic) {
+      this.heroTreeStates.delete(dynId);
+    }
+
+    for (const b of restoredHeroBatches) {
+      b.trunkMesh.instanceMatrix.needsUpdate = true;
+      b.foliageMesh.instanceMatrix.needsUpdate = true;
+      b.aShudderAttr.needsUpdate = true;
+    }
+    if (this.heroStumpMesh) this.heroStumpMesh.instanceMatrix.needsUpdate = true;
+    if (this.heroShadowDiscMesh) this.heroShadowDiscMesh.instanceMatrix.needsUpdate = true;
   }
 
   private clearSceneObjects(): void {
@@ -1552,11 +2235,18 @@ export class ForestSystem {
       const child = this.group.children[0];
       this.group.remove(child);
       child.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Points) {
           obj.geometry.dispose();
         }
       });
     }
-    this.sharedNeedleTextures = null;
+    for (const mat of this.ownedMaterials) {
+      mat.dispose();
+    }
+    this.ownedMaterials = [];
+    this.heroStumpMesh = null;
+    this.heroShadowDiscMesh = null;
+    this.summitSnowPoints = null;
+    this.summitSnowMat = null;
   }
 }

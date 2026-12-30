@@ -96,8 +96,10 @@ export class InputManager {
       this.justPressed.add(code);
     }
     this.keys.add(code);
-    if (this.enabled && (code === 'Space' || code === 'Tab' || code.startsWith('Arrow'))) {
-      e.preventDefault();
+    if (code === 'Tab' || code === 'Space' || code.startsWith('Arrow')) {
+      if (this.enabled || code === 'Tab') {
+        e.preventDefault();
+      }
     }
   }
 
@@ -120,10 +122,13 @@ export class InputManager {
     const target = e.target as HTMLElement | null;
     if (target && target.closest('.ui-interactive')) return;
 
-    if (this.canvas && !this.pointerLocked) {
+    if (this.canvas && !this.pointerLocked && e.button === 0) {
+      // First click on canvas locks pointer ONLY — do NOT fire weapon/axe/arrow on lock click!
       this.requestPointerLock();
       this.dragging = true;
+      return;
     }
+    this.dragging = true;
     if (e.button === 0) {
       this.mouseDown = true;
       this.leftJustPressed = true;
@@ -180,25 +185,25 @@ export class InputManager {
 
   getActionInput(bowEquipped: boolean, placingStructure: boolean): PlayerActionInput {
     const interactPressed = this.consumeJustPressed('KeyE');
-    const lightFirePressed = this.consumeJustPressed('KeyF');
+    const toggleFirePressed = this.consumeJustPressed('KeyF');
+    const rotatePressed = this.consumeJustPressed('KeyR');
     const cancelPressed =
       this.consumeJustPressed('KeyQ') || this.consumeJustPressed('Escape') || this.rightJustPressed;
-    const placePressed = placingStructure && (this.leftJustPressed || this.consumeJustPressed('KeyR'));
+    const placePressed = placingStructure && this.leftJustPressed;
     const bowDrawHeld = bowEquipped && this.mouseDown;
     const bowRelease = bowEquipped && this.leftJustReleased;
     const primaryPressed = !bowEquipped && !placingStructure && this.leftJustPressed;
     const primaryHeld = !bowEquipped && !placingStructure && this.mouseDown;
 
-    if (lightFirePressed) {
-      this.justPressed.add('KeyE');
-    }
     return {
       interactPressed,
+      toggleFirePressed,
       primaryPressed,
       primaryHeld,
       bowDrawHeld,
       bowRelease,
       placePressed,
+      rotatePressed,
       cancelPressed,
     };
   }

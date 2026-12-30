@@ -41,14 +41,14 @@ export interface AssetManifest {
 }
 
 export const ASSET_MANIFEST: AssetManifest = {
-  version: '1.0.0',
+  version: '2.0.0',
   license: 'CC0 1.0 Universal',
   source: 'Poly Haven (https://polyhaven.com)',
   textures: {
     forest: {
       id: 'forest',
-      sourceAssetId: 'forest_leaves_02',
-      label: 'Mossy Pine Forest Floor',
+      sourceAssetId: 'forrest_ground_03',
+      label: 'Alpine Pine Needle Forest Humus',
       albedo: './assets/textures/forest/albedo.jpg',
       normal: './assets/textures/forest/normal.jpg',
       roughness: './assets/textures/forest/roughness.jpg',
@@ -58,7 +58,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     grass: {
       id: 'grass',
       sourceAssetId: 'leafy_grass',
-      label: 'Alpine Meadow Grass',
+      label: 'Calibrated Lush Alpine Meadow Grass',
       albedo: './assets/textures/grass/albedo.jpg',
       normal: './assets/textures/grass/normal.jpg',
       roughness: './assets/textures/grass/roughness.jpg',
@@ -67,7 +67,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     },
     gravel: {
       id: 'gravel',
-      sourceAssetId: 'ganges_river_pebbles',
+      sourceAssetId: 'river_small_rocks',
       label: 'Glacial River Pebbles & Gravel',
       albedo: './assets/textures/gravel/albedo.jpg',
       normal: './assets/textures/gravel/normal.jpg',
@@ -77,8 +77,8 @@ export const ASSET_MANIFEST: AssetManifest = {
     },
     rock: {
       id: 'rock',
-      sourceAssetId: 'rock_face_03',
-      label: 'Weathered Alpine Granite Cliff',
+      sourceAssetId: 'rock_face_04',
+      label: 'Cool Alpine Granite Cliff',
       albedo: './assets/textures/rock/albedo.jpg',
       normal: './assets/textures/rock/normal.jpg',
       roughness: './assets/textures/rock/roughness.jpg',
@@ -88,7 +88,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     snow: {
       id: 'snow',
       sourceAssetId: 'snow_02',
-      label: 'Powdery Alpine Snow',
+      label: 'Crystalline Alpine Powder Snow',
       albedo: './assets/textures/snow/albedo.jpg',
       normal: './assets/textures/snow/normal.jpg',
       roughness: './assets/textures/snow/roughness.jpg',
@@ -127,7 +127,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     rock_moss: {
       id: 'rock_moss',
       sourceAssetId: 'rock_moss_set_01',
-      label: 'Mossy Forest Boulder Cluster',
+      label: 'Mossy Forest Boulder Cluster (Decimated)',
       url: './assets/models/rock_moss/rock_moss.gltf',
       category: 'rock',
       suggestedMeters: 1.6,
@@ -135,7 +135,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     stump: {
       id: 'stump',
       sourceAssetId: 'tree_stump_01',
-      label: 'Mossy Pine Forest Stump',
+      label: 'Mossy Pine Forest Stump (Decimated)',
       url: './assets/models/stump/stump.gltf',
       category: 'wood',
       suggestedMeters: 1.0,
@@ -143,7 +143,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     dead_log: {
       id: 'dead_log',
       sourceAssetId: 'dead_tree_trunk',
-      label: 'Fallen Weathered Pine Log',
+      label: 'Fallen Weathered Pine Log (Decimated)',
       url: './assets/models/dead_log/dead_log.gltf',
       category: 'wood',
       suggestedMeters: 2.8,
@@ -151,7 +151,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     fern: {
       id: 'fern',
       sourceAssetId: 'fern_02',
-      label: 'Woodland Fern Cluster',
+      label: 'Woodland Fern Cluster (Decimated)',
       url: './assets/models/fern/fern.gltf',
       category: 'foliage',
       hasAlphaCutout: true,
@@ -160,7 +160,7 @@ export const ASSET_MANIFEST: AssetManifest = {
     fire_pit: {
       id: 'fire_pit',
       sourceAssetId: 'stone_fire_pit',
-      label: 'Stone Campfire Hearth Ring',
+      label: 'Stone Campfire Hearth Ring (Decimated)',
       url: './assets/models/fire_pit/fire_pit.gltf',
       category: 'camp',
       suggestedMeters: 1.35,

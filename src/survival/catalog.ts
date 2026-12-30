@@ -1,10 +1,82 @@
-import type { ItemDefinition, ItemId, RecipeDefinition, RecipeId } from '../types/game';
+import type {
+  ItemDefinition,
+  ItemId,
+  RecipeDefinition,
+  RecipeId,
+  StructureType,
+  ToolSlot,
+} from '../types/game';
 
-export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
+export type ClothingItemId = 'deer_cloak' | 'alpine_poncho' | 'fur_wrap';
+export type ExtraItemId = 'deer_hide' | ClothingItemId;
+export type CoreItemId = Exclude<ItemId, ExtraItemId>;
+export type ExtraRecipeId = ClothingItemId | 'bow';
+export type AnyItemId = ItemId | ExtraItemId;
+export type AnyRecipeId = RecipeId | ExtraRecipeId;
+
+export interface ClothingBonus {
+  /** Effective ambient warmth retention in °C added to perceived comfort */
+  warmthRetentionC: number;
+  /** Rain wetness reduction factor (0..0.85) */
+  rainProtection: number;
+  /** Wind chill reduction factor (0..0.8) */
+  windResist: number;
+  /** Passive cold-drain reduction factor (0..0.55) */
+  chillResist: number;
+}
+
+export interface ExtendedItemDefinition {
+  id: AnyItemId;
+  name: string;
+  description: string;
+  category: 'resource' | 'food' | 'tool' | 'material' | 'clothing';
+  edible?: { hunger: number; thirst?: number; health?: number; warmth?: number };
+  equippable?: ToolSlot;
+  wearable?: boolean;
+  clothing?: ClothingBonus;
+}
+
+export interface ExtendedRecipeDefinition {
+  id: AnyRecipeId;
+  name: string;
+  description: string;
+  category: 'tool' | 'build' | 'survival' | 'cooking';
+  costs: Partial<Record<AnyItemId, number>>;
+  outputItem?: AnyItemId;
+  outputCount?: number;
+  requiresNearbyFire?: boolean;
+  createsStructure?: StructureType;
+  isClothing?: boolean;
+}
+
+export const CLOTHING_IDS: readonly ClothingItemId[] = ['deer_cloak', 'alpine_poncho', 'fur_wrap'] as const;
+
+export const CLOTHING_BONUSES: Record<ClothingItemId, ClothingBonus> = {
+  deer_cloak: {
+    warmthRetentionC: 4.8,
+    rainProtection: 0.25,
+    windResist: 0.42,
+    chillResist: 0.24,
+  },
+  alpine_poncho: {
+    warmthRetentionC: 2.2,
+    rainProtection: 0.68,
+    windResist: 0.35,
+    chillResist: 0.22,
+  },
+  fur_wrap: {
+    warmthRetentionC: 3.0,
+    rainProtection: 0.15,
+    windResist: 0.32,
+    chillResist: 0.28,
+  },
+};
+
+export const CORE_ITEM_DEFINITIONS: Record<CoreItemId, ExtendedItemDefinition> = {
   wood: {
     id: 'wood',
     name: '原木',
-    description: '斧劈冷杉与松木所得的坚实原木，可用于营火燃烧或搭建木棚庇护所。',
+    description: '斧劈冷杉与松木所得的坚实原木，可用于营火燃烧、弯制猎弓或搭建木棚庇护所。',
     category: 'resource',
   },
   stick: {
@@ -42,21 +114,21 @@ export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
   herb: {
     id: 'herb',
     name: '雾岭草药',
-    description: '湿润山谷与苔痕石环腹地生长的药用草本，捣制为敷剂可迅速愈伤驱寒。',
+    description: '湿润山谷与苔痕石环腹地生长的药用草本，捣制为敷剂可迅速愈伤驱寒，亦可用于鞣皮与防雨涂层。',
     category: 'food',
     edible: { hunger: 2, health: 14, warmth: 4 },
   },
   raw_meat: {
     id: 'raw_meat',
-    name: '生鹿肉',
-    description: '猎获林鹿所得的新鲜生肉，直接生食易致不适，须在燃烧的营火旁烤熟。',
+    name: '生兽肉',
+    description: '狩猎所得的鲜嫩生肉，直接生食易致不适，须在燃烧的营火旁烤熟。',
     category: 'food',
-    edible: { hunger: 14, health: -4, warmth: 0 },
+    edible: { hunger: 13, health: -4, warmth: 0 },
   },
   cooked_meat: {
     id: 'cooked_meat',
     name: '烤兽肉',
-    description: '营火慢炙至外焦里嫩的林鹿烤肉，香气浓郁，能大幅补充饱食、体温与体力。',
+    description: '营火慢炙至外焦里嫩的山野烤肉，香气浓郁，能大幅补充饱食、体温与体力。',
     category: 'food',
     edible: { hunger: 44, health: 16, warmth: 14 },
   },
@@ -84,14 +156,14 @@ export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
   bow: {
     id: 'bow',
     name: '猎弓',
-    description: '弹性山木弯制的反曲猎弓，蓄力拉满可精准狩猎鹿群或浅滩游鱼。',
+    description: '弹性山木弯制的反曲猎弓，蓄力拉满可精准狩猎鹿群、飞鸟或浅滩游鱼。',
     category: 'tool',
     equippable: 'bow',
   },
   arrow: {
     id: 'arrow',
     name: '燧石箭矢',
-    description: '笔直硬木箭杆配锋利燧石箭镞，搭弓引射可猎取荒野生灵。',
+    description: '笔直硬木箭杆配锋利燧石箭镞，搭弓引射可猎取荒野生灵，射入树木或泥土后可靠近按 [E] 拔回。',
     category: 'material',
   },
   torch: {
@@ -104,7 +176,7 @@ export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
   canteen: {
     id: 'canteen',
     name: '水壶',
-    description: '测绘员遗留的结实皮质水壶，可用于湖畔饮水，亦可在营火旁煮沸刺骨湖水。',
+    description: '以木炭与石具修整的皮质水壶，可储水 3 份；空壶时可在镜水冰湖或山溪按 [E] 装满，并在营火旁煮沸净水。',
     category: 'tool',
     equippable: 'canteen',
     edible: { hunger: 0, thirst: 32, health: 1, warmth: 0 },
@@ -117,6 +189,51 @@ export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
     edible: { hunger: 0, thirst: 48, health: 6, warmth: 6 },
   },
 };
+
+export const EXTRA_ITEM_DEFINITIONS: Record<ExtraItemId, ExtendedItemDefinition> = {
+  deer_hide: {
+    id: 'deer_hide',
+    name: '鹿皮',
+    description: '猎获林鹿剥取的厚实毛皮，质地坚韧保暖，可鞣制缝成抵御高山寒风与冷雨的保暖衣物。',
+    category: 'material',
+  },
+  deer_cloak: {
+    id: 'deer_cloak',
+    name: '鹿皮披肩',
+    description: '鞣制林鹿毛皮缝成的厚实披肩，直接提升 +4.8°C 保暖留存并大幅阻挡高山寒风与寒意。',
+    category: 'clothing',
+    wearable: true,
+    clothing: CLOTHING_BONUSES.deer_cloak,
+  },
+  alpine_poncho: {
+    id: 'alpine_poncho',
+    name: '防雨斗篷',
+    description: '经松脂与雾岭草药浸制的防水斗篷，阻挡 68% 山雨浸湿与湿冷侵袭，雨中行旅的可靠护甲。',
+    category: 'clothing',
+    wearable: true,
+    clothing: CLOTHING_BONUSES.alpine_poncho,
+  },
+  fur_wrap: {
+    id: 'fur_wrap',
+    name: '皮草护腕',
+    description: '柔软鹿皮与草药里衬缝制的护腕颈围，提供 +3.0°C 额外保温并有效抵御峰顶雪脊刺骨风寒。',
+    category: 'clothing',
+    wearable: true,
+    clothing: CLOTHING_BONUSES.fur_wrap,
+  },
+};
+
+export const EXTENDED_ITEM_DEFINITIONS: Record<AnyItemId, ExtendedItemDefinition> = {
+  ...CORE_ITEM_DEFINITIONS,
+  ...EXTRA_ITEM_DEFINITIONS,
+};
+
+/**
+ * Backwards-compatible ItemDefinition map that includes both core ItemIds and Wave 1 extra items
+ * (deer_hide, deer_cloak, alpine_poncho, fur_wrap) at runtime while staying assignable to Record<ItemId, ItemDefinition>.
+ */
+export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> =
+  EXTENDED_ITEM_DEFINITIONS as unknown as Record<ItemId, ItemDefinition>;
 
 export const ITEM_ORDER: ItemId[] = [
   'axe',
@@ -138,20 +255,53 @@ export const ITEM_ORDER: ItemId[] = [
   'flint',
 ];
 
-export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
+export const ALL_ITEM_ORDER: AnyItemId[] = [
+  'axe',
+  'bow',
+  'arrow',
+  'torch',
+  'canteen',
+  'boiled_water',
+  'deer_cloak',
+  'alpine_poncho',
+  'fur_wrap',
+  'cooked_meat',
+  'cooked_fish',
+  'raw_meat',
+  'raw_fish',
+  'berry',
+  'mushroom',
+  'herb',
+  'wood',
+  'stick',
+  'stone',
+  'flint',
+  'deer_hide',
+];
+
+export const EXTENDED_RECIPE_DEFINITIONS: ExtendedRecipeDefinition[] = [
   {
     id: 'axe',
     name: '石斧',
-    description: '以硬木柄与锋利石刃绑扎而成的伐木工具。装备后对树木连续挥砍三次即可放倒冷杉。',
+    description: '以硬木柄与锋利溪石刃绑扎而成的伐木工具。装备后对树木连续挥砍三次即可放倒冷杉。',
     category: 'tool',
-    costs: { stick: 2, stone: 2, wood: 1 },
+    costs: { stick: 2, stone: 2 },
     outputItem: 'axe',
+    outputCount: 1,
+  },
+  {
+    id: 'bow',
+    name: '反曲猎弓',
+    description: '以坚韧山木与枯枝弯弦制成的猎弓，配合燧石箭矢可狩猎林鹿、飞鸟与浅滩游鱼。',
+    category: 'tool',
+    costs: { stick: 3, wood: 1 },
+    outputItem: 'bow',
     outputCount: 1,
   },
   {
     id: 'arrows',
     name: '燧石箭矢×4',
-    description: '削直木杆并镶嵌尖锐燧石箭镞，一次制成四支，配合猎弓狩猎林鹿与游鱼。',
+    description: '削直木杆并镶嵌尖锐燧石箭镞，一次制成四支，射中树干或地面后可走近拔回。',
     category: 'tool',
     costs: { stick: 2, flint: 1 },
     outputItem: 'arrow',
@@ -169,7 +319,7 @@ export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
   {
     id: 'canteen',
     name: '水壶',
-    description: '以木炭与坚韧石具修整的储水容器，便于盛装并煮沸高山湖泊的饮用水。',
+    description: '以溪石与木具修整的储水皮壶，可盛装 3 份饮水；空壶后可在镜水冰湖与山溪装满并在营火煮沸。',
     category: 'tool',
     costs: { stone: 2, wood: 1 },
     outputItem: 'canteen',
@@ -178,7 +328,7 @@ export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
   {
     id: 'campfire',
     name: '营火',
-    description: '以溪石围砌的荒野火塘。点燃后散发强劲辐射暖意、烘干湿衣，并可烹煮食物与净水。',
+    description: '以溪石围砌的荒野火塘。按 [F] 点燃或熄灭，雨中置于木棚或测绘营地布下可稳定燃烧。',
     category: 'build',
     costs: { wood: 2, stone: 3, stick: 2 },
     createsStructure: 'campfire',
@@ -200,9 +350,39 @@ export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
     createsStructure: 'cairn',
   },
   {
+    id: 'alpine_poncho',
+    name: '防雨斗篷',
+    description: '以松脂与雾岭草药浸制的厚实防雨斗篷，直接阻挡 68% 山雨湿冷与寒风侵袭，雨中求生必备。',
+    category: 'survival',
+    costs: { stick: 3, wood: 1, herb: 2 },
+    outputItem: 'alpine_poncho',
+    outputCount: 1,
+    isClothing: true,
+  },
+  {
+    id: 'deer_cloak',
+    name: '鹿皮披肩',
+    description: '以鞣制林鹿毛皮缝制的保暖披肩，立即提升 +4.8°C 体温留存与强效防风抗寒能力。',
+    category: 'survival',
+    costs: { deer_hide: 2, stick: 2, herb: 1 },
+    outputItem: 'deer_cloak',
+    outputCount: 1,
+    isClothing: true,
+  },
+  {
+    id: 'fur_wrap',
+    name: '皮草护腕',
+    description: '鹿皮与草药衬里缝制的护腕颈围，增加 +3.0°C 保暖并显著削弱霜顶雪脊的失温速率。',
+    category: 'survival',
+    costs: { deer_hide: 1, stick: 1, herb: 1 },
+    outputItem: 'fur_wrap',
+    outputCount: 1,
+    isClothing: true,
+  },
+  {
     id: 'boiled_water',
     name: '煮沸净水',
-    description: '需持有水壶并在燃烧的营火旁，消耗1根枯枝添火将湖水彻底煮沸为洁净温水。',
+    description: '需持有水壶并在燃烧的营火旁，消耗1根枯枝将湖水彻底煮沸，获得净水×1 并灌满水壶 (3/3)。',
     category: 'cooking',
     costs: { stick: 1 },
     outputItem: 'boiled_water',
@@ -212,7 +392,7 @@ export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
   {
     id: 'cook_meat',
     name: '烤兽肉',
-    description: '需在燃烧的营火旁，将新鲜生鹿肉慢火炙烤至焦香熟透，大幅恢复饱食与体温。',
+    description: '需在燃烧的营火旁，将新鲜生肉慢火炙烤至焦香熟透，大幅恢复饱食与体温。',
     category: 'cooking',
     costs: { raw_meat: 1 },
     outputItem: 'cooked_meat',
@@ -240,10 +420,42 @@ export const RECIPE_DEFINITIONS: RecipeDefinition[] = [
   },
 ];
 
-export const RECIPE_BY_ID: Record<RecipeId, RecipeDefinition> = RECIPE_DEFINITIONS.reduce(
+/**
+ * Backwards-compatible RecipeDefinition array that includes core + Wave 1 warm clothing recipes at runtime
+ * while staying assignable to RecipeDefinition[] in GameSnapshot.
+ */
+export const RECIPE_DEFINITIONS: RecipeDefinition[] =
+  EXTENDED_RECIPE_DEFINITIONS as unknown as RecipeDefinition[];
+
+export const RECIPE_BY_ID: Record<RecipeId, RecipeDefinition> = EXTENDED_RECIPE_DEFINITIONS.reduce(
   (acc, recipe) => {
-    acc[recipe.id] = recipe;
+    (acc as unknown as Record<string, RecipeDefinition>)[recipe.id] = recipe as unknown as RecipeDefinition;
     return acc;
   },
   {} as Record<RecipeId, RecipeDefinition>
 );
+
+export const EXTENDED_RECIPE_BY_ID: Record<AnyRecipeId, ExtendedRecipeDefinition> =
+  EXTENDED_RECIPE_DEFINITIONS.reduce(
+    (acc, recipe) => {
+      acc[recipe.id] = recipe;
+      return acc;
+    },
+    {
+      axe: undefined as unknown as ExtendedRecipeDefinition,
+      bow: undefined as unknown as ExtendedRecipeDefinition,
+      arrows: undefined as unknown as ExtendedRecipeDefinition,
+      torch: undefined as unknown as ExtendedRecipeDefinition,
+      canteen: undefined as unknown as ExtendedRecipeDefinition,
+      campfire: undefined as unknown as ExtendedRecipeDefinition,
+      shelter: undefined as unknown as ExtendedRecipeDefinition,
+      cairn: undefined as unknown as ExtendedRecipeDefinition,
+      boiled_water: undefined as unknown as ExtendedRecipeDefinition,
+      cook_meat: undefined as unknown as ExtendedRecipeDefinition,
+      cook_fish: undefined as unknown as ExtendedRecipeDefinition,
+      herb_poultice: undefined as unknown as ExtendedRecipeDefinition,
+      deer_cloak: undefined as unknown as ExtendedRecipeDefinition,
+      alpine_poncho: undefined as unknown as ExtendedRecipeDefinition,
+      fur_wrap: undefined as unknown as ExtendedRecipeDefinition,
+    } as Record<AnyRecipeId, ExtendedRecipeDefinition>
+  );

@@ -1,276 +1,458 @@
 import type { ItemId, RecipeId, StructureType, TimeOfDayPreset, ToolSlot, WeatherType } from '../types/game';
 
-const SVG_OPEN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">`;
+const SVG_LINE_OPEN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">`;
+const SVG_ILLUST_OPEN = `<svg class="mw-svg-illust" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">`;
 
-function wrap(inner: string, extraClass = ''): string {
-  return `${extraClass ? `<span class="mw-ico ${extraClass}">` : ''}${SVG_OPEN}${inner}</svg>${extraClass ? '</span>' : ''}`;
+function lineSvg(inner: string): string {
+  return `${SVG_LINE_OPEN}${inner}</svg>`;
+}
+
+function illustSvg(inner: string): string {
+  return `${SVG_ILLUST_OPEN}${inner}</svg>`;
 }
 
 export const ICONS = {
-  crest: wrap(
-    `<path d="M2 19L8.5 8.5L12 13.5L16 6L22 19" stroke-width="1.5"/>
-     <path d="M4 19h16"/>
-     <path d="M6.5 12.2l2-1.1 1.4 1.5" stroke-width="1.35"/>
-     <path d="M14.2 9.6L16 8l1.8 1.6" stroke-width="1.35"/>
-     <path d="M2.5 15.5c2.2 0 3.2 1.2 5.4 1.2s3.2-1.2 5.4-1.2 3.2 1.2 5.4 1.2 2.8-.8 2.8-.8" stroke-width="1.2" opacity="0.65"/>`
+  // Brand Crest: layered alpine ridge + snowcap + golden sun + pine mist line
+  crest: illustSvg(
+    `<path d="M2 19.5L8.5 8.5L12.2 13.8L16.2 6.2L22 19.5Z" fill="#1b2b23" stroke="#e8a855" stroke-width="1.45" stroke-linejoin="round"/>
+     <path d="M6.3 12.3L8.5 8.5L10.8 12.4L9.4 11.6L8.5 12.6L7.6 11.6Z" fill="#f4ecdc" opacity="0.92"/>
+     <path d="M14.1 10.2L16.2 6.2L18.5 10.3L16.8 9.2L15.8 10.3L15 9.4Z" fill="#f4ecdc" opacity="0.95"/>
+     <circle cx="18.4" cy="5.4" r="2.1" fill="#f4bf6c" opacity="0.9"/>
+     <path d="M2.5 16.3c2.2 0 3.3 1.1 5.5 1.1s3.3-1.1 5.5-1.1 3.3 1.1 5.5 1.1c1.6 0 2.4-.5 3-.8" stroke="#9ec5d6" stroke-width="1.2" opacity="0.8"/>
+     <path d="M4 19.5h16" stroke="#e8a855" stroke-width="1.35"/>`
   ),
 
-  // Tools (ToolSlot)
-  hands: wrap(
-    `<path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11"/>
-     <path d="M11 10.5V5a1.5 1.5 0 0 1 3 0v5.5"/>
-     <path d="M14 11V6.8a1.5 1.5 0 0 1 3 0V13"/>
-     <path d="M17 12.5a1.5 1.5 0 0 1 3 0v2.2c0 3.5-2.2 5.8-5.8 5.8h-2.6c-2.6 0-4.6-1.5-5.6-3.8L4.2 12.8a1.4 1.4 0 0 1 2.4-1.3L8 13.5V12"/>`
-  ),
-  axe: wrap(
-    `<path d="M4 20L14 10"/>
-     <path d="M12.2 4.5l6.8 4.2-2.4 4.1-6.8-4.2 2.4-4.1z"/>
-     <path d="M14.6 12.8L17 16.8"/>`
-  ),
-  bow: wrap(
-    `<path d="M6 3.5C14.5 6.5 14.5 17.5 6 20.5"/>
-     <path d="M6 3.5L6 20.5" stroke-dasharray="1.8 2.2"/>
-     <path d="M3 12h15.5"/>
-     <path d="M16.5 9.2L19.5 12l-3 2.8"/>`
-  ),
-  torch: wrap(
-    `<path d="M12 21V12"/>
-     <path d="M9.5 15h5"/>
-     <path d="M12 3.2c1.8 2.1 3.6 3.8 3.6 6.1a3.6 3.6 0 1 1-7.2 0c0-1.7 1.1-3.2 2.2-4.4.2 1.1.8 1.8 1.4 2.1.4-1.3.3-2.6 0-3.8z"/>`
-  ),
-  canteen: wrap(
-    `<rect x="6" y="6.5" width="12" height="14" rx="4"/>
-     <path d="M9.5 6.5V4h5v2.5"/>
-     <path d="M6 12.5h12" stroke-width="1.3"/>
-     <path d="M14.5 4h2.8c1.4 0 2.2 1 2.2 2.3V13" stroke-width="1.35" opacity="0.7"/>`
+  // =========================================================================
+  // TOOLS (ToolSlot) — Warm Shaded Expedition Illustrations
+  // =========================================================================
+  hands: illustSvg(
+    `<path d="M7.6 11.5V6.8a1.5 1.5 0 0 1 3 0v4.1V5.2a1.5 1.5 0 0 1 3 0v5.7V6.6a1.5 1.5 0 0 1 3 0v6.2-2.1a1.5 1.5 0 0 1 3 0v3.1c0 3.8-2.4 6.2-6.2 6.2h-2.4c-2.8 0-4.8-1.6-5.8-4L3.8 13a1.45 1.45 0 0 1 2.45-1.45L7.6 13.1v-1.6z" fill="#a8764c" stroke="#1c140e" stroke-width="1.15"/>
+     <path d="M6.5 14.2c1.2 2.6 3.1 4 5.8 4h1.2c2.2 0 3.8-1 4.6-2.6-1.5.6-3.2.7-4.7.1-2-.8-3.8-1.5-6.9-1.5z" fill="#d3a173" opacity="0.7"/>
+     <path d="M8 17.5c1.2 1.1 2.6 1.6 4.6 1.6h1.6v2.1H9.4L8 17.5z" fill="#5c3c26" stroke="#1c140e" stroke-width="0.9"/>`
   ),
 
-  // Items (ItemId)
-  wood: wrap(
-    `<path d="M3.5 14.5L14.5 4.5l4.5 4.5-11 10z"/>
-     <ellipse cx="16.8" cy="6.8" rx="2.6" ry="2.6"/>
-     <path d="M6 13.5l3 3M9.5 10l3 3"/>`
-  ),
-  stick: wrap(
-    `<path d="M4 18.5L17.5 5"/>
-     <path d="M10 12.5l3.5 2.5"/>
-     <path d="M14 9l2.2-3.8"/>`
-  ),
-  stone: wrap(
-    `<path d="M4 15.5l2.8-7.8L13.5 5l6 5.2.5 6.3-6.5 3z"/>
-     <path d="M6.8 7.7L11 12l8.5-1.8M11 12l2.5 7.5" opacity="0.65"/>`
-  ),
-  flint: wrap(
-    `<path d="M5 16l4-11 9 3-2 10-7 2z"/>
-     <path d="M9 5l3 7 6-4M12 12l-3 6" stroke-width="1.4"/>`
-  ),
-  berry: wrap(
-    `<circle cx="9" cy="13" r="3.2"/>
-     <circle cx="15.2" cy="12.2" r="3"/>
-     <circle cx="12.2" cy="17" r="2.9"/>
-     <path d="M12 9.2c0-2.5 1.5-4 3.8-4.5-.3 2.2-1.6 3.8-3.8 4.5z"/>
-     <path d="M12 9.2c-.6-2-2-3.1-4-3.4.3 2 1.7 3.2 4 3.4z"/>`
-  ),
-  mushroom: wrap(
-    `<path d="M5 12.5C5 8.2 8 5 12 5s7 3.2 7 7.5H5z"/>
-     <path d="M10.2 12.5l-.5 6.2c0 .8.8 1.3 2.3 1.3s2.3-.5 2.3-1.3l-.5-6.2"/>
-     <circle cx="9" cy="9.5" r="0.9" fill="currentColor" stroke="none"/>
-     <circle cx="14.6" cy="8.8" r="1" fill="currentColor" stroke="none"/>
-     <circle cx="12" cy="10.6" r="0.7" fill="currentColor" stroke="none"/>`
-  ),
-  herb: wrap(
-    `<path d="M12 21V10"/>
-     <path d="M12 14.5c-3.8 0-6-2.2-6-5.8 3.6 0 6 2.1 6 5.8z"/>
-     <path d="M12 11c3.6 0 5.8-2.2 5.8-5.8C14.4 5.2 12 7.3 12 11z"/>
-     <path d="M12 18c3 0 4.8-1.6 4.8-4.4-2.8 0-4.8 1.6-4.8 4.4z"/>`
-  ),
-  raw_meat: wrap(
-    `<path d="M6.2 10.2c1.6-4.2 6.2-5.8 10-3.4 3.4 2.1 4.4 6.1 2 9.3-2.2 3-6.6 3.8-9.8 1.8-2.6-1.6-3.6-4.8-2.2-7.7z"/>
-     <circle cx="11.5" cy="12" r="2.1"/>`
-  ),
-  cooked_meat: wrap(
-    `<path d="M5.5 13.5c0-3.6 2.9-6.5 6.5-6.5s6.5 2.9 6.5 6.5-2.9 5-6.5 5-6.5-1.4-6.5-5z"/>
-     <path d="M10.5 5.5c.4-1.2 1.1-1.8 1.1-2.5M14 5.2c.4-1.1 1-1.6 1-2.2" stroke-width="1.35" opacity="0.8"/>
-     <path d="M9.5 13.5c1-1 2-1 3 0s2 1 3 0"/>`
-  ),
-  raw_fish: wrap(
-    `<path d="M4 12c2.5-4 6.2-6 10-6 2.8 0 5 1.8 6.5 4L22 7.5v9l-1.5-2.5c-1.5 2.2-3.7 4-6.5 4-3.8 0-7.5-2-10-6z"/>
-     <circle cx="8.5" cy="10.8" r="0.9" fill="currentColor" stroke="none"/>`
-  ),
-  cooked_fish: wrap(
-    `<path d="M3.5 14.5h17"/>
-     <path d="M5.5 13.5c2-3.2 5-5 8.3-5 2.5 0 4.4 1.5 5.4 3.3l1.8-2v6.2l-1.8-1.9c-1 1.5-2.6 2.4-4.8 2.4-3.4 0-6.5-1.1-8.9-3z"/>
-     <path d="M10 6.5c.5-1.2 1.2-1.7 1.2-2.5M13.5 6.2c.5-1.1 1.1-1.6 1.1-2.3" stroke-width="1.35"/>`
-  ),
-  arrow: wrap(
-    `<path d="M4 20L19 5"/>
-     <path d="M15 5h4v4"/>
-     <path d="M4 16.5v3.5h3.5M6.8 13.8v3.4h3.4"/>`
-  ),
-  boiled_water: wrap(
-    `<path d="M6 10h10l1.2 8.2a2 2 0 0 1-2 2.3H6.8a2 2 0 0 1-2-2.3L6 10z"/>
-     <path d="M16 11.8h2.2a1.8 1.8 0 0 1 0 3.6h-1.4"/>
-     <path d="M9.2 7.5c.5-1.2 1.3-1.8 1.3-3M12.5 7.5c.5-1.2 1.3-1.8 1.3-3" stroke-width="1.35"/>`
+  axe: illustSvg(
+    `<path d="M4.2 20.4L13.8 9.6l2.1 1.9L6.3 22.2z" fill="#9e6b3f" stroke="#1b130d" stroke-width="1.1"/>
+     <path d="M5.3 19.6l8.2-9.2" stroke="#d4a06a" stroke-width="1" opacity="0.75"/>
+     <path d="M10.6 10.2l3.1 2.7" stroke="#d9c29a" stroke-width="1.4"/>
+     <path d="M11.6 8.6l2.1 1.9" stroke="#c5ad84" stroke-width="1.3"/>
+     <path d="M11.8 4.2l7.6 4.4c.6.35.8 1.05.45 1.65l-2.1 3.55c-.35.6-1.1.78-1.7.43l-6.8-4.1 2.55-5.93z" fill="#4c5963" stroke="#151a1f" stroke-width="1.1" stroke-linejoin="round"/>
+     <path d="M11.8 4.2l2.1 1.2-2.3 5.5-2.25-1.27L11.8 4.2z" fill="#d8e2ea"/>
+     <path d="M18.2 9.4l1.2.7-1.7 2.9-1.2-.7 1.7-2.9z" fill="#eff5fa" opacity="0.88"/>`
   ),
 
-  // Structures (StructureType)
-  campfire: wrap(
-    `<path d="M4.5 19.5l4-4M19.5 19.5l-4-4M5.5 17l13 3M18.5 17l-13 3"/>
-     <path d="M12 3c2.4 2.7 4.3 4.6 4.3 7.2a4.3 4.3 0 1 1-8.6 0c0-2 1.2-3.6 2.5-4.9.2 1.2.9 2 1.8 2.3.4-1.5.4-3.1 0-4.6z"/>`
-  ),
-  shelter: wrap(
-    `<path d="M3 19L12 5l9 14H3z"/>
-     <path d="M9 19v-5.5h6V19"/>
-     <path d="M12 5V3" stroke-width="1.3"/>`
-  ),
-  cairn: wrap(
-    `<ellipse cx="12" cy="18.5" rx="6.5" ry="2.2"/>
-     <ellipse cx="12" cy="14.2" rx="5" ry="1.9"/>
-     <ellipse cx="12" cy="10.4" rx="3.6" ry="1.6"/>
-     <ellipse cx="12" cy="7.2" rx="2.2" ry="1.3"/>`
+  bow: illustSvg(
+    `<path d="M6.2 3.2C14.8 6.2 15.1 17.8 6.2 20.8" stroke="#1d140d" stroke-width="3.4"/>
+     <path d="M6.2 3.2C14.8 6.2 15.1 17.8 6.2 20.8" stroke="#b87b45" stroke-width="2.1"/>
+     <path d="M6.5 4.4C13.3 7 13.6 16.8 6.5 19.6" stroke="#e3b27c" stroke-width="0.85" opacity="0.85"/>
+     <path d="M6.2 3.8L6.2 20.2" stroke="#efe6d6" stroke-width="1.05"/>
+     <path d="M12.2 9.8c.5 1.4.5 3 0 4.4" stroke="#5e3922" stroke-width="2.2"/>
+     <path d="M3.2 12h15.6" stroke="#d7c09c" stroke-width="1.35"/>
+     <polygon points="17.6,12 14.8,10.1 15.6,12 14.8,13.9" fill="#cfdce6" stroke="#1d242b" stroke-width="0.8"/>
+     <path d="M3.2 12.9l2.3-1.3v1.3H3.2z" fill="#c95044"/>`
   ),
 
-  // Vitals
-  health: wrap(
-    `<path d="M12 20s-7-4.4-7-10a4.2 4.2 0 0 1 7-3.1A4.2 4.2 0 0 1 19 10c0 5.6-7 10-7 10z"/>
-     <path d="M9.5 11h5M12 8.5v5" stroke-width="1.6"/>`
-  ),
-  stamina: wrap(
-    `<path d="M13.5 3L5.5 13h5.8L10.5 21l8.5-10.5h-6.2L13.5 3z"/>`
-  ),
-  warmth: wrap(
-    `<path d="M12 3c2.3 2.6 4.2 4.5 4.2 7.1a4.2 4.2 0 1 1-8.4 0c0-1.9 1.2-3.5 2.5-4.8.2 1.2.9 1.9 1.7 2.2.4-1.4.4-2.9 0-4.5z"/>
-     <path d="M12 17.5V21"/>`
-  ),
-  thirst: wrap(
-    `<path d="M12 3.5c3.4 4.2 6 7.2 6 10.3a6 6 0 1 1-12 0c0-3.1 2.6-6.1 6-10.3z"/>`
-  ),
-  hunger: wrap(
-    `<path d="M4 13.5h16c-.6 4.1-3.7 6.5-8 6.5s-7.4-2.4-8-6.5z"/>
-     <path d="M8.5 10.5c.6-2.8 2.1-4.5 3.5-4.5s2.9 1.7 3.5 4.5"/>
-     <path d="M12 6V3.5" stroke-width="1.4"/>`
-  ),
-  breath: wrap(
-    `<circle cx="8.5" cy="14.5" r="3.2"/>
-     <circle cx="15.8" cy="9.5" r="2.4"/>
-     <circle cx="13.8" cy="16.5" r="1.6"/>`
+  torch: illustSvg(
+    `<path d="M10.8 12.8l.6 8.5h2.2l.6-8.5z" fill="#8d5b34" stroke="#1b120c" stroke-width="1.05"/>
+     <path d="M10.1 14.2h3.8v2.5h-3.8z" fill="#6b472d" stroke="#1b120c" stroke-width="0.9"/>
+     <path d="M12 2.2c2.1 2.3 4.3 4.4 4.3 7.1a4.3 4.3 0 1 1-8.6 0c0-1.9 1.1-3.5 2.3-4.8.2 1.3.9 2.1 1.8 2.4.4-1.5.5-3.1.2-4.7z" fill="#e8642a" stroke="#241209" stroke-width="1"/>
+     <path d="M12 5.3c1.2 1.4 2.3 2.6 2.3 4.1a2.3 2.3 0 1 1-4.6 0c0-1 .6-1.9 1.2-2.5.2.8.6 1.2 1 1.4.2-1 .2-2-.1-3z" fill="#f8bc58"/>
+     <circle cx="12" cy="10.4" r="1.2" fill="#fff4d2"/>`
   ),
 
-  // Weather & Time
-  clear: wrap(
-    `<circle cx="12" cy="12" r="4"/>
-     <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/>`
-  ),
-  misty: wrap(
-    `<path d="M4 9.5h13.5a2.5 2.5 0 1 0-2.3-3.4"/>
-     <path d="M3.5 13.5h17"/>
-     <path d="M6 17.5h12.5"/>`
-  ),
-  overcast: wrap(
-    `<path d="M7.5 17.5h10.2a3.7 3.7 0 0 0 .6-7.4 5.2 5.2 0 0 0-10-1.5 3.9 3.9 0 0 0-.8 8.9z"/>`
-  ),
-  rain: wrap(
-    `<path d="M7.5 14.5h10a3.5 3.5 0 0 0 .5-7 5 5 0 0 0-9.6-1.4 3.7 3.7 0 0 0-.9 8.4z"/>
-     <path d="M8.5 17.5l-1 2.8M12.5 17.5l-1 2.8M16.5 17.5l-1 2.8"/>`
-  ),
-  storm: wrap(
-    `<path d="M7.5 13.5h10a3.5 3.5 0 0 0 .5-7 5 5 0 0 0-9.6-1.4 3.7 3.7 0 0 0-.9 8.4z"/>
-     <path d="M12.8 13l-2.6 4h3.4l-2 4.5"/>`
-  ),
-  dawn: wrap(
-    `<path d="M3 18h18"/>
-     <path d="M6.5 15.5a5.5 5.5 0 0 1 11 0"/>
-     <path d="M12 6.5v2.2M6.2 10.4l1.6 1.5M17.8 10.4l-1.6 1.5"/>`
-  ),
-  morning: wrap(
-    `<circle cx="12" cy="10.5" r="3.4"/>
-     <path d="M12 3.2v2M4.8 10.5h2M17.2 10.5h2M6.9 5.4l1.4 1.4M17.1 5.4l-1.4 1.4"/>
-     <path d="M4 18.5h16" stroke-width="1.35" opacity="0.65"/>`
-  ),
-  golden_hour: wrap(
-    `<path d="M3 18h18"/>
-     <path d="M6.5 16a5.5 5.5 0 0 1 11 0"/>
-     <path d="M8 7.5l4-3 4 3"/>`
-  ),
-  dusk: wrap(
-    `<path d="M3 18h18"/>
-     <path d="M6.5 16a5.5 5.5 0 0 1 11 0"/>
-     <path d="M9.5 5.5L12 8l2.5-2.5"/>`
-  ),
-  night: wrap(
-    `<path d="M18.5 14.2A7.5 7.5 0 1 1 9.8 4.5a6 6 0 0 0 8.7 9.7z"/>
-     <path d="M16.5 5.5v2.2M15.4 6.6h2.2" stroke-width="1.4"/>`
+  canteen: illustSvg(
+    `<path d="M14.8 4.5h2.6c1.4 0 2.3 1 2.3 2.4v6.4" stroke="#8f623d" stroke-width="1.7"/>
+     <rect x="9.2" y="3.2" width="5.6" height="3.3" rx="1" fill="#d4a24e" stroke="#1a130b" stroke-width="1"/>
+     <path d="M8.2 6.4h7.6c2 0 3.4 1.7 3.4 3.7v7.2c0 2.1-1.6 3.7-3.7 3.7H8.5c-2.1 0-3.7-1.6-3.7-3.7v-7.2c0-2 1.4-3.7 3.4-3.7z" fill="#9b6138" stroke="#1b120c" stroke-width="1.1"/>
+     <path d="M6.4 8.8c.4-1 1.2-1.5 2.2-1.5h6.8c1.2 0 2.1.7 2.4 1.8-2.8-.7-8.2-.8-11.4-.3z" fill="#c98b5a" opacity="0.72"/>
+     <path d="M12 10.1c1.9 2.1 3.1 3.5 3.1 4.9a3.1 3.1 0 1 1-6.2 0c0-1.4 1.2-2.8 3.1-4.9z" fill="#5eb0c8" stroke="#10242b" stroke-width="0.9"/>
+     <circle cx="11.1" cy="14.8" r="0.7" fill="#d8f2fa"/>`
   ),
 
-  // HUD & UI
-  compass: wrap(
+  // =========================================================================
+  // ITEMS (ItemId + New Survival/Clothing Items) — Multi-Tone Illustrated Art
+  // =========================================================================
+  wood: illustSvg(
+    `<path d="M3.2 15.2L13.8 4.8l5.1 5.1L8.3 20.3z" fill="#8c5a35" stroke="#1b120c" stroke-width="1.1" stroke-linejoin="round"/>
+     <path d="M4.4 14.5l9.6-9.3 1.9 1.9-9.6 9.3z" fill="#ab7548"/>
+     <path d="M7.6 13.3l3.2 3.1M10.6 10.3l3.2 3.1" stroke="#54331c" stroke-width="1.05"/>
+     <circle cx="16.4" cy="7.4" r="3.1" fill="#d9aa74" stroke="#1b120c" stroke-width="1.05"/>
+     <circle cx="16.4" cy="7.4" r="1.65" stroke="#9a6539" stroke-width="0.85"/>
+     <circle cx="16.4" cy="7.4" r="0.65" fill="#8c5a35"/>`
+  ),
+
+  stick: illustSvg(
+    `<path d="M3.8 19.6L17.8 4.4" stroke="#1b120c" stroke-width="3"/>
+     <path d="M3.8 19.6L17.8 4.4" stroke="#a67448" stroke-width="1.8"/>
+     <path d="M10.4 12.6l4.2 3.1" stroke="#1b120c" stroke-width="2.4"/>
+     <path d="M10.4 12.6l4.2 3.1" stroke="#b88759" stroke-width="1.35"/>
+     <path d="M13.8 9.1l2.5-4.1" stroke="#1b120c" stroke-width="2.1"/>
+     <path d="M13.8 9.1l2.5-4.1" stroke="#c49566" stroke-width="1.15"/>
+     <circle cx="17.9" cy="4.4" r="1" fill="#e8caa0"/>`
+  ),
+
+  stone: illustSvg(
+    `<path d="M3.8 16.2l2.6-8.2 7.4-3.6 6.3 5.1.7 6.4-6.8 3.4z" fill="#7b848c" stroke="#161b20" stroke-width="1.1" stroke-linejoin="round"/>
+     <path d="M6.4 8l7.4-3.6 1.1 6.5-4.3 2.2z" fill="#a6b0b8"/>
+     <path d="M14.9 10.9l5.2-1.4.7 6.4-6.8 3.4z" fill="#525c64"/>
+     <path d="M6.4 8l4.2 5.1-6.8 3.1z" fill="#8f9aa3"/>
+     <path d="M9.5 7.2l2.8-.9" stroke="#e2ebf2" stroke-width="1.2"/>
+     <path d="M4.8 16.2c1.5-.6 2.8-.4 3.6.5-.8.6-2.1.7-3.3.2z" fill="#6d8a57" opacity="0.85"/>`
+  ),
+
+  flint: illustSvg(
+    `<path d="M4.8 16.8L8.6 4.4l10.4 3.4-2.5 10.8-7.8 2.2z" fill="#2e3842" stroke="#0f1418" stroke-width="1.1" stroke-linejoin="round"/>
+     <path d="M8.6 4.4l4.2 7.2L19 7.8z" fill="#526475"/>
+     <path d="M12.8 11.6l6.2-3.8-2.5 10.8z" fill="#1f2830"/>
+     <path d="M8.6 4.4l4.2 7.2-7 4.5z" fill="#3f4d5a"/>
+     <path d="M9.1 5.8l2.2 3.8M15.8 8.8l1.8-.6" stroke="#c8dce8" stroke-width="1.1"/>
+     <circle cx="18.7" cy="4.6" r="1.1" fill="#f6c87e" opacity="0.9"/>`
+  ),
+
+  berry: illustSvg(
+    `<path d="M12 9.4c.2-2.8 2-4.3 4.6-4.6-.4 2.4-2.1 4.1-4.6 4.6z" fill="#5d8a4c" stroke="#1a2614" stroke-width="0.9"/>
+     <path d="M12 9.4c-.8-2.2-2.5-3.4-4.8-3.3.5 2.1 2.2 3.3 4.8 3.3z" fill="#74a15e" stroke="#1a2614" stroke-width="0.9"/>
+     <circle cx="8.6" cy="13.2" r="3.45" fill="#c5333f" stroke="#240a0d" stroke-width="1"/>
+     <circle cx="15.4" cy="12.6" r="3.25" fill="#dc434e" stroke="#240a0d" stroke-width="1"/>
+     <circle cx="12" cy="17.1" r="3.25" fill="#b42634" stroke="#240a0d" stroke-width="1"/>
+     <circle cx="7.6" cy="12.1" r="1" fill="#ffccd1"/>
+     <circle cx="14.5" cy="11.5" r="0.95" fill="#ffd6da"/>
+     <circle cx="11.1" cy="16" r="0.9" fill="#ffccd1"/>`
+  ),
+
+  mushroom: illustSvg(
+    `<path d="M9.8 12.6l-.6 6.1c0 1 1.1 1.6 2.8 1.6s2.8-.6 2.8-1.6l-.6-6.1z" fill="#eadbc2" stroke="#1d160e" stroke-width="1"/>
+     <path d="M10.2 13.8c.8.5 2.8.5 3.6 0" stroke="#c4b093" stroke-width="1"/>
+     <path d="M4.2 12.7C4.2 8 7.5 4.4 12 4.4s7.8 3.6 7.8 8.3c0 .8-3.4 1.2-7.8 1.2s-7.8-.4-7.8-1.2z" fill="#b97245" stroke="#1d120b" stroke-width="1.1"/>
+     <path d="M5.6 10.4C6.8 7.2 9.2 5.6 12 5.6c2.2 0 4.2 1 5.5 3-2.7-1.1-8.6-1.1-11.9 1.8z" fill="#d9986a" opacity="0.72"/>
+     <circle cx="8.5" cy="9.2" r="1.15" fill="#f2e2ca"/>
+     <circle cx="14.8" cy="8.4" r="1.2" fill="#f2e2ca"/>
+     <circle cx="11.9" cy="10.4" r="0.85" fill="#f2e2ca"/>`
+  ),
+
+  herb: illustSvg(
+    `<path d="M12 21.5V9.4" stroke="#294422" stroke-width="1.8"/>
+     <path d="M12 14.8c-4.2 0-6.8-2.4-6.8-6.4 4.1 0 6.8 2.3 6.8 6.4z" fill="#6ea658" stroke="#1b2b14" stroke-width="0.95"/>
+     <path d="M12 11.4c4.1 0 6.6-2.4 6.6-6.4-3.9 0-6.6 2.3-6.6 6.4z" fill="#82ba68" stroke="#1b2b14" stroke-width="0.95"/>
+     <path d="M12 18.8c3.1 0 5.1-1.8 5.1-4.9-3 0-5.1 1.8-5.1 4.9z" fill="#5a9148" stroke="#1b2b14" stroke-width="0.9"/>
+     <path d="M11.8 5.6c1.1-1.2 2.6-1.4 3.6-.4.9 1 .6 2.5-.5 3.4-1.1.9-2.5.7-3.3-.3-.7-.9-.6-2 .2-2.7z" fill="#f0c769" stroke="#2c2110" stroke-width="0.8"/>`
+  ),
+
+  raw_meat: illustSvg(
+    `<path d="M5.8 10.4c1.8-4.6 6.8-6.2 10.8-3.8 3.6 2.2 4.7 6.5 2.1 9.9-2.4 3.2-7.1 4-10.5 1.9-2.8-1.8-3.9-5.2-2.4-8z" fill="#b93b42" stroke="#220c0e" stroke-width="1.1"/>
+     <path d="M7.8 10.6c1.5-2.7 5-3.6 7.6-2.1 2.4 1.4 3.1 4.1 1.5 6.4-1.5 2.2-4.7 2.8-7 1.4-2-1.2-3-3.5-2.1-5.7z" fill="#d9575e"/>
+     <circle cx="11.9" cy="12.4" r="2.1" fill="#f2e3d3" stroke="#3b1819" stroke-width="0.9"/>
+     <path d="M9.6 9.8c1.2-.6 2.6-.6 3.8.2" stroke="#f7d8d2" stroke-width="0.9" opacity="0.8"/>`
+  ),
+
+  cooked_meat: illustSvg(
+    `<path d="M5.2 13.4c0-3.7 3-6.6 6.8-6.6s6.8 2.9 6.8 6.6-3 5.3-6.8 5.3-6.8-1.6-6.8-5.3z" fill="#9e542e" stroke="#1f110a" stroke-width="1.1"/>
+     <path d="M6.8 12.6c.5-2.4 2.6-4.1 5.2-4.1s4.8 1.6 5.3 4c-2.5-1-7.6-1.1-10.5.1z" fill="#c97947"/>
+     <path d="M8.2 13.2l2.6 2.8M11.2 11.9l2.8 3M14.2 11.6l2.3 2.5" stroke="#4a220f" stroke-width="1.2"/>
+     <path d="M10 5.6c.5-1.2 1.2-1.7 1.2-2.6M14 5.3c.5-1.1 1.1-1.6 1.1-2.3" stroke="#f6d2a0" stroke-width="1.2" opacity="0.85"/>`
+  ),
+
+  raw_fish: illustSvg(
+    `<path d="M3.4 12c2.6-4.1 6.4-6.2 10.2-6.2 3 0 5.3 2 6.8 4.3l2.2-2.4v8.6l-2.2-2.2c-1.5 2.3-3.8 4.1-6.8 4.1-3.8 0-7.6-2.1-10.2-6.2z" fill="#69a5b8" stroke="#10242d" stroke-width="1.05"/>
+     <path d="M4.6 12c2.4-2.5 5.8-3.7 9.1-3.7 2.2 0 4 1 5.2 2.4-2.9-.8-10.2-.7-14.3 1.3z" fill="#b4dce8"/>
+     <path d="M11.2 6.2l1.8-2.2 1.1 2.3z" fill="#4d8698" stroke="#10242d" stroke-width="0.7"/>
+     <circle cx="7.8" cy="11.1" r="1" fill="#12232b"/>
+     <circle cx="8.1" cy="10.8" r="0.35" fill="#fff"/>`
+  ),
+
+  cooked_fish: illustSvg(
+    `<path d="M3.2 15.2h17.6" stroke="#8d5e39" stroke-width="1.65"/>
+     <path d="M4.6 13.8c2.1-3.4 5.2-5.4 8.6-5.4 2.6 0 4.7 1.6 5.8 3.5l1.8-2v6.2l-1.8-1.8c-1.1 1.7-2.9 2.7-5.1 2.7-3.6 0-7-1.2-9.3-3.2z" fill="#d18a48" stroke="#241309" stroke-width="1.05"/>
+     <path d="M6.4 13.4c2-2.1 4.6-3.2 7.1-3.2 1.9 0 3.4.9 4.2 2-3.1-.8-8.2-.6-11.3 1.2z" fill="#efb972"/>
+     <path d="M9.8 6.4c.5-1.2 1.2-1.7 1.2-2.5M13.4 6.1c.5-1.1 1.1-1.6 1.1-2.3" stroke="#fae0b8" stroke-width="1.15"/>`
+  ),
+
+  arrow: illustSvg(
+    `<path d="M4.2 20.2L17.6 6.8" stroke="#1b120c" stroke-width="2.2"/>
+     <path d="M4.2 20.2L17.6 6.8" stroke="#cfa472" stroke-width="1.2"/>
+     <polygon points="15.4,5 20,4 19,8.6" fill="#bac8d4" stroke="#161e26" stroke-width="0.95"/>
+     <path d="M3.8 16.4l.2 3.6 3.6.2z" fill="#c95044" stroke="#210b0a" stroke-width="0.8"/>
+     <path d="M6.6 13.8l.2 3.3 3.3.2z" fill="#e8dec8" stroke="#1f1a12" stroke-width="0.7"/>`
+  ),
+
+  boiled_water: illustSvg(
+    `<path d="M15.8 11.8h2.3a2.1 2.1 0 0 1 0 4.2h-1.5" stroke="#1b2328" stroke-width="2.2"/>
+     <path d="M15.8 11.8h2.3a2.1 2.1 0 0 1 0 4.2h-1.5" stroke="#9eaab3" stroke-width="1.1"/>
+     <path d="M5.6 9.8h10.8l1.1 8.5a2 2 0 0 1-2 2.2H6.5a2 2 0 0 1-2-2.2L5.6 9.8z" fill="#7a8b96" stroke="#151d22" stroke-width="1.1"/>
+     <path d="M5.4 9.8c1.4-1.2 9.8-1.2 11.2 0s-1.8 2.1-5.6 2.1-6.8-.9-5.6-2.1z" fill="#7ec4d8" stroke="#1a2e36" stroke-width="0.9"/>
+     <path d="M7.2 13.2h7.6v4.8H7.2z" fill="#91a3af" opacity="0.45"/>
+     <path d="M8.8 7.4c.6-1.3 1.3-1.9 1.3-3.2M12.4 7.2c.6-1.2 1.3-1.8 1.3-2.9" stroke="#eef6fa" stroke-width="1.25"/>`
+  ),
+
+  // New Survival & Warm Clothing Illustrated Icons
+  deer_hide: illustSvg(
+    `<path d="M5.4 5.2l3.2.8 3.4-1.8 3.4 1.8 3.2-.8-1.1 4.4 2.1 4.6-3.6 1.3-.9 4.4-3.1-1.6-3.1 1.6-.9-4.4-3.6-1.3 2.1-4.6-1.1-4.4z" fill="#b68255" stroke="#1f150d" stroke-width="1.05"/>
+     <path d="M7.8 10.2l4.2-2.6 4.2 2.6-1.2 4.6h-6z" fill="#d6a476"/>
+     <path d="M10.2 13.8h3.6" stroke="#f2dfc6" stroke-width="1.3"/>`
+  ),
+
+  deer_cloak: illustSvg(
+    `<path d="M12 4.2c-2.8 0-5 1.6-5.8 4.2L4 18.6c-.2.8.4 1.4 1.2 1.4h13.6c.8 0 1.4-.6 1.2-1.4L17.8 8.4c-.8-2.6-3-4.2-5.8-4.2z" fill="#a86d42" stroke="#1c120b" stroke-width="1.1"/>
+     <path d="M8 8.8c1.2-1.9 2.6-2.6 4-2.6s2.8.7 4 2.6c-1.5.9-2.8 1.2-4 1.2s-2.5-.3-4-1.2z" fill="#e8d6be" stroke="#2b1d13" stroke-width="0.85"/>
+     <path d="M12 10v10" stroke="#5e3920" stroke-width="1.3"/>
+     <circle cx="12" cy="10.8" r="1.55" fill="#ebb96b" stroke="#1f150a" stroke-width="0.85"/>`
+  ),
+
+  alpine_poncho: illustSvg(
+    `<path d="M9.4 6.2L12 3.8l2.6 2.4 4.6 2.8 1.6 10.6H3.2L4.8 9z" fill="#4d6b58" stroke="#131f18" stroke-width="1.1"/>
+     <path d="M8.4 8.2c1-1.8 2.2-2.8 3.6-2.8s2.6 1 3.6 2.8c-1.3.8-2.4 1.1-3.6 1.1s-2.3-.3-3.6-1.1z" fill="#87a892" stroke="#132019" stroke-width="0.8"/>
+     <path d="M4.2 16.6c2.6.8 5.2 1.1 7.8 1.1s5.2-.3 7.8-1.1" stroke="#9ec5d6" stroke-width="1.2"/>
+     <path d="M12 9.6v8.2" stroke="#2b4235" stroke-width="1.1" stroke-dasharray="1.8 1.6"/>`
+  ),
+
+  fur_wrap: illustSvg(
+    `<rect x="3.8" y="8.8" width="16.4" height="6.6" rx="3.3" fill="#8f5936" stroke="#1c120b" stroke-width="1.05"/>
+     <rect x="3.2" y="8.2" width="4.4" height="7.8" rx="2.1" fill="#ead9c2" stroke="#241a12" stroke-width="0.95"/>
+     <rect x="16.4" y="8.2" width="4.4" height="7.8" rx="2.1" fill="#ead9c2" stroke="#241a12" stroke-width="0.95"/>
+     <path d="M10 10.6h4M10 13.4h4" stroke="#e2a86e" stroke-width="1.35"/>`
+  ),
+
+  // =========================================================================
+  // STRUCTURES (StructureType) — Rich Illustrated Miniatures
+  // =========================================================================
+  campfire: illustSvg(
+    `<ellipse cx="12" cy="19.4" rx="8.4" ry="2.4" fill="#3b444c" stroke="#14191e" stroke-width="0.95"/>
+     <path d="M6.4 19.4l11.2-1.2M17.6 19.4L6.4 18.2" stroke="#7a4c2b" stroke-width="2"/>
+     <path d="M12 3.1c2.5 2.8 4.6 4.9 4.6 7.7a4.6 4.6 0 1 1-9.2 0c0-2.1 1.3-3.9 2.7-5.2.2 1.3 1 2.1 1.9 2.5.4-1.6.4-3.3 0-5z" fill="#e86329" stroke="#240e05" stroke-width="1"/>
+     <path d="M12 6.6c1.4 1.6 2.7 2.9 2.7 4.5a2.7 2.7 0 1 1-5.4 0c0-1.2.7-2.2 1.4-2.9.2.8.7 1.3 1.2 1.6.2-1.1.2-2.2.1-3.2z" fill="#f8c158"/>
+     <circle cx="12" cy="12.4" r="1.4" fill="#fff6d6"/>`
+  ),
+
+  shelter: illustSvg(
+    `<path d="M2.6 18.8L12 4.8l9.4 14H2.6z" fill="#6c4c34" stroke="#1a110b" stroke-width="1.1" stroke-linejoin="round"/>
+     <path d="M3.2 17.8L12 4.8l4.2 6.3-8.4 6.7z" fill="#8d6849"/>
+     <path d="M2.4 18.8h19.2" stroke="#d4a373" stroke-width="1.3"/>
+     <path d="M9 18.8v-5.2h6v5.2z" fill="#211610" stroke="#140d09" stroke-width="0.9"/>
+     <path d="M10.2 18.8v-4h3.6v4z" fill="#f0a14e" opacity="0.85"/>`
+  ),
+
+  cairn: illustSvg(
+    `<ellipse cx="12" cy="19" rx="7.2" ry="2.1" fill="#606a73" stroke="#151a1f" stroke-width="0.95"/>
+     <ellipse cx="12" cy="15.1" rx="5.6" ry="1.9" fill="#7d8891" stroke="#151a1f" stroke-width="0.95"/>
+     <ellipse cx="12" cy="11.4" rx="4" ry="1.65" fill="#97a3ac" stroke="#151a1f" stroke-width="0.95"/>
+     <ellipse cx="12" cy="8" rx="2.5" ry="1.4" fill="#b8c4cc" stroke="#151a1f" stroke-width="0.95"/>
+     <circle cx="16.8" cy="5.4" r="1.2" fill="#f2b660"/>`
+  ),
+
+  // =========================================================================
+  // VITALS — Rich Multi-Tone Shaded Icons
+  // =========================================================================
+  health: illustSvg(
+    `<path d="M12 20.4S4.2 15.6 4.2 9.9A4.6 4.6 0 0 1 12 6.6a4.6 4.6 0 0 1 7.8 3.3c0 5.7-7.8 10.5-7.8 10.5z" fill="#cf534b" stroke="#240a09" stroke-width="1"/>
+     <path d="M12 19.4s-6.6-4.2-6.6-9.2c0-1.4.7-2.6 1.8-3.1 2.2 2.8 6.4 2.8 8.6 0 1.1.5 1.8 1.7 1.8 3.1 0 5-5.6 9.2-5.6 9.2z" fill="#e8786d" opacity="0.55"/>
+     <path d="M9.6 11.3h4.8M12 8.9v4.8" stroke="#fff4f0" stroke-width="1.6"/>`
+  ),
+
+  stamina: illustSvg(
+    `<path d="M13.8 2.8L5.4 13.2h5.9L10.3 21.2l8.8-10.8h-6.3L13.8 2.8z" fill="#e5b55a" stroke="#241a08" stroke-width="1" stroke-linejoin="round"/>
+     <path d="M13.2 4.6L7.6 12h4.4l-.8 5.4 5.6-6.9h-4.2l.6-5.9z" fill="#fbe2a1"/>`
+  ),
+
+  warmth: illustSvg(
+    `<path d="M12 3c2.4 2.7 4.3 4.7 4.3 7.4a4.3 4.3 0 1 1-8.6 0c0-2 1.3-3.7 2.6-5 .2 1.2.9 2 1.7 2.3.4-1.4.4-2.9 0-4.7z" fill="#eb8739" stroke="#241006" stroke-width="1"/>
+     <circle cx="12" cy="16.4" r="2.2" fill="#f7b85c" stroke="#241006" stroke-width="0.9"/>
+     <path d="M12 18.5v3" stroke="#f7c97a" stroke-width="1.4"/>`
+  ),
+
+  thirst: illustSvg(
+    `<path d="M12 3.4c3.5 4.4 6.1 7.4 6.1 10.6a6.1 6.1 0 1 1-12.2 0c0-3.2 2.6-6.2 6.1-10.6z" fill="#5ca9c0" stroke="#0e252d" stroke-width="1"/>
+     <path d="M10 11.4c-1.3 1.2-2 2.4-2 3.7 0 1.7 1 2.9 2.4 3.3-1-1.6-1.2-4.1-.4-7z" fill="#d6f2fa" opacity="0.8"/>`
+  ),
+
+  hunger: illustSvg(
+    `<path d="M3.8 13.2h16.4c-.7 4.3-3.9 6.8-8.2 6.8s-7.5-2.5-8.2-6.8z" fill="#829e65" stroke="#141f0e" stroke-width="1.05"/>
+     <path d="M5 14.5h14c-1.1 2.4-3.6 4-7 4s-5.9-1.6-7-4z" fill="#a8c486" opacity="0.7"/>
+     <path d="M8.2 10.4c.6-2.8 2.2-4.6 3.8-4.6s3.2 1.8 3.8 4.6" stroke="#d8b57c" stroke-width="1.6"/>
+     <path d="M12 5.8V3" stroke="#d8b57c" stroke-width="1.4"/>`
+  ),
+
+  breath: illustSvg(
+    `<circle cx="8.2" cy="14.8" r="3.4" fill="#7fc2d8" stroke="#0e222b" stroke-width="0.95"/>
+     <circle cx="16" cy="9.2" r="2.7" fill="#a8dcec" stroke="#0e222b" stroke-width="0.95"/>
+     <circle cx="13.8" cy="17" r="1.8" fill="#c9eef8" stroke="#0e222b" stroke-width="0.85"/>
+     <circle cx="7.2" cy="13.8" r="1" fill="#eefaff"/>
+     <circle cx="15.2" cy="8.3" r="0.8" fill="#eefaff"/>`
+  ),
+
+  // =========================================================================
+  // WEATHER & TIME — Rich Atmospheric Multi-Tone Icons (FIXED NIGHT MOON!)
+  // =========================================================================
+  clear: illustSvg(
+    `<circle cx="12" cy="12" r="4.4" fill="#f4b955" stroke="#3b2408" stroke-width="0.95"/>
+     <circle cx="10.8" cy="10.7" r="1.6" fill="#fff2c6" opacity="0.85"/>
+     <path d="M12 2.4v2.2M12 19.4v2.2M2.4 12h2.2M19.4 12h2.2M5.2 5.2l1.6 1.6M17.2 17.2l1.6 1.6M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6" stroke="#f2b658" stroke-width="1.75"/>`
+  ),
+
+  night: illustSvg(
+    `<path d="M18.8 14.6A7.8 7.8 0 1 1 9.6 4.2a6.2 6.2 0 0 0 9.2 10.4z" fill="#d6e7f2" stroke="#1b2d3d" stroke-width="1.05"/>
+     <path d="M10.2 5.8a6.4 6.4 0 0 1 4.8 7.6c-.4-2.6-2.2-4.9-4.8-6.1z" fill="#f4fbff" opacity="0.7"/>
+     <path d="M16.8 4.6l.7 1.7 1.7.7-1.7.7-.7 1.7-.7-1.7-1.7-.7 1.7-.7.7-1.7z" fill="#f6d290"/>
+     <circle cx="20.2" cy="9.8" r="0.95" fill="#e8f4fc"/>
+     <circle cx="6.4" cy="17.8" r="0.75" fill="#cde2f0"/>`
+  ),
+
+  night_mist: illustSvg(
+    `<path d="M16.8 10.8A5.6 5.6 0 1 1 9.4 4.4a4.4 4.4 0 0 0 7.4 6.4z" fill="#cde0ec" stroke="#1a2b38" stroke-width="0.95"/>
+     <path d="M3.4 14.4h13.8M4.4 17.6h15.6M7.2 20.4h10.8" stroke="#9ec5d6" stroke-width="1.65"/>`
+  ),
+
+  night_cloud: illustSvg(
+    `<path d="M15.6 9.6A4.8 4.8 0 1 1 9.4 3.8a3.8 3.8 0 0 0 6.2 5.8z" fill="#d2e3ef" stroke="#182836" stroke-width="0.9"/>
+     <path d="M7.2 18.4h10.6a3.8 3.8 0 0 0 .5-7.6 5.3 5.3 0 0 0-10.2-1.4 4 4 0 0 0-.9 9z" fill="#4a5d6e" stroke="#121b24" stroke-width="1"/>
+     <path d="M7.6 12.2c1.4-1.6 3.4-2.2 5.4-1.7" stroke="#8ca4b8" stroke-width="1.1"/>`
+  ),
+
+  night_rain: illustSvg(
+    `<path d="M15.4 8.8A4.4 4.4 0 1 1 9.4 3.4a3.5 3.5 0 0 0 6 5.4z" fill="#cde0ec" stroke="#182836" stroke-width="0.85"/>
+     <path d="M7.1 14.2h10.4a3.5 3.5 0 0 0 .4-7 5 5 0 0 0-9.6-1.3 3.7 3.7 0 0 0-1.2 8.3z" fill="#455869" stroke="#121a22" stroke-width="1"/>
+     <path d="M8.6 16.8l-1.1 3.1M12.4 16.8l-1.1 3.1M16.2 16.8l-1.1 3.1" stroke="#8ec3d8" stroke-width="1.65"/>`
+  ),
+
+  misty: illustSvg(
+    `<circle cx="15.8" cy="6.8" r="2.6" fill="#ebd5a8" opacity="0.75"/>
+     <path d="M4.2 10.2h13.4a2.6 2.6 0 1 0-2.4-3.6" stroke="#bfd4df" stroke-width="1.8"/>
+     <path d="M3.4 14.2h17.2M6.2 18.2h12.2" stroke="#d6e6ee" stroke-width="1.8"/>`
+  ),
+
+  overcast: illustSvg(
+    `<path d="M7.2 18.4h10.6a3.9 3.9 0 0 0 .5-7.8 5.4 5.4 0 0 0-10.4-1.5 4.1 4.1 0 0 0-.7 9.3z" fill="#8e9ea8" stroke="#1c262c" stroke-width="1.05"/>
+     <path d="M6.4 13.2c1.4-2.4 3.6-3.4 6.2-3.2" stroke="#cedbe3" stroke-width="1.15"/>`
+  ),
+
+  rain: illustSvg(
+    `<path d="M7.2 14.4h10.4a3.6 3.6 0 0 0 .4-7.2 5.1 5.1 0 0 0-9.8-1.4 3.8 3.8 0 0 0-1 8.6z" fill="#6b7f8e" stroke="#16212a" stroke-width="1"/>
+     <path d="M8.4 17.2l-1.2 3.2M12.4 17.2l-1.2 3.2M16.4 17.2l-1.2 3.2" stroke="#7ec4d8" stroke-width="1.85"/>`
+  ),
+
+  storm: illustSvg(
+    `<path d="M7.2 13.6h10.4a3.6 3.6 0 0 0 .4-7.2 5.1 5.1 0 0 0-9.8-1.4 3.8 3.8 0 0 0-1 8.6z" fill="#4a5664" stroke="#121820" stroke-width="1"/>
+     <path d="M13 12.4l-3.1 4.5h3.4l-2 4.9 4.9-6.4h-3.5l1.3-3z" fill="#f7ca6a" stroke="#241807" stroke-width="0.7"/>`
+  ),
+
+  snow: illustSvg(
+    `<path d="M7.4 13.2h9.8a3.4 3.4 0 0 0 .4-6.8 4.9 4.9 0 0 0-9.4-1.3 3.6 3.6 0 0 0-.8 8.1z" fill="#9bb4c4" stroke="#1b2933" stroke-width="0.95"/>
+     <path d="M8 17.2v3.4M6.5 18l3 1.8M9.5 18l-3 1.8M15.6 17.6v2.6M14.3 18.3l2.6 1.3M16.9 18.3l-2.6 1.3" stroke="#e8f5fc" stroke-width="1.25"/>`
+  ),
+
+  dawn: illustSvg(
+    `<path d="M3 18.6h18" stroke="#e8a855" stroke-width="1.7"/>
+     <path d="M6.4 16.2a5.6 5.6 0 0 1 11.2 0z" fill="#f2a96b" stroke="#2b180a" stroke-width="0.9"/>
+     <path d="M12 6.2v2.4M6.2 10.4l1.7 1.6M17.8 10.4l-1.7 1.6" stroke="#f8d29a" stroke-width="1.5"/>`
+  ),
+
+  morning: illustSvg(
+    `<circle cx="12" cy="10.4" r="3.7" fill="#f6c463" stroke="#3a2408" stroke-width="0.95"/>
+     <circle cx="11" cy="9.2" r="1.3" fill="#fff4cf"/>
+     <path d="M12 3v1.9M4.4 10.4h1.9M17.7 10.4h1.9M6.7 5.1L8 6.4M17.3 5.1L16 6.4" stroke="#f2b75c" stroke-width="1.55"/>
+     <path d="M3.6 18.8h16.8" stroke="#a6c3d1" stroke-width="1.45"/>`
+  ),
+
+  golden_hour: illustSvg(
+    `<path d="M3 18.6h18" stroke="#e08c42" stroke-width="1.7"/>
+     <path d="M6.2 16.4a5.8 5.8 0 0 1 11.6 0z" fill="#eb893e" stroke="#2b1406" stroke-width="0.9"/>
+     <path d="M8 7.8l4-3.2 4 3.2" stroke="#f6be78" stroke-width="1.6"/>`
+  ),
+
+  dusk: illustSvg(
+    `<path d="M3 18.6h18" stroke="#d97c5a" stroke-width="1.7"/>
+     <path d="M6.4 16.4a5.6 5.6 0 0 1 11.2 0z" fill="#cc694e" stroke="#24100b" stroke-width="0.9"/>
+     <path d="M9.6 5.6L12 8l2.4-2.4" stroke="#e6a188" stroke-width="1.6"/>`
+  ),
+
+  flame_lit: illustSvg(
+    `<path d="M12 3.2c2.5 2.9 4.5 5 4.5 7.8a4.5 4.5 0 1 1-9 0c0-2.1 1.3-3.9 2.6-5.2.2 1.3 1 2.1 1.8 2.4.4-1.5.4-3.2.1-5z" fill="#e87e36" stroke="#240f05" stroke-width="1"/>
+     <path d="M12 6.8c1.4 1.6 2.5 2.9 2.5 4.4a2.5 2.5 0 1 1-5 0c0-1.2.7-2.1 1.4-2.8.2.8.6 1.2 1.1 1.4.2-1 .2-2-.0-3z" fill="#fbd07c"/>
+     <circle cx="12" cy="12.1" r="1.25" fill="#fff8e0"/>`
+  ),
+
+  fire_nearby: illustSvg(
+    `<path d="M12 3.4c2.2 2.6 4 4.5 4 7.1a4 4 0 1 1-8 0c0-1.9 1.1-3.5 2.4-4.7.2 1.2.9 1.9 1.7 2.2.4-1.4.3-2.9-.1-4.6z" fill="#eb8b3d" stroke="#261006" stroke-width="0.9"/>
+     <circle cx="12" cy="11.4" r="1.2" fill="#fff4d2"/>
+     <path d="M4.2 20.2h15.6" stroke="#e8a855" stroke-width="1.5" opacity="0.72"/>`
+  ),
+
+  // =========================================================================
+  // HUD, JOURNAL & CHROME ICONS — Crisp Dual-Tone & Navigation
+  // =========================================================================
+  compass: lineSvg(
     `<circle cx="12" cy="12" r="8.5"/>
-     <polygon points="14.8,9.2 13,13 9.2,14.8 11,11" fill="currentColor" stroke-width="1.2"/>`
+     <polygon points="15,9 13.2,13.2 9,15 10.8,10.8" fill="currentColor" stroke-width="1.15"/>`
   ),
-  backpack: wrap(
-    `<path d="M6 9a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9z"/>
-     <path d="M9 5V3.5h6V5"/>
-     <rect x="9" y="12.5" width="6" height="4.5" rx="1"/>`
+  backpack: illustSvg(
+    `<path d="M6.2 9.2a4 4 0 0 1 4-4h3.6a4 4 0 0 1 4 4v8.6a2.2 2.2 0 0 1-2.2 2.2H8.4a2.2 2.2 0 0 1-2.2-2.2V9.2z" fill="#8f5d38" stroke="#1b120c" stroke-width="1.1"/>
+     <path d="M9.2 5.2V3.6h5.6v1.6" stroke="#d4a373" stroke-width="1.5"/>
+     <rect x="8.8" y="12.6" width="6.4" height="4.6" rx="1.1" fill="#b88256" stroke="#1d130c" stroke-width="0.95"/>
+     <circle cx="12" cy="14.5" r="0.9" fill="#f2c678"/>`
   ),
-  map: wrap(
-    `<polygon points="3.5,6.5 9,4.5 15,6.5 20.5,4.5 20.5,17.5 15,19.5 9,17.5 3.5,19.5"/>
-     <path d="M9 4.5v13M15 6.5v13"/>`
+  map: illustSvg(
+    `<polygon points="3.4,6.6 9,4.4 15,6.6 20.6,4.4 20.6,17.4 15,19.6 9,17.4 3.4,19.6" fill="#d8c7a3" stroke="#1d170f" stroke-width="1.1" stroke-linejoin="round"/>
+     <polygon points="9,4.4 15,6.6 15,19.6 9,17.4" fill="#c8b48e" stroke="#1d170f" stroke-width="0.9"/>
+     <path d="M5.6 14.6c2.2-1.8 3.8-2.2 6.2-1.4 2.4.8 4.2.4 6.6-1.4" stroke="#4e8696" stroke-width="1.35"/>`
   ),
-  camera: wrap(
+  camera: lineSvg(
     `<path d="M4 8.5h3.2l1.5-2h6.6l1.5 2H20a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/>
      <circle cx="12" cy="13.5" r="3.3"/>`
   ),
-  settings: wrap(
+  settings: lineSvg(
     `<circle cx="12" cy="12" r="3"/>
      <path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8"/>`
   ),
-  flame_lit: wrap(
-    `<path d="M12 3.5c2.4 2.8 4.4 4.8 4.4 7.5a4.4 4.4 0 1 1-8.8 0c0-2 1.3-3.7 2.6-5.1.2 1.3 1 2.1 1.8 2.4.4-1.5.4-3.2 0-4.8z"/>`
-  ),
-  lock: wrap(
+  lock: lineSvg(
     `<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/>
      <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"/>`
   ),
-  check: wrap(`<polyline points="4.5,12.5 9.5,17.5 19.5,6.5" stroke-width="2"/>`),
-  close: wrap(`<path d="M6 6l12 12M18 6L6 18"/>`),
-  sparkles: wrap(
-    `<path d="M12 3l1.8 4.8L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.7L12 3z"/>
-     <path d="M18.5 14.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9.9-2.3z"/>`
+  check: lineSvg(`<polyline points="4.5,12.5 9.5,17.5 19.5,6.5" stroke-width="2.2"/>`),
+  close: lineSvg(`<path d="M6 6l12 12M18 6L6 18"/>`),
+  sparkles: illustSvg(
+    `<path d="M11.5 2.8l1.8 4.7 4.7 1.8-4.7 1.8-1.8 4.7-1.8-4.7L5 9.3l4.7-1.8 1.8-4.7z" fill="#f0bc6a" stroke="#2b1d0a" stroke-width="0.85"/>
+     <path d="M18.6 14.4l.9 2.2 2.2.9-2.2.9-.9 2.2-.9-2.2-2.2-.9 2.2-.9.9-2.2z" fill="#f8e4be"/>`
   ),
-  warning: wrap(
+  warning: lineSvg(
     `<path d="M12 3.5L21.5 20H2.5L12 3.5z"/>
      <path d="M12 10v4.5M12 17.2v.4" stroke-width="1.8"/>`
   ),
-  download: wrap(
+  download: lineSvg(
     `<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5"/>
      <path d="M4.5 18.5h15"/>`
   ),
-  eye: wrap(
+  eye: lineSvg(
     `<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/>
      <circle cx="12" cy="12" r="2.8"/>`
   ),
-  letterbox: wrap(
+  eye_off: lineSvg(
+    `<path d="M3 3l18 18"/>
+     <path d="M10.5 6.2A9.5 9.5 0 0 1 21.5 12a13.4 13.4 0 0 1-3 3.4M6.4 6.8A13.3 13.3 0 0 0 2.5 12s3.5 6 9.5 6c1.7 0 3.2-.4 4.5-1.1"/>`
+  ),
+  letterbox: lineSvg(
     `<rect x="3" y="5" width="18" height="14" rx="1.5"/>
      <path d="M3 8.5h18M3 15.5h18"/>`
   ),
-  book: wrap(
-    `<path d="M4.5 5.5A2.5 2.5 0 0 1 7 3h13v16H7a2.5 2.5 0 0 0-2.5 2V5.5z"/>
-     <path d="M4.5 18.5A2.5 2.5 0 0 1 7 16h13"/>
-     <path d="M9 8h7M9 12h5"/>`
+  book: illustSvg(
+    `<path d="M4.4 5.6A2.6 2.6 0 0 1 7 3h12.8v16.4H7a2.6 2.6 0 0 0-2.6 2V5.6z" fill="#a8744a" stroke="#1c120b" stroke-width="1.05"/>
+     <path d="M6.8 4.6h11.4v12.2H6.8z" fill="#eadbc0"/>
+     <path d="M9 8h6.8M9 11.4h5" stroke="#6c5239" stroke-width="1.25"/>
+     <path d="M4.6 19.2c.4-.9 1.3-1.4 2.4-1.4h12.4v1.8H7c-1.1 0-2 .4-2.4 1.1z" fill="#7a5032"/>`
   ),
-  arrow_right: wrap(`<path d="M5 12h14M13 6l6 6-6 6"/>`),
-  skull: wrap(
-    `<path d="M6 11.5a6 6 0 1 1 12 0c0 2.2-1.2 3.8-3 4.5V19a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-3c-1.8-.7-3-2.3-3-4.5z"/>
-     <circle cx="9.5" cy="11.5" r="1.3" fill="currentColor" stroke="none"/>
-     <circle cx="14.5" cy="11.5" r="1.3" fill="currentColor" stroke="none"/>`
+  arrow_right: lineSvg(`<path d="M5 12h14M13 6l6 6-6 6"/>`),
+  skull: illustSvg(
+    `<path d="M6 11.4a6 6 0 1 1 12 0c0 2.3-1.3 3.9-3.1 4.6v3.1a1 1 0 0 1-1 1h-3.8a1 1 0 0 1-1-1V16C7.3 15.3 6 13.7 6 11.4z" fill="#c8d6de" stroke="#131c22" stroke-width="1.05"/>
+     <circle cx="9.5" cy="11.4" r="1.45" fill="#162026"/>
+     <circle cx="14.5" cy="11.4" r="1.45" fill="#162026"/>
+     <path d="M11.1 14.6h1.8L12 13z" fill="#162026"/>`
   ),
-  fire_nearby: wrap(
-    `<path d="M12 3.5c2.1 2.4 3.8 4.2 3.8 6.7a3.8 3.8 0 1 1-7.6 0c0-1.8 1.1-3.2 2.3-4.4.2 1.1.8 1.8 1.6 2.1.4-1.4.3-2.8-.1-4.4z"/>
-     <path d="M4 20h16" stroke-width="1.5" opacity="0.6"/>`
+  hud_toggle: lineSvg(
+    `<rect x="3" y="4.5" width="18" height="15" rx="2"/>
+     <path d="M7 9h4M7 12h10M7 15h6" stroke-width="1.45"/>`
   ),
-  eye_off: wrap(
-    `<path d="M3 3l18 18"/>
-     <path d="M10.5 6.2A9.5 9.5 0 0 1 21.5 12a13.4 13.4 0 0 1-3 3.4M6.4 6.8A13.3 13.3 0 0 0 2.5 12s3.5 6 9.5 6c1.7 0 3.2-.4 4.5-1.1"/>`
+  title_home: lineSvg(
+    `<path d="M3.5 11.5L12 4l8.5 7.5"/>
+     <path d="M6 10.5V20h12v-9.5"/>
+     <path d="M10 20v-5h4v5"/>`
   ),
 } as const;
 
@@ -278,7 +460,7 @@ export function iconForTool(slot: ToolSlot): string {
   return ICONS[slot] ?? ICONS.hands;
 }
 
-export function iconForItem(id: ItemId): string {
+export function iconForItem(id: ItemId | string): string {
   switch (id) {
     case 'wood':
       return ICONS.wood;
@@ -314,7 +496,25 @@ export function iconForItem(id: ItemId): string {
       return ICONS.canteen;
     case 'boiled_water':
       return ICONS.boiled_water;
+    case 'deer_hide':
+      return ICONS.deer_hide;
+    case 'deer_cloak':
+    case 'warm_cloak':
+    case 'wool_cloak':
+      return ICONS.deer_cloak;
+    case 'alpine_poncho':
+    case 'rain_poncho':
+    case 'poncho':
+      return ICONS.alpine_poncho;
+    case 'fur_wrap':
+    case 'gloves':
+    case 'wrap':
+      return ICONS.fur_wrap;
     default:
+      if (id.includes('cloak')) return ICONS.deer_cloak;
+      if (id.includes('poncho')) return ICONS.alpine_poncho;
+      if (id.includes('wrap') || id.includes('glove')) return ICONS.fur_wrap;
+      if (id.includes('hide') || id.includes('pelt')) return ICONS.deer_hide;
       return ICONS.backpack;
   }
 }
@@ -323,7 +523,7 @@ export function iconForStructure(type: StructureType): string {
   return ICONS[type] ?? ICONS.campfire;
 }
 
-export function iconForRecipe(id: RecipeId): string {
+export function iconForRecipe(id: RecipeId | string): string {
   switch (id) {
     case 'axe':
       return ICONS.axe;
@@ -347,12 +547,37 @@ export function iconForRecipe(id: RecipeId): string {
       return ICONS.cooked_fish;
     case 'herb_poultice':
       return ICONS.herb;
+    case 'deer_cloak':
+    case 'warm_cloak':
+    case 'wool_cloak':
+      return ICONS.deer_cloak;
+    case 'alpine_poncho':
+    case 'rain_poncho':
+      return ICONS.alpine_poncho;
+    case 'fur_wrap':
+      return ICONS.fur_wrap;
     default:
-      return ICONS.backpack;
+      return iconForItem(id);
   }
 }
 
-export function iconForWeather(w: WeatherType): string {
+export function iconForWeather(w: WeatherType, isNight = false): string {
+  if (isNight) {
+    switch (w) {
+      case 'clear':
+        return ICONS.night;
+      case 'misty':
+        return ICONS.night_mist;
+      case 'overcast':
+        return ICONS.night_cloud;
+      case 'rain':
+        return ICONS.night_rain;
+      case 'storm':
+        return ICONS.storm;
+      default:
+        return ICONS.night;
+    }
+  }
   return ICONS[w] ?? ICONS.clear;
 }
 

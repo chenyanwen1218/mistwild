@@ -3,7 +3,9 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { ASSET_MANIFEST, ModelManifestEntry, PbrMaterialKey } from './manifest';
 import {
+  createAlpineFoliageClusterTexture,
   createCausticsTexture,
+  createConiferSpeciesSprigTexture,
   createContactShadowTexture,
   createDetailNoiseTexture,
   createFernFoliageTexture,
@@ -27,8 +29,24 @@ export interface FoliageAssets {
   needleAlbedo: THREE.Texture;
   needleNormal: THREE.Texture;
   needleRoughness: THREE.Texture;
+  spruceNeedleAlbedo: THREE.Texture;
+  spruceNeedleNormal: THREE.Texture;
+  spruceNeedleRoughness: THREE.Texture;
+  firNeedleAlbedo: THREE.Texture;
+  firNeedleNormal: THREE.Texture;
+  firNeedleRoughness: THREE.Texture;
+  pineNeedleAlbedo: THREE.Texture;
+  pineNeedleNormal: THREE.Texture;
+  pineNeedleRoughness: THREE.Texture;
   fernAlbedo: THREE.Texture;
   grassAlbedo: THREE.Texture;
+  shrubLeafAlbedo: THREE.Texture;
+  berryLeafAlbedo: THREE.Texture;
+  flowerDaisyAlbedo: THREE.Texture;
+  flowerLupineAlbedo: THREE.Texture;
+  flowerButtercupAlbedo: THREE.Texture;
+  grassBladeAlbedo: THREE.Texture;
+  reedBladeAlbedo: THREE.Texture;
 }
 
 export interface ToolMaterialAssets {
@@ -67,8 +85,171 @@ export interface LoadedAssets {
 
 const ALL_PBR_KEYS: PbrMaterialKey[] = ['forest', 'grass', 'gravel', 'rock', 'snow', 'bark', 'wood'];
 
+/**
+ * Ensures a BufferGeometry has a `uv1` vertex attribute required for `aoMap` (channel 1) in Three.js r172+.
+ * If `uv1` already exists, returns the geometry unchanged.
+ */
+export function ensureUv1(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+  if (geometry.getAttribute('uv1')) return geometry;
+  const uv = geometry.getAttribute('uv');
+  if (uv && uv.itemSize === 2) {
+    const copy = new Float32Array(uv.count * 2);
+    if (uv instanceof THREE.BufferAttribute || uv instanceof THREE.InterleavedBufferAttribute) {
+      for (let i = 0; i < uv.count; i++) {
+        copy[i * 2] = uv.getX(i);
+        copy[i * 2 + 1] = uv.getY(i);
+      }
+    }
+    geometry.setAttribute('uv1', new THREE.BufferAttribute(copy, 2));
+  } else {
+    const pos = geometry.getAttribute('position');
+    const count = pos ? pos.count : 0;
+    geometry.setAttribute('uv1', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+  return geometry;
+}
+
+/**
+ * Helper to configure AO map channel consistently for geometries that guarantee `uv1`.
+ */
+export function cloneAoMapForUv1(aoTex: THREE.Texture | null | undefined): THREE.Texture | null {
+  if (!aoTex) return null;
+  const cloned = aoTex.clone();
+  cloned.channel = 1;
+  cloned.needsUpdate = true;
+  return cloned;
+}
+
+/**
+ * Extracts a normalized GLTF model Group into instancing-ready { geometry, material } entries
+ * with all nested transforms baked into geometry and `uv1` guaranteed for `aoMap`.
+ * Does NOT mutate the source GLTF model.
+ */
+export function extractInstancedPartsFromGltf(
+  model: THREE.Group
+): Array<{ geometry: THREE.BufferGeometry; material: THREE.Material | THREE.Material[] }> {
+  const parts: Array<{ geometry: THREE.BufferGeometry; material: THREE.Material | THREE.Material[] }> = [];
+  model.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(model.matrixWorld).invert();
+
+  model.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const relMatrix = new THREE.Matrix4().multiplyMatrices(invRoot, obj.matrixWorld);
+    const geo = obj.geometry.clone();
+    geo.applyMatrix4(relMatrix);
+    ensureUv1(geo);
+    if (!geo.getAttribute('normal')) {
+      geo.computeVertexNormals();
+    }
+    parts.push({ geometry: geo, material: obj.material });
+  });
+
+  return parts;
+}
+
+/**
+ * Merges all sub-meshes of a normalized GLTF Group (e.g. `fern.gltf` with 4 primitives)
+ * sharing the same material into a single BufferGeometry (1 Draw Call for InstancedMesh!).
+ */
+export function mergeGltfModelToSingleGeometry(model: THREE.Group): {
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material;
+} | null {
+  const parts = extractInstancedPartsFromGltf(model);
+  if (parts.length === 0) return null;
+
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (const p of parts) {
+    const pos = p.geometry.getAttribute('position');
+    if (!pos) continue;
+    totalVerts += pos.count;
+    totalIdx += p.geometry.index ? p.geometry.index.count : pos.count;
+  }
+  if (totalVerts === 0) return null;
+
+  const posArr = new Float32Array(totalVerts * 3);
+  const normArr = new Float32Array(totalVerts * 3);
+  const uvArr = new Float32Array(totalVerts * 2);
+  const uv1Arr = new Float32Array(totalVerts * 2);
+  const idxArr = new Uint32Array(totalIdx);
+
+  let vOff = 0;
+  let iOff = 0;
+  for (const p of parts) {
+    const pos = p.geometry.getAttribute('position');
+    const norm = p.geometry.getAttribute('normal');
+    const uv = p.geometry.getAttribute('uv');
+    const uv1 = p.geometry.getAttribute('uv1');
+    const count = pos.count;
+
+    for (let i = 0; i < count; i++) {
+      posArr[(vOff + i) * 3] = pos.getX(i);
+      posArr[(vOff + i) * 3 + 1] = pos.getY(i);
+      posArr[(vOff + i) * 3 + 2] = pos.getZ(i);
+
+      if (norm) {
+        normArr[(vOff + i) * 3] = norm.getX(i);
+        normArr[(vOff + i) * 3 + 1] = norm.getY(i);
+        normArr[(vOff + i) * 3 + 2] = norm.getZ(i);
+      } else {
+        normArr[(vOff + i) * 3 + 1] = 1;
+      }
+
+      if (uv) {
+        uvArr[(vOff + i) * 2] = uv.getX(i);
+        uvArr[(vOff + i) * 2 + 1] = uv.getY(i);
+      }
+      if (uv1) {
+        uv1Arr[(vOff + i) * 2] = uv1.getX(i);
+        uv1Arr[(vOff + i) * 2 + 1] = uv1.getY(i);
+      } else if (uv) {
+        uv1Arr[(vOff + i) * 2] = uv.getX(i);
+        uv1Arr[(vOff + i) * 2 + 1] = uv.getY(i);
+      }
+    }
+
+    if (p.geometry.index) {
+      const idx = p.geometry.index;
+      for (let k = 0; k < idx.count; k++) {
+        idxArr[iOff + k] = idx.getX(k) + vOff;
+      }
+      iOff += idx.count;
+    } else {
+      for (let k = 0; k < count; k++) {
+        idxArr[iOff + k] = vOff + k;
+      }
+      iOff += count;
+    }
+
+    p.geometry.dispose();
+    vOff += count;
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  merged.setAttribute('uv1', new THREE.BufferAttribute(uv1Arr, 2));
+  merged.setIndex(new THREE.BufferAttribute(idxArr, 1));
+  merged.computeBoundingBox();
+  merged.computeBoundingSphere();
+
+  const firstMat = Array.isArray(parts[0].material) ? parts[0].material[0] : parts[0].material;
+  return { geometry: merged, material: firstMat };
+}
+
 export class TextureLibrary {
   private disposed = false;
+  private cachedProcedural: {
+    detailNoise: THREE.Texture;
+    waterNormal: THREE.Texture;
+    caustics: THREE.Texture;
+    contactShadow: THREE.Texture;
+    particles: LoadedAssets['particles'];
+    foliage: FoliageAssets;
+    tools: ToolMaterialAssets;
+  } | null = null;
 
   async load(
     renderer: THREE.WebGLRenderer,
@@ -101,40 +282,86 @@ export class TextureLibrary {
     };
 
     // ------------------------------------------------------------------------
-    // Stage 1: Synthesize specialized organic detail, foliage, particles & tools
+    // Stage 1: Synthesize specialized organic detail, botanical foliage, particles & tools
     // ------------------------------------------------------------------------
-    report(0.06, '正在合成有机水波、焦散、针叶与工具微表面...');
-    await this.yieldFrame();
+    let detailNoise: THREE.Texture;
+    let waterNormal: THREE.Texture;
+    let caustics: THREE.Texture;
+    let contactShadow: THREE.Texture;
+    let foliage: FoliageAssets;
+    let particles: LoadedAssets['particles'];
+    let tools: ToolMaterialAssets;
 
-    const detailNoise = createDetailNoiseTexture(renderer);
-    const waterNormal = createWaterNormalTexture(renderer);
-    const caustics = createCausticsTexture(renderer);
-    const contactShadow = createContactShadowTexture(renderer);
+    if (this.cachedProcedural) {
+      ({ detailNoise, waterNormal, caustics, contactShadow, particles, foliage, tools } = this.cachedProcedural);
+    } else {
+      report(0.06, '正在合成有机水波、焦散与微表面...');
+      await this.yieldFrame();
 
-    report(0.16, '正在绘制云杉针叶、林间蕨类与高山草甸纹理...');
-    await this.yieldFrame();
+      detailNoise = createDetailNoiseTexture(renderer);
+      waterNormal = createWaterNormalTexture(renderer);
+      caustics = createCausticsTexture(renderer);
+      contactShadow = createContactShadowTexture(renderer);
 
-    const needleSet = createNeedleFoliageTexture(renderer);
-    const fernAlbedo = createFernFoliageTexture(renderer);
-    const grassAlbedo = createGrassBladeTexture(renderer);
-    const foliage: FoliageAssets = {
-      needleAlbedo: needleSet.albedo,
-      needleNormal: needleSet.normal,
-      needleRoughness: needleSet.roughness,
-      fernAlbedo,
-      grassAlbedo,
-    };
+      report(0.15, '正在绘制 1024px 高山云杉针叶、灌木、野花与草甸纹理...');
+      await this.yieldFrame();
 
-    report(0.25, '正在锻造铁器、燧石、皮革与帆布 PBR 材质...');
-    await this.yieldFrame();
+      const spruceNeedle = createNeedleFoliageTexture(renderer);
+      const firNeedle = createConiferSpeciesSprigTexture(renderer, 'fir');
+      const pineNeedle = createConiferSpeciesSprigTexture(renderer, 'pine');
+      const fernAlbedo = createFernFoliageTexture(renderer);
+      const grassBladeAlbedo = createGrassBladeTexture(renderer);
+      const shrubLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'shrub');
+      const berryLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'berry_leaf');
+      const flowerDaisyAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_daisy');
+      const flowerLupineAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_lupine');
+      const flowerButtercupAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_buttercup');
+      const reedBladeAlbedo = createAlpineFoliageClusterTexture(renderer, 'reed_blade');
 
-    const particles = {
-      smoke: createSoftParticleTexture(renderer, 'smoke'),
-      spark: createSoftParticleTexture(renderer, 'spark'),
-      mist: createSoftParticleTexture(renderer, 'mist'),
-      rain: createSoftParticleTexture(renderer, 'rain'),
-    };
-    const tools = createToolPbrTextures(renderer);
+      foliage = {
+        needleAlbedo: spruceNeedle.albedo,
+        needleNormal: spruceNeedle.normal,
+        needleRoughness: spruceNeedle.roughness,
+        spruceNeedleAlbedo: spruceNeedle.albedo,
+        spruceNeedleNormal: spruceNeedle.normal,
+        spruceNeedleRoughness: spruceNeedle.roughness,
+        firNeedleAlbedo: firNeedle.albedo,
+        firNeedleNormal: firNeedle.normal,
+        firNeedleRoughness: firNeedle.roughness,
+        pineNeedleAlbedo: pineNeedle.albedo,
+        pineNeedleNormal: pineNeedle.normal,
+        pineNeedleRoughness: pineNeedle.roughness,
+        fernAlbedo,
+        grassAlbedo: grassBladeAlbedo,
+        shrubLeafAlbedo,
+        berryLeafAlbedo,
+        flowerDaisyAlbedo,
+        flowerLupineAlbedo,
+        flowerButtercupAlbedo,
+        grassBladeAlbedo,
+        reedBladeAlbedo,
+      };
+
+      report(0.25, '正在锻造铁器、燧石、皮革与帆布 PBR 材质...');
+      await this.yieldFrame();
+
+      particles = {
+        smoke: createSoftParticleTexture(renderer, 'smoke'),
+        spark: createSoftParticleTexture(renderer, 'spark'),
+        mist: createSoftParticleTexture(renderer, 'mist'),
+        rain: createSoftParticleTexture(renderer, 'rain'),
+      };
+      tools = createToolPbrTextures(renderer);
+      this.cachedProcedural = {
+        detailNoise,
+        waterNormal,
+        caustics,
+        contactShadow,
+        particles,
+        foliage,
+        tools,
+      };
+    }
 
     // ------------------------------------------------------------------------
     // Stage 2: Load 7 genuine CC0 Poly Haven 1K PBR texture sets (with fallback)
@@ -210,7 +437,7 @@ export class TextureLibrary {
     }
 
     // ------------------------------------------------------------------------
-    // Stage 4: Load photoscanned CC0 GLTF nature props (offline local files)
+    // Stage 4: Load decimated photoscanned CC0 GLTF nature props (offline local files)
     // ------------------------------------------------------------------------
     report(0.76, '正在载入实扫苔岩、老树桩、倒木、林蕨与营火石圈...');
     await this.yieldFrame();
@@ -276,7 +503,7 @@ export class TextureLibrary {
     };
   }
 
-  private createNeutralWhiteTexture(renderer: THREE.WebGLRenderer): THREE.Texture {
+  private createNeutralWhiteTexture(_renderer: THREE.WebGLRenderer): THREE.Texture {
     const data = new Uint8Array([255, 255, 255, 255]);
     const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
     tex.colorSpace = THREE.NoColorSpace;
@@ -291,7 +518,7 @@ export class TextureLibrary {
    * - Grounded flush on y = 0
    * - Horizontally centered on (x = 0, z = 0)
    * - Proportionally scaled to natural alpine world meters (stored in userData.dimensions)
-   * - Shadows, PBR texture color spaces & anisotropy properly configured
+   * - Shadows, PBR texture color spaces, `uv1` for `aoMap`, & anisotropy properly configured
    */
   private normalizeGltfModel(
     rawScene: THREE.Group,
@@ -305,7 +532,8 @@ export class TextureLibrary {
 
     rawScene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      obj.castShadow = true;
+      ensureUv1(obj.geometry);
+      obj.castShadow = !hasAlphaCutout && key !== 'fern';
       obj.receiveShadow = true;
 
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -334,19 +562,26 @@ export class TextureLibrary {
         }
         if (mat.aoMap) {
           mat.aoMap.colorSpace = THREE.NoColorSpace;
+          mat.aoMap.channel = 1;
           mat.aoMap.anisotropy = maxAniso;
           mat.aoMap.needsUpdate = true;
         }
 
         // Natural matte-outdoor PBR calibration for photoscanned alpine props
-        mat.envMapIntensity = 0.85;
+        mat.envMapIntensity = 0.82;
+        mat.metalness = 0.0;
+        mat.emissive = new THREE.Color(0x000000);
+        mat.emissiveIntensity = 0.0;
 
         if (hasAlphaCutout || mat.alphaTest > 0 || mat.transparent) {
           mat.alphaTest = 0.42;
+          mat.alphaToCoverage = true;
           mat.transparent = false;
           mat.depthWrite = true;
           mat.side = THREE.DoubleSide;
-          obj.castShadow = true;
+          mat.roughness = 0.78;
+          mat.envMapIntensity = 0.55;
+          obj.castShadow = false;
         }
         mat.needsUpdate = true;
       }

@@ -12,6 +12,21 @@ export interface MinimapRenderOptions {
 type HeightSamplerFn = (x: number, z: number) => number;
 type WaterLevelFn = (x: number, z: number) => number;
 
+interface MapBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  span: number;
+}
+
+interface Rect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 /**
  * Deterministic hash & smooth value noise fallback matching the 440m x 440m MISTWILD alpine valley.
  * Used immediately on construction and seamlessly replaced when TerrainSystem supplies getHeight(x, z).
@@ -157,11 +172,14 @@ export function estimateValleyHeight(x: number, z: number): number {
 export class MinimapRenderer {
   private heightSampler: HeightSamplerFn;
   private waterLevelSampler: WaterLevelFn | null = null;
-  private cachedBaseCanvas: HTMLCanvasElement | null = null;
+  private cachedMasterCanvas: HTMLCanvasElement | null = null;
   private cachedBaseKey = '';
   private cachedGrid: Float32Array | null = null;
   private cachedWaterMask: Float32Array | null = null;
-  private readonly sampleGridRes = 160;
+  private cachedMaxLandElev = 48;
+  private cachedSummitElev = 34;
+  private readonly sampleGridRes = 176;
+  private readonly masterRes = 640;
 
   constructor() {
     this.heightSampler = estimateValleyHeight;
@@ -178,7 +196,7 @@ export class MinimapRenderer {
   }
 
   invalidateCache(): void {
-    this.cachedBaseCanvas = null;
+    this.cachedMasterCanvas = null;
     this.cachedBaseKey = '';
     this.cachedGrid = null;
     this.cachedWaterMask = null;
@@ -189,9 +207,9 @@ export class MinimapRenderer {
   }
 
   /**
-   * Renders the complete 440m x 440m dark pine-parchment topographic expedition map
-   * with elevation contours, Mirrorwater Tarn, winding mountain creek, forest hints,
-   * 5 landmark markers, built campfires/shelters/cairns, and rotating player heading arrow.
+   * Renders the alpine parchment topographic expedition map with Swiss-survey elevation bands,
+   * crisp lake bathymetry, dotted wilderness footpaths, non-overlapping cartographic labels,
+   * glowing discovered landmark diamonds, subtle undiscovered compass rings, and player arrow.
    */
   render(
     canvas: HTMLCanvasElement,
@@ -209,48 +227,86 @@ export class MinimapRenderer {
     const h = canvas.height;
     const minDim = Math.min(w, h);
     const isCompact = minDim < 220;
-    const margin = Math.max(6, Math.round(minDim * (isCompact ? 0.065 : 0.05)));
+    const margin = Math.max(6, Math.round(minDim * (isCompact ? 0.062 : 0.042)));
     const mapW = w - margin * 2;
     const mapH = h - margin * 2;
 
-    const toX = (wx: number) => margin + ((wx + WORLD_CONFIG.HALF_SIZE) / WORLD_CONFIG.SIZE) * mapW;
-    const toY = (wz: number) => margin + ((wz + WORLD_CONFIG.HALF_SIZE) / WORLD_CONFIG.SIZE) * mapH;
-
-    // 1. Cartographic dark pine-parchment frame background
-    ctx.save();
-    ctx.clearRect(0, 0, w, h);
-
-    // Deep pine-parchment outer border
-    const bgGrad = ctx.createLinearGradient(0, 0, w, h);
-    bgGrad.addColorStop(0, '#141e19');
-    bgGrad.addColorStop(0.5, '#0f1714');
-    bgGrad.addColorStop(1, '#131c18');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle outer hairline frame
-    ctx.strokeStyle = 'rgba(218, 198, 162, 0.24)';
-    ctx.lineWidth = Math.max(1, minDim / 240);
-    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
-
-    // 2. Cached topographic base layer (contours, hillshading, lake, creek, forest texture)
-    const baseCanvas = this.getOrBuildBaseLayer(mapW, mapH);
-    ctx.drawImage(baseCanvas, margin, margin, mapW, mapH);
-
-    // 3. Map neatline border & subtle coordinate grid ticks
-    this.drawMapFrameAndGrid(ctx, w, h, margin, mapW, mapH, isCompact);
-
-    // 4. Compass rose (North indicator) & scale bar
-    this.drawCompassAndScale(ctx, w, h, margin, mapW, mapH, isCompact);
-
-    // 5. Built structures (campfires, shelters, cairns)
     const playerPos = options?.playerPos ?? snapshot.player.position;
     const playerYaw = options?.playerYaw ?? snapshot.player.yaw;
     const structures =
       options?.structures ??
       (snapshot as GameSnapshot & { structures?: PlacedStructure[] }).structures ??
       [];
+    const landmarks =
+      snapshot.landmarks && snapshot.landmarks.length > 0 ? snapshot.landmarks : DEFAULT_LANDMARKS;
 
+    // Choose cartographic world window:
+    // - Compact HUD minimap: full 440m x 440m valley overview
+    // - Full Field Map: curated alpine valley sheet (~216m x 216m around landmarks & lake)
+    //   that smoothly expands to encompass the player or built structures if far out!
+    const bounds = this.computeMapBounds(isCompact, playerPos, structures);
+
+    const toX = (wx: number) => margin + ((wx - bounds.minX) / bounds.span) * mapW;
+    const toY = (wz: number) => margin + ((wz - bounds.minZ) / bounds.span) * mapH;
+
+    // 1. Warm alpine parchment survey matting (Ghost of Tsushima / Swiss Alpine Survey style)
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+
+    if (isCompact) {
+      const bgGrad = ctx.createLinearGradient(0, 0, w, h);
+      bgGrad.addColorStop(0, '#161f1a');
+      bgGrad.addColorStop(1, '#0f1612');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, w, h);
+    } else {
+      // Luminous vintage alpine linen parchment sheet border
+      const pGrad = ctx.createLinearGradient(0, 0, w, h);
+      pGrad.addColorStop(0, '#dfd3bc');
+      pGrad.addColorStop(0.5, '#d3c4a8');
+      pGrad.addColorStop(1, '#c6b596');
+      ctx.fillStyle = pGrad;
+      ctx.fillRect(0, 0, w, h);
+
+      // Subtle tactile paper speckling along margin
+      ctx.fillStyle = 'rgba(116, 94, 66, 0.08)';
+      for (let i = 0; i < 90; i++) {
+        const gx = hash2(i * 1.7, 3.1) * w;
+        const gy = hash2(i * 2.3, 7.7) * h;
+        ctx.fillRect(gx, gy, 1.5, 1.5);
+      }
+    }
+
+    // 2. Cached high-resolution alpine cartography base cropped cleanly to world bounds
+    const master = this.getOrBuildMasterMap();
+    const fullHalf = WORLD_CONFIG.HALF_SIZE;
+    const fullSize = WORLD_CONFIG.SIZE;
+    const srcX = ((bounds.minX + fullHalf) / fullSize) * this.masterRes;
+    const srcY = ((bounds.minZ + fullHalf) / fullSize) * this.masterRes;
+    const srcSize = (bounds.span / fullSize) * this.masterRes;
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(master, srcX, srcY, srcSize, srcSize, margin, margin, mapW, mapH);
+    ctx.restore();
+
+    // 3. Clip interior map layer for trails, stippling-in-view, structures, landmarks & player
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(margin, margin, mapW, mapH);
+    ctx.clip();
+
+    // Subtle cartographic coordinate grid across visible map window
+    this.drawVisibleGrid(ctx, margin, margin, mapW, mapH, bounds, toX, toY, isCompact);
+
+    // Subtle dotted wilderness footpaths connecting the 5 alpine landmarks
+    this.drawWildernessFootpaths(ctx, landmarks, toX, toY, isCompact);
+
+    // 4. Map neatline border & coordinate ticks
+    this.drawMapFrameAndGrid(ctx, w, h, margin, mapW, mapH, isCompact);
+
+    // 5. Built structures (campfires, shelters, cairns)
     this.drawStructures(
       ctx,
       structures,
@@ -261,12 +317,42 @@ export class MinimapRenderer {
       playerPos,
       playerYaw,
       options?.playerWarmingByFire ?? snapshot.vitals.isWarmingByFire,
-      options?.nearestFireDistance ?? snapshot.nearestFireDistance
+      options?.nearestFireDistance ?? snapshot.nearestFireDistance,
+      isCompact
     );
 
-    // 6. Five landmarks (discovered = glowing amber diamond + Chinese name; undiscovered = subtle compass mark)
-    const landmarks =
-      snapshot.landmarks && snapshot.landmarks.length > 0 ? snapshot.landmarks : DEFAULT_LANDMARKS;
+    // 6. Build collision registry (placedRects) BEFORE drawing ANY labels!
+    //    Fixes the v1 bug where 未知印记 overlapped 镜水冰湖!
+    const playerMapX = toX(playerPos.x);
+    const playerMapY = toY(playerPos.z);
+    const padR = isCompact ? 7 : 13;
+    const placedRects: Rect[] = [
+      { x1: playerMapX - padR, y1: playerMapY - padR, x2: playerMapX + padR, y2: playerMapY + padR },
+      // Reserve top-right compass rose zone
+      {
+        x1: w - margin - (isCompact ? 26 : 52),
+        y1: margin,
+        x2: w - margin,
+        y2: margin + (isCompact ? 26 : 54),
+      },
+      // Reserve bottom-left scale bar on full Field Map
+      ...(!isCompact
+        ? [
+            {
+              x1: margin,
+              y1: margin + mapH - 34,
+              x2: margin + 128,
+              y2: margin + mapH,
+            },
+          ]
+        : []),
+    ];
+
+    // 7. Geographic cartographic calligraphy (镜水冰湖, 山溪) — drawn & registered FIRST!
+    this.drawGeographicLabels(ctx, landmarks, toX, toY, w, h, margin, isCompact, placedRects);
+
+    // 8. Five landmarks (discovered = glowing warm amber diamond + crisp Chinese name;
+    //    undiscovered = clean dotted compass-rose ring + minimal whisper '？')
     this.drawLandmarks(
       ctx,
       landmarks,
@@ -276,28 +362,96 @@ export class MinimapRenderer {
       h,
       margin,
       isCompact,
-      toX(snapshot.player.position.x),
-      toY(snapshot.player.position.z)
+      playerMapX,
+      playerMapY,
+      placedRects
     );
 
-    // 7. Rotating player heading arrow + subtle FOV view cone
-    this.drawPlayerMarker(ctx, playerPos, playerYaw, toX, toY, minDim);
+    // 9. Rotating player expedition heading arrow + subtle FOV view cone
+    this.drawPlayerMarker(ctx, playerPos, playerYaw, toX, toY, minDim, isCompact);
 
-    // 8. Subtle parchment vignette inside map frame
+    // 10. Gentle warm parchment vignette inside neatline
     const vig = ctx.createRadialGradient(
       w * 0.5,
       h * 0.5,
-      minDim * 0.28,
+      minDim * 0.32,
       w * 0.5,
       h * 0.5,
-      minDim * 0.72
+      minDim * 0.76
     );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(6, 10, 8, 0.34)');
+    if (isCompact) {
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(10, 16, 13, 0.28)');
+    } else {
+      vig.addColorStop(0, 'rgba(255, 248, 234, 0)');
+      vig.addColorStop(1, 'rgba(118, 92, 58, 0.22)');
+    }
     ctx.fillStyle = vig;
     ctx.fillRect(margin, margin, mapW, mapH);
 
+    ctx.restore(); // end interior clip
+
+    // 11. Compass North Rose & Scale Bar (drawn crisply on top of neatline)
+    this.drawCompassAndScale(ctx, w, h, margin, mapW, mapH, bounds, isCompact);
+
+    // Outer crisp hairline frame
+    ctx.strokeStyle = isCompact ? 'rgba(232, 208, 170, 0.34)' : 'rgba(92, 74, 50, 0.52)';
+    ctx.lineWidth = Math.max(1, minDim / 280);
+    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
+
     ctx.restore();
+  }
+
+  private computeMapBounds(
+    isCompact: boolean,
+    playerPos: Vec3,
+    structures: PlacedStructure[]
+  ): MapBounds {
+    const half = WORLD_CONFIG.HALF_SIZE;
+    const fullSize = WORLD_CONFIG.SIZE;
+
+    if (isCompact) {
+      return { minX: -half, maxX: half, minZ: -half, maxZ: half, span: fullSize };
+    }
+
+    // Curated alpine valley window: frames all 5 landmarks + Mirrorwater Tarn + creek + ridges
+    // without showing the artificial outer crater boundary of the 440x440 terrain box!
+    let minX = -106;
+    let maxX = 100;
+    let minZ = -120;
+    let maxZ = 86;
+
+    const includePt = (x: number, z: number, pad = 18) => {
+      if (x - pad < minX) minX = x - pad;
+      if (x + pad > maxX) maxX = x + pad;
+      if (z - pad < minZ) minZ = z - pad;
+      if (z + pad > maxZ) maxZ = z + pad;
+    };
+
+    includePt(playerPos.x, playerPos.z, 20);
+    for (const s of structures) {
+      includePt(s.x, s.z, 16);
+    }
+    for (const lm of DEFAULT_LANDMARKS) {
+      includePt(lm.position.x, lm.position.z, 20);
+    }
+
+    // Enforce square aspect ratio and clamp inside [-half, +half]
+    let span = Math.max(maxX - minX, maxZ - minZ, 206);
+    span = Math.min(fullSize, Math.ceil(span));
+
+    let cx = (minX + maxX) * 0.5;
+    let cz = (minZ + maxZ) * 0.5;
+    cx = Math.max(-half + span * 0.5, Math.min(half - span * 0.5, cx));
+    cz = Math.max(-half + span * 0.5, Math.min(half - span * 0.5, cz));
+
+    return {
+      minX: cx - span * 0.5,
+      maxX: cx + span * 0.5,
+      minZ: cz - span * 0.5,
+      maxZ: cz + span * 0.5,
+      span,
+    };
   }
 
   private ensureSampleGrid(): { heights: Float32Array; water: Float32Array; res: number } {
@@ -310,6 +464,7 @@ export class MinimapRenderer {
 
     const half = WORLD_CONFIG.HALF_SIZE;
     const size = WORLD_CONFIG.SIZE;
+    let maxLand = 22;
 
     for (let gz = 0; gz < res; gz++) {
       const wz = -half + ((gz + 0.5) / res) * size;
@@ -323,33 +478,38 @@ export class MinimapRenderer {
         if (this.waterLevelSampler) {
           const wl = this.waterLevelSampler(wx, wz);
           if (wl > -50 && ht < wl + 0.08) {
-            isWater = Math.max(0.15, Math.min(1, (wl - ht) / 3.5 + 0.22));
+            isWater = Math.max(0.18, Math.min(1, (wl - ht) / 3.6 + 0.25));
           }
         } else {
           const ld = lakeNormalizedDist(wx, wz);
           const cd = distToCreek(wx, wz);
           const hasCustomHeight = this.heightSampler !== estimateValleyHeight;
-          if (ht < WORLD_CONFIG.LAKE_LEVEL && (hasCustomHeight ? ld < 1.55 : ld < 1.15)) {
-            isWater = Math.max(0.18, Math.min(1, (WORLD_CONFIG.LAKE_LEVEL - ht) / 4.2 + 0.24));
-          } else if (cd < 2.1 && wz > -122 && wz < -36) {
-            isWater = Math.max(0.25, 1 - cd / 2.4);
+          if (ht < WORLD_CONFIG.LAKE_LEVEL && (hasCustomHeight ? ld < 1.55 : ld < 1.18)) {
+            isWater = Math.max(0.2, Math.min(1, (WORLD_CONFIG.LAKE_LEVEL - ht) / 4.2 + 0.26));
+          } else if (cd < 2.2 && wz > -124 && wz < -35) {
+            isWater = Math.max(0.28, 1 - cd / 2.5);
           }
         }
         water[idx] = isWater;
+        if (isWater < 0.05 && ht > maxLand) maxLand = ht;
       }
     }
 
+    this.cachedSummitElev = Math.max(24, this.heightSampler(-64, -78));
+    this.cachedMaxLandElev = maxLand;
     this.cachedGrid = heights;
     this.cachedWaterMask = water;
     return { heights, water, res };
   }
 
-  private getOrBuildBaseLayer(targetW: number, targetH: number): HTMLCanvasElement {
-    // Build a crisp square 448x448 cartographic base once, scaled smoothly to fit any canvas aspect!
-    const baseRes = 448;
-    const key = `base_${baseRes}`;
-    if (this.cachedBaseCanvas && this.cachedBaseKey === key) {
-      return this.cachedBaseCanvas;
+  /**
+   * Builds the luminous Swiss Alpine Survey / Ghost of Tsushima parchment cartographic master layer.
+   */
+  private getOrBuildMasterMap(): HTMLCanvasElement {
+    const baseRes = this.masterRes;
+    const key = `alpine_v2_${baseRes}`;
+    if (this.cachedMasterCanvas && this.cachedBaseKey === key) {
+      return this.cachedMasterCanvas;
     }
 
     const base = document.createElement('canvas');
@@ -378,7 +538,6 @@ export class MinimapRenderer {
       return a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
     };
 
-    // First pass: build interpolated height array at baseRes for crisp gradients & contours
     const fullH = new Float32Array(baseRes * baseRes);
     const fullW = new Float32Array(baseRes * baseRes);
     for (let py = 0; py < baseRes; py++) {
@@ -391,11 +550,18 @@ export class MinimapRenderer {
       }
     }
 
-    // Second pass: hypsometric tint + NW hillshade + anti-aliased elevation contours + lake bathymetry
-    const contourMinor = 4.5;
-    const contourMajor = 15.0;
-    const sunDx = -0.68; // light from NW (top-left)
-    const sunDy = -0.73;
+    // Adaptive alpine elevation thresholds calibrated from real terrain + summit elevation
+    const summitRef = Math.max(28, this.cachedSummitElev);
+    const bandValley = Math.max(6.5, summitRef * 0.22);
+    const bandPine = Math.max(16.0, summitRef * 0.52);
+    const bandRock = Math.max(25.5, summitRef * 0.78);
+    const bandSnow = Math.max(30.5, summitRef * 0.94);
+    const minorContour = 3.5;
+    const majorContour = 14.0;
+
+    // Light from NW for classic cartographic relief hillshading
+    const sunDx = -0.72;
+    const sunDy = -0.69;
 
     for (let py = 0; py < baseRes; py++) {
       const pyUp = Math.max(0, py - 1);
@@ -407,7 +573,6 @@ export class MinimapRenderer {
         const elev = fullH[idx];
         const wMask = fullW[idx];
 
-        // Local relief slope for hillshading & cliff contour damping
         const dHx = (fullH[py * baseRes + pxR] - fullH[py * baseRes + pxL]) * 0.5;
         const dHy = (fullH[pyDn * baseRes + px] - fullH[pyUp * baseRes + px]) * 0.5;
         const slopeMag = Math.hypot(dHx, dHy);
@@ -417,115 +582,143 @@ export class MinimapRenderer {
         let b: number;
 
         if (wMask > 0.08) {
-          // Glacial Mirrorwater Tarn & mountain creek bathymetry (deep pine-teal cartographic ink)
+          // Luminous Mirrorwater Tarn glacial turquoise-teal bathymetry
           const depth = Math.max(0, Math.min(1, wMask));
-          r = 28 * (1 - depth) + 11 * depth;
-          g = 74 * (1 - depth) + 35 * depth;
-          b = 90 * (1 - depth) + 48 * depth;
+          r = 114 * (1 - depth) + 36 * depth;
+          g = 178 * (1 - depth) + 104 * depth;
+          b = 190 * (1 - depth) + 126 * depth;
 
-          // Bathymetric depth contour rings
-          const bPhase = (depth * 5.0) % 1;
-          const bLine = Math.pow(Math.abs(bPhase - 0.5) * 2, 5.0);
-          r += bLine * 10;
-          g += bLine * 18;
-          b += bLine * 22;
+          // Crisp concentric bathymetric depth contour rings
+          const bPhase = (depth * 5.2) % 1;
+          const bLine = Math.pow(Math.abs(bPhase - 0.5) * 2, 5.2);
+          r += bLine * 28;
+          g += bLine * 30;
+          b += bLine * 28;
 
-          // Crisp glacial shoreline highlight
+          // Bright glacial shoreline gleam
           if (wMask < 0.28) {
             const shore = 1 - (wMask - 0.08) / 0.2;
             r += shore * 68;
-            g += shore * 84;
-            b += shore * 92;
+            g += shore * 50;
+            b += shore * 44;
           }
         } else {
-          // Hypsometric dark pine-parchment elevation ramp
-          if (elev < 6) {
-            const t = Math.max(0, elev / 6);
-            r = 20 + t * 12;
-            g = 33 + t * 14;
-            b = 27 + t * 9;
-          } else if (elev < 16) {
-            const t = (elev - 6) / 10;
-            r = 32 + t * 15;
-            g = 47 + t * 11;
-            b = 36 + t * 6;
-          } else if (elev < 27) {
-            const t = (elev - 16) / 11;
-            r = 47 + t * 22;
-            g = 58 + t * 16;
-            b = 42 + t * 15;
+          // Art-directed Swiss Alpine Survey hypsometric bands:
+          // Emerald valley floor -> Mossy pine slopes -> Warm highland -> Cool slate granite -> Bright alpine snow peak!
+          const wx = (px / (baseRes - 1) - 0.5) * WORLD_CONFIG.SIZE;
+          const wz = (py / (baseRes - 1) - 0.5) * WORLD_CONFIG.SIZE;
+          const summitDist = Math.hypot(wx + 64, wz + 78);
+
+          // Boost visual snowcap clarity around Frostspire Summit & true high ridges
+          const snowBoost = summitDist < 42 ? (1 - summitDist / 42) * 10.5 : 0;
+          const effElev = elev + snowBoost;
+
+          if (effElev < bandValley) {
+            // Emerald alpine valley floor (sunlit meadow parchment green)
+            const t = Math.max(0, Math.min(1, effElev / bandValley));
+            r = 158 - t * 26;
+            g = 182 - t * 22;
+            b = 128 - t * 22;
+          } else if (effElev < bandPine) {
+            // Mossy conifer woodland slopes
+            const t = (effElev - bandValley) / Math.max(1, bandPine - bandValley);
+            r = 132 - t * 28;
+            g = 160 - t * 28;
+            b = 106 - t * 22;
+          } else if (effElev < bandRock) {
+            // Alpine upland heath & weathered transition
+            const t = (effElev - bandPine) / Math.max(1, bandRock - bandPine);
+            r = 104 + t * 36;
+            g = 132 + t * 18;
+            b = 84 + t * 26;
+          } else if (effElev < bandSnow) {
+            // Cool alpine slate granite ridges
+            const t = (effElev - bandRock) / Math.max(1, bandSnow - bandRock);
+            r = 140 - t * 26;
+            g = 150 - t * 18;
+            b = 136 + t * 8;
           } else {
-            const t = Math.min(1, (elev - 27) / 26);
-            r = 69 + t * 54;
-            g = 74 + t * 64;
-            b = 57 + t * 73;
+            // Bright alpine snow peak & glacier crest!
+            const t = Math.min(1, (effElev - bandSnow) / Math.max(10, summitRef * 0.45));
+            r = 186 + t * 58;
+            g = 198 + t * 50;
+            b = 212 + t * 40;
           }
 
-          // Directional NW hillshading (tactile relief engraving)
-          const nx = -dHx * 2.1;
-          const ny = -dHy * 2.1;
+          // Directional NW hillshading (crisp alpine engraving: warm sunlit NW faces, cool alpine slate shadows)
+          const nx = -dHx * 2.35;
+          const ny = -dHy * 2.35;
           const nz = 1.0;
           const invLen = 1 / Math.hypot(nx, ny, nz);
-          const shade = (nx * sunDx + ny * sunDy + nz * 0.85) * invLen;
-          const relief = (shade - 0.72) * 42;
-          r = Math.max(8, Math.min(235, r + relief));
-          g = Math.max(12, Math.min(240, g + relief * 0.96));
-          b = Math.max(10, Math.min(244, b + relief * 0.86));
-
-          // Elevation contour bands (minor 4.5m & major 15m), damped slightly on vertical cliffs
-          const cliffDamp = 1 / (1 + slopeMag * 1.15);
-          const mDist = Math.abs(((elev % contourMinor) + contourMinor) % contourMinor - contourMinor * 0.5);
-          const mThick = 0.22 + Math.min(0.35, slopeMag * 0.14);
-          if (mDist < contourMinor * 0.5 - mThick) {
-            const intensity = Math.max(0, 1 - (contourMinor * 0.5 - mThick - mDist) / 0.45) * cliffDamp;
-            r += intensity * 34;
-            g += intensity * 30;
-            b += intensity * 22;
+          const shade = (nx * sunDx + ny * sunDy + nz * 0.82) * invLen;
+          const delta = shade - 0.74;
+          if (delta >= 0) {
+            // Sunlit parchment warmth
+            r += delta * 46;
+            g += delta * 40;
+            b += delta * 28;
+          } else {
+            // Cool alpine shadow (preserves brightness & crispness instead of turning muddy black)
+            r += delta * 52;
+            g += delta * 45;
+            b += delta * 34;
           }
 
-          const majDist = Math.abs(((elev % contourMajor) + contourMajor) % contourMajor - contourMajor * 0.5);
-          const majThick = 0.34 + Math.min(0.42, slopeMag * 0.16);
-          if (majDist < contourMajor * 0.5 - majThick) {
-            const intensity = Math.max(0, 1 - (contourMajor * 0.5 - majThick - majDist) / 0.55) * cliffDamp;
-            r += intensity * 52;
-            g += intensity * 44;
-            b += intensity * 31;
+          // Crisp sepia-survey elevation contours (minor 3.5m & major 14m)
+          const cliffDamp = 1 / (1 + slopeMag * 0.95);
+          const mDist = Math.abs(((elev % minorContour) + minorContour) % minorContour - minorContour * 0.5);
+          const mThick = 0.2 + Math.min(0.34, slopeMag * 0.13);
+          if (mDist < minorContour * 0.5 - mThick) {
+            const intensity = Math.max(0, 1 - (minorContour * 0.5 - mThick - mDist) / 0.42) * cliffDamp;
+            const darken = effElev >= bandSnow ? 44 : 36;
+            r -= intensity * darken;
+            g -= intensity * darken * 0.96;
+            b -= intensity * darken * 0.88;
           }
 
-          // Subtle shoreline rim on land right next to water
+          const majDist = Math.abs(((elev % majorContour) + majorContour) % majorContour - majorContour * 0.5);
+          const majThick = 0.34 + Math.min(0.4, slopeMag * 0.15);
+          if (majDist < majorContour * 0.5 - majThick) {
+            const intensity = Math.max(0, 1 - (majorContour * 0.5 - majThick - majDist) / 0.52) * cliffDamp;
+            const darken = effElev >= bandSnow ? 76 : 62;
+            r -= intensity * darken;
+            g -= intensity * darken * 0.95;
+            b -= intensity * darken * 0.84;
+          }
+
+          // Subtle glacial shoreline highlight along dry land bordering lake/creek
           const nearWater =
             fullW[py * baseRes + pxL] > 0.12 ||
             fullW[py * baseRes + pxR] > 0.12 ||
             fullW[pyUp * baseRes + px] > 0.12 ||
             fullW[pyDn * baseRes + px] > 0.12;
           if (nearWater) {
-            r += 44;
-            g += 62;
-            b += 72;
+            r += 42;
+            g += 34;
+            b += 22;
           }
         }
 
-        // Subtle tactile paper/parchment grain
-        const grain = (hash2(px * 0.73, py * 0.73) - 0.5) * 7.5;
+        // Tactile vintage parchment paper grain
+        const grain = (hash2(px * 0.71, py * 0.71) - 0.5) * 11;
         const o = idx * 4;
         data[o] = Math.max(0, Math.min(255, Math.round(r + grain)));
         data[o + 1] = Math.max(0, Math.min(255, Math.round(g + grain)));
-        data[o + 2] = Math.max(0, Math.min(255, Math.round(b + grain * 0.9)));
+        data[o + 2] = Math.max(0, Math.min(255, Math.round(b + grain * 0.92)));
         data[o + 3] = 255;
       }
     }
 
     ctx.putImageData(img, 0, 0);
 
-    // Vector overlays baked crisply into the base map:
     const half = WORLD_CONFIG.HALF_SIZE;
     const size = WORLD_CONFIG.SIZE;
     const bx = (wx: number) => ((wx + half) / size) * baseRes;
     const bz = (wz: number) => ((wz + half) / size) * baseRes;
 
-    // Subtle 80m coordinate grid lines across the valley
+    // Fine survey sheet grid baked subtly
     ctx.save();
-    ctx.strokeStyle = 'rgba(218, 200, 168, 0.09)';
+    ctx.strokeStyle = 'rgba(92, 74, 50, 0.14)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 6]);
     for (let v = -160; v <= 160; v += 80) {
@@ -544,13 +737,13 @@ export class MinimapRenderer {
     ctx.setLineDash([]);
     ctx.restore();
 
-    // Forest texture hints: delicate evergreen conifer stippling across forested valley slopes
-    this.drawForestStippling(ctx, baseRes, baseRes, half, size, fullH, fullW);
+    // Delicate alpine conifer woodland clusters on mossy slopes
+    this.drawForestStippling(ctx, baseRes, baseRes, half, size, fullH, fullW, bandPine);
 
-    // Crisp vector winding mountain creek ribbon (layered dark bank + glacial water + highlight)
+    // Crisp winding glacial creek ribbon
     this.drawCreekRibbon(ctx, bx, bz, baseRes);
 
-    this.cachedBaseCanvas = base;
+    this.cachedMasterCanvas = base;
     this.cachedBaseKey = key;
     return base;
   }
@@ -562,9 +755,9 @@ export class MinimapRenderer {
     half: number,
     size: number,
     fullH: Float32Array,
-    fullW: Float32Array
+    fullW: Float32Array,
+    pineMaxElev: number
   ): void {
-    // Deterministic conifer woodland clusters where elevation is 2.6m..24m and away from open lake/meadow/spawn
     let seed = 421937;
     const rand = () => {
       seed = (seed + 0x6d2b79f5) | 0;
@@ -574,7 +767,7 @@ export class MinimapRenderer {
     };
 
     ctx.save();
-    const count = 520;
+    const count = 780;
     for (let i = 0; i < count; i++) {
       const u = 0.03 + rand() * 0.94;
       const v = 0.03 + rand() * 0.94;
@@ -587,26 +780,24 @@ export class MinimapRenderer {
       const elev = fullH[idx];
       const wMask = fullW[idx];
 
-      if (wMask > 0.05 || elev < 2.4 || elev > 25.5) continue;
+      if (wMask > 0.05 || elev < 2.2 || elev > Math.min(27, pineMaxElev + 6)) continue;
 
-      // Keep spawn overlook bluff & camp terrace lightly open
       const spawnD = Math.hypot(wx - WORLD_CONFIG.SPAWN_POS.x, wz - WORLD_CONFIG.SPAWN_POS.z);
-      if (spawnD < 13) continue;
+      if (spawnD < 12) continue;
       const campD = Math.hypot(wx - 34, wz + 38);
       if (campD < 10) continue;
       const summitD = Math.hypot(wx + 64, wz + 78);
-      if (summitD < 15) continue;
+      if (summitD < 18) continue;
 
-      // Organic woodland density modulation
-      const cluster = fbm(wx * 0.035 + 5.2, wz * 0.035 - 3.7, 2);
-      if (cluster < -0.08 && rand() < 0.72) continue;
+      const cluster = fbm(wx * 0.034 + 5.2, wz * 0.034 - 3.7, 2);
+      if (cluster < -0.05 && rand() < 0.74) continue;
 
       const sx = u * w;
       const sy = v * h;
-      const s = 2.0 + rand() * 2.2;
+      const s = 2.4 + rand() * 2.4;
 
-      // Tiny stylized alpine conifer silhouette (shadow + warm moss crest)
-      ctx.fillStyle = 'rgba(9, 17, 13, 0.56)';
+      // Crisp hand-inked Swiss survey conifer tree stamp
+      ctx.fillStyle = 'rgba(36, 62, 44, 0.52)';
       ctx.beginPath();
       ctx.moveTo(sx, sy - s * 1.25);
       ctx.lineTo(sx + s * 0.78, sy + s * 0.6);
@@ -614,11 +805,11 @@ export class MinimapRenderer {
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(124, 156, 122, 0.22)';
+      ctx.fillStyle = 'rgba(196, 212, 174, 0.36)';
       ctx.beginPath();
-      ctx.moveTo(sx - 0.3, sy - s * 1.05);
-      ctx.lineTo(sx - s * 0.62, sy + s * 0.45);
-      ctx.lineTo(sx + 0.1, sy + s * 0.45);
+      ctx.moveTo(sx - 0.35, sy - s * 1.05);
+      ctx.lineTo(sx - s * 0.6, sy + s * 0.42);
+      ctx.lineTo(sx + 0.12, sy + s * 0.42);
       ctx.closePath();
       ctx.fill();
     }
@@ -649,24 +840,162 @@ export class MinimapRenderer {
       ctx.lineTo(bx(last.x), bz(last.z));
     };
 
-    // Outer wet gravel bank shadow
+    // Wet mossy bank shadow
     tracePath();
-    ctx.strokeStyle = 'rgba(9, 22, 28, 0.65)';
-    ctx.lineWidth = Math.max(3, baseRes * 0.012);
+    ctx.strokeStyle = 'rgba(32, 74, 88, 0.45)';
+    ctx.lineWidth = Math.max(4, baseRes * 0.013);
     ctx.stroke();
 
-    // Glacial stream body
+    // Glacial alpine stream blue
     tracePath();
-    ctx.strokeStyle = 'rgba(92, 162, 184, 0.78)';
-    ctx.lineWidth = Math.max(2, baseRes * 0.0068);
+    ctx.strokeStyle = 'rgba(66, 138, 160, 0.92)';
+    ctx.lineWidth = Math.max(2.5, baseRes * 0.0076);
     ctx.stroke();
 
-    // Bright cascade highlight thread
+    // Bright snowmelt thread highlight
     tracePath();
-    ctx.strokeStyle = 'rgba(196, 228, 238, 0.56)';
-    ctx.lineWidth = Math.max(1, baseRes * 0.0024);
+    ctx.strokeStyle = 'rgba(220, 244, 248, 0.84)';
+    ctx.lineWidth = Math.max(1.1, baseRes * 0.0028);
     ctx.stroke();
 
+    ctx.restore();
+  }
+
+  private drawVisibleGrid(
+    ctx: CanvasRenderingContext2D,
+    marginX: number,
+    marginY: number,
+    mapW: number,
+    mapH: number,
+    bounds: MapBounds,
+    toX: (wx: number) => number,
+    toY: (wz: number) => number,
+    isCompact: boolean
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = isCompact ? 'rgba(232, 214, 182, 0.08)' : 'rgba(92, 74, 52, 0.13)';
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([3, 5]);
+    const step = bounds.span > 300 ? 80 : 40;
+    const startX = Math.ceil(bounds.minX / step) * step;
+    const startZ = Math.ceil(bounds.minZ / step) * step;
+
+    for (let wx = startX; wx <= bounds.maxX; wx += step) {
+      const px = toX(wx);
+      if (px > marginX + 4 && px < marginX + mapW - 4) {
+        ctx.beginPath();
+        ctx.moveTo(px, marginY);
+        ctx.lineTo(px, marginY + mapH);
+        ctx.stroke();
+      }
+    }
+    for (let wz = startZ; wz <= bounds.maxZ; wz += step) {
+      const py = toY(wz);
+      if (py > marginY + 4 && py < marginY + mapH - 4) {
+        ctx.beginPath();
+        ctx.moveTo(marginX, py);
+        ctx.lineTo(marginX + mapW, py);
+        ctx.stroke();
+      }
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  /**
+   * Draws subtle dotted alpine wilderness footpaths connecting the 5 landmarks around the lake & up Frostspire.
+   */
+  private drawWildernessFootpaths(
+    ctx: CanvasRenderingContext2D,
+    landmarks: GameSnapshot['landmarks'],
+    toX: (wx: number) => number,
+    toY: (wz: number) => number,
+    isCompact: boolean
+  ): void {
+    const lmPos = (id: string, fallback: { x: number; z: number }) => {
+      const found = landmarks.find((l) => l.id === id);
+      return found ? { x: found.position.x, z: found.position.z } : fallback;
+    };
+
+    const cairn = lmPos('overlook_cairn', { x: -14, z: 36 });
+    const tarn = lmPos('mirrorwater_tarn', { x: 8, z: 14 });
+    const camp = lmPos('surveyor_ruin', { x: 34, z: -38 });
+    const stones = lmPos('standing_stones', { x: -58, z: -20 });
+    const summit = lmPos('frostspire_summit', { x: -64, z: -78 });
+
+    // Curved alpine footpath polylines that gracefully hug Mirrorwater Tarn shoreline without cutting deep lake
+    const trails: Array<Array<{ x: number; z: number }>> = [
+      // South Overlook -> East Lake Trail -> Surveyor Camp
+      [
+        cairn,
+        { x: -1, z: 26 },
+        { x: 14, z: 22 },
+        { x: 28, z: 9 },
+        { x: 36, z: -12 },
+        camp,
+      ],
+      // South Overlook -> West Forest Trail -> Standing Stones
+      [
+        cairn,
+        { x: -26, z: 14 },
+        { x: -42, z: -3 },
+        stones,
+      ],
+      // Standing Stones -> Frostspire Summit Alpine Ascent
+      [
+        stones,
+        { x: -60, z: -40 },
+        { x: -55, z: -61 },
+        summit,
+      ],
+      // North Ridge Creek Trail -> Surveyor Camp
+      [
+        summit,
+        { x: -36, z: -69 },
+        { x: -8, z: -56 },
+        { x: 16, z: -48 },
+        camp,
+      ],
+      // Tarn Shore Spur to South Trail
+      [
+        tarn,
+        { x: 3, z: 21 },
+        { x: -1, z: 26 },
+      ],
+    ];
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const strokeAll = () => {
+      ctx.beginPath();
+      for (const pts of trails) {
+        if (pts.length < 2) continue;
+        ctx.moveTo(toX(pts[0].x), toY(pts[0].z));
+        for (let i = 1; i < pts.length - 1; i++) {
+          const c = pts[i];
+          const n = pts[i + 1];
+          ctx.quadraticCurveTo(toX(c.x), toY(c.z), toX((c.x + n.x) * 0.5), toY((c.z + n.z) * 0.5));
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(toX(last.x), toY(last.z));
+      }
+    };
+
+    // Subtle parchment trail casing underneath for crisp legibility
+    strokeAll();
+    ctx.strokeStyle = isCompact ? 'rgba(24, 18, 12, 0.42)' : 'rgba(246, 238, 222, 0.78)';
+    ctx.lineWidth = isCompact ? 2.0 : 3.1;
+    ctx.stroke();
+
+    // Crisp dotted terracotta-sepia wilderness trail
+    strokeAll();
+    ctx.strokeStyle = isCompact ? 'rgba(232, 178, 108, 0.65)' : 'rgba(148, 82, 42, 0.84)';
+    ctx.lineWidth = isCompact ? 1.15 : 1.65;
+    ctx.setLineDash(isCompact ? [2.2, 2.4] : [3.6, 3.2]);
+    ctx.stroke();
+    ctx.setLineDash([]);
     ctx.restore();
   }
 
@@ -680,14 +1009,14 @@ export class MinimapRenderer {
     isCompact: boolean
   ): void {
     ctx.save();
-    ctx.strokeStyle = 'rgba(218, 198, 162, 0.34)';
-    ctx.lineWidth = Math.max(1, Math.min(w, h) / 260);
+    ctx.strokeStyle = isCompact ? 'rgba(232, 206, 168, 0.36)' : 'rgba(74, 58, 40, 0.58)';
+    ctx.lineWidth = Math.max(1, Math.min(w, h) / 280);
     ctx.strokeRect(margin + 0.5, margin + 0.5, mapW - 1, mapH - 1);
 
-    // Subtle brass border tick marks
-    ctx.strokeStyle = 'rgba(232, 168, 85, 0.42)';
-    ctx.lineWidth = 1;
-    const tick = isCompact ? 4 : 7;
+    // Brass border tick marks at 25%, 50%, 75%
+    ctx.strokeStyle = isCompact ? 'rgba(232, 168, 85, 0.5)' : 'rgba(146, 98, 44, 0.72)';
+    ctx.lineWidth = 1.1;
+    const tick = isCompact ? 3.5 : 6.5;
     const positions = [0.25, 0.5, 0.75];
     for (const t of positions) {
       const x = margin + mapW * t;
@@ -707,11 +1036,11 @@ export class MinimapRenderer {
       ctx.stroke();
     }
 
-    // Corner bracket accents on full field map
+    // Classic survey corner brackets on full Field Map
     if (!isCompact) {
       const bLen = 10;
-      ctx.strokeStyle = 'rgba(232, 168, 85, 0.52)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(146, 98, 44, 0.82)';
+      ctx.lineWidth = 1.6;
       const corners = [
         [margin + 1, margin + 1, 1, 1],
         [margin + mapW - 1, margin + 1, -1, 1],
@@ -737,82 +1066,82 @@ export class MinimapRenderer {
     margin: number,
     mapW: number,
     mapH: number,
+    bounds: MapBounds,
     isCompact: boolean
   ): void {
     ctx.save();
-    // Compass North Rose in top-right corner of map
-    const cx = margin + mapW - (isCompact ? 14 : 24);
-    const cy = margin + (isCompact ? 15 : 26);
-    const r = isCompact ? 6.5 : 11;
+    const cx = margin + mapW - (isCompact ? 13 : 24);
+    const cy = margin + (isCompact ? 15 : 27);
+    const r = isCompact ? 6.2 : 10.8;
 
-    // Subtle dark backing badge
-    ctx.fillStyle = 'rgba(11, 18, 15, 0.72)';
+    // Vintage compass rose backing disc
+    ctx.fillStyle = isCompact ? 'rgba(14, 21, 17, 0.78)' : 'rgba(244, 236, 220, 0.9)';
     ctx.beginPath();
-    ctx.arc(cx, cy + (isCompact ? 2 : 3), r + (isCompact ? 5 : 8), 0, Math.PI * 2);
+    ctx.arc(cx, cy + (isCompact ? 2 : 3), r + (isCompact ? 4.8 : 7.5), 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(218, 198, 162, 0.32)';
+    ctx.strokeStyle = isCompact ? 'rgba(232, 206, 168, 0.42)' : 'rgba(112, 86, 54, 0.58)';
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    // North arrow needle
+    // 4-point vintage compass rose on full map
+    if (!isCompact) {
+      ctx.strokeStyle = 'rgba(116, 92, 62, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.85, cy + 3);
+      ctx.lineTo(cx + r * 0.85, cy + 3);
+      ctx.stroke();
+    }
+
+    // North needle
     ctx.beginPath();
-    ctx.moveTo(cx, cy - r * 0.95);
-    ctx.lineTo(cx + r * 0.48, cy + r * 0.65);
-    ctx.lineTo(cx, cy + r * 0.25);
-    ctx.lineTo(cx - r * 0.48, cy + r * 0.65);
+    ctx.moveTo(cx, cy - r * 0.92);
+    ctx.lineTo(cx + r * 0.46, cy + r * 0.66);
+    ctx.lineTo(cx, cy + r * 0.26);
+    ctx.lineTo(cx - r * 0.46, cy + r * 0.66);
     ctx.closePath();
-    ctx.fillStyle = '#e8a855';
+    ctx.fillStyle = isCompact ? '#e8a855' : '#b55a2c';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(12, 18, 15, 0.85)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = isCompact ? 'rgba(12, 18, 15, 0.85)' : 'rgba(42, 32, 22, 0.82)';
+    ctx.lineWidth = 0.9;
     ctx.stroke();
 
-    // Chinese North label "北"
-    ctx.font = `700 ${isCompact ? Math.max(8, Math.round(w * 0.056)) : 12}px "Noto Serif SC", "Songti SC", serif`;
-    ctx.fillStyle = '#f0e8da';
+    // Chinese North "北"
+    ctx.font = `700 ${isCompact ? Math.max(8, Math.round(w * 0.054)) : 12}px "Noto Serif SC", "Songti SC", serif`;
+    ctx.fillStyle = isCompact ? '#f2e8d8' : '#2a2016';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillText('北', cx, cy - r * 0.72);
+    ctx.fillText('北', cx, cy - r * 0.78);
 
-    // Scale bar (100m) on larger Field Map
+    // Dynamic survey scale bar on full Field Map
     if (!isCompact) {
-      const barMeters = 100;
-      const barPx = (barMeters / WORLD_CONFIG.SIZE) * mapW;
-      const sx = margin + 14;
-      const sy = margin + mapH - 14;
+      const barMeters = bounds.span <= 250 ? 50 : 100;
+      const barPx = (barMeters / bounds.span) * mapW;
+      const sx = margin + 12;
+      const sy = margin + mapH - 12;
 
-      ctx.fillStyle = 'rgba(11, 18, 15, 0.72)';
-      ctx.fillRect(sx - 6, sy - 15, barPx + 12, 22);
-      ctx.strokeStyle = 'rgba(218, 198, 162, 0.26)';
+      ctx.fillStyle = 'rgba(244, 236, 220, 0.9)';
+      ctx.fillRect(sx - 6, sy - 16, barPx + 12, 22);
+      ctx.strokeStyle = 'rgba(112, 86, 54, 0.52)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(sx - 6, sy - 15, barPx + 12, 22);
+      ctx.strokeRect(sx - 6, sy - 16, barPx + 12, 22);
 
-      ctx.strokeStyle = 'rgba(235, 220, 195, 0.78)';
+      ctx.strokeStyle = '#3a2c1e';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(sx, sy - 4);
+      ctx.moveTo(sx, sy - 5);
       ctx.lineTo(sx, sy);
       ctx.lineTo(sx + barPx, sy);
-      ctx.lineTo(sx + barPx, sy - 4);
+      ctx.lineTo(sx + barPx, sy - 5);
       ctx.moveTo(sx + barPx * 0.5, sy - 2.5);
       ctx.lineTo(sx + barPx * 0.5, sy);
       ctx.stroke();
 
-      ctx.font = '500 10px "JetBrains Mono", Consolas, monospace';
-      ctx.fillStyle = '#dfd5c3';
+      ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
+      ctx.fillStyle = '#2d2217';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
-      ctx.fillText('100 m', sx + barPx * 0.5, sy - 4);
-
-      // Subtle grid coordinate labels
-      ctx.font = '500 9px "JetBrains Mono", Consolas, monospace';
-      ctx.fillStyle = 'rgba(218, 202, 174, 0.45)';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      for (const wx of [-120, 0, 120]) {
-        const px = margin + ((wx + WORLD_CONFIG.HALF_SIZE) / WORLD_CONFIG.SIZE) * mapW;
-        ctx.fillText(`${wx >= 0 ? '+' : ''}${wx}`, px, 2);
-      }
+      ctx.fillText(`${barMeters} m`, sx + barPx * 0.5, sy - 5);
     }
 
     ctx.restore();
@@ -828,46 +1157,47 @@ export class MinimapRenderer {
     playerPos: Vec3,
     playerYaw: number,
     warmingByFire: boolean,
-    nearestFireDist: number
+    nearestFireDist: number,
+    isCompact: boolean
   ): void {
     ctx.save();
-    const scale = Math.max(0.65, minDim / 340);
+    const scale = Math.max(0.68, minDim / 340);
     const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.005);
 
     const drawOne = (type: PlacedStructure['type'], sx: number, sy: number, lit: boolean, warmthRadius: number) => {
       if (type === 'campfire') {
         if (lit) {
-          const mapRadius = Math.max(8 * scale, (warmthRadius / WORLD_CONFIG.SIZE) * minDim);
+          const mapRadius = Math.max(8 * scale, (warmthRadius / WORLD_CONFIG.SIZE) * minDim * (isCompact ? 1 : 1.8));
           const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, mapRadius);
-          grad.addColorStop(0, `rgba(242, 174, 92, ${0.34 + pulse * 0.1})`);
-          grad.addColorStop(0.55, 'rgba(232, 168, 85, 0.12)');
-          grad.addColorStop(1, 'rgba(232, 168, 85, 0)');
+          grad.addColorStop(0, `rgba(242, 148, 56, ${0.42 + pulse * 0.12})`);
+          grad.addColorStop(0.55, 'rgba(232, 146, 62, 0.16)');
+          grad.addColorStop(1, 'rgba(232, 146, 62, 0)');
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(sx, sy, mapRadius, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        const r = 3.6 * scale;
-        ctx.fillStyle = lit ? '#f4b25e' : '#7b6b5c';
-        ctx.strokeStyle = '#131915';
-        ctx.lineWidth = 1.2;
+        const r = 4.0 * scale;
+        ctx.fillStyle = lit ? '#eb7a2e' : '#6e6358';
+        ctx.strokeStyle = isCompact ? '#111714' : '#241a12';
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
 
         if (lit) {
-          ctx.fillStyle = '#fff4de';
+          ctx.fillStyle = '#fff5d8';
           ctx.beginPath();
-          ctx.arc(sx, sy, r * 0.45, 0, Math.PI * 2);
+          ctx.arc(sx, sy, r * 0.46, 0, Math.PI * 2);
           ctx.fill();
         }
       } else if (type === 'shelter') {
-        const s = 4.8 * scale;
-        ctx.fillStyle = '#d9cdb8';
-        ctx.strokeStyle = '#111714';
-        ctx.lineWidth = 1.2;
+        const s = 5.2 * scale;
+        ctx.fillStyle = isCompact ? '#e0d3bc' : '#8c5a36';
+        ctx.strokeStyle = isCompact ? '#111714' : '#241a12';
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
         ctx.moveTo(sx, sy - s);
         ctx.lineTo(sx + s * 0.95, sy + s * 0.7);
@@ -876,11 +1206,10 @@ export class MinimapRenderer {
         ctx.fill();
         ctx.stroke();
       } else {
-        // cairn
-        const s = 3.8 * scale;
-        ctx.fillStyle = '#b9b3a6';
-        ctx.strokeStyle = '#111714';
-        ctx.lineWidth = 1.2;
+        const s = 4.2 * scale;
+        ctx.fillStyle = isCompact ? '#c2bdb0' : '#6f7982';
+        ctx.strokeStyle = isCompact ? '#111714' : '#241a12';
+        ctx.lineWidth = 1.25;
         ctx.beginPath();
         ctx.moveTo(sx, sy - s * 0.85);
         ctx.lineTo(sx + s * 0.8, sy + s * 0.7);
@@ -896,12 +1225,123 @@ export class MinimapRenderer {
         drawOne(s.type, toX(s.x), toY(s.z), s.lit, s.warmthRadius || 7);
       }
     } else if (snapshot.craftedStructuresCount > 0 && warmingByFire && nearestFireDist < 9) {
-      // Subtle fallback campfire indicator when live structure array wasn't injected externally
       const dist = Math.min(nearestFireDist, 5);
       const fx = playerPos.x - Math.sin(playerYaw) * dist;
       const fz = playerPos.z - Math.cos(playerYaw) * dist;
       drawOne('campfire', toX(fx), toY(fz), true, 7);
     }
+
+    ctx.restore();
+  }
+
+  /**
+   * Draws poetic cartographic geographic calligraphy (镜水冰湖, 山溪) on the parchment map
+   * AND registers their exact bounding rectangles in `placedRects` BEFORE any landmark markers
+   * so labels NEVER overlap!
+   */
+  private drawGeographicLabels(
+    ctx: CanvasRenderingContext2D,
+    landmarks: GameSnapshot['landmarks'],
+    toX: (wx: number) => number,
+    toY: (wz: number) => number,
+    w: number,
+    h: number,
+    margin: number,
+    isCompact: boolean,
+    placedRects: Rect[]
+  ): void {
+    if (isCompact) return;
+
+    ctx.save();
+    const fontSize = Math.max(13, Math.round(Math.min(w, h) * 0.032));
+
+    const registerGeoLabel = (
+      text: string,
+      wx: number,
+      wz: number,
+      color: string,
+      fontScale: number,
+      fontStyle: string,
+      haloColor: string
+    ): void => {
+      const lx = toX(wx);
+      const ly = toY(wz);
+      if (lx < margin + 20 || lx > w - margin - 20 || ly < margin + 16 || ly > h - margin - 16) {
+        return;
+      }
+
+      const size = Math.round(fontSize * fontScale);
+      ctx.font = `${fontStyle} ${size}px "Noto Serif SC", "Songti SC", "PingFang SC", serif`;
+      const tw = ctx.measureText(text).width + 14;
+      const th = size * 1.44;
+      const rect: Rect = {
+        x1: lx - tw * 0.5 - 4,
+        y1: ly - th * 0.5 - 4,
+        x2: lx + tw * 0.5 + 4,
+        y2: ly + th * 0.5 + 4,
+      };
+
+      // If shifted slightly it's still on-map and clear of player/compass, draw & reserve it!
+      const overlapsAny = placedRects.some(
+        (r) => !(rect.x2 < r.x1 || rect.x1 > r.x2 || rect.y2 < r.y1 || rect.y1 > r.y2)
+      );
+      if (overlapsAny) return;
+
+      placedRects.push(rect);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = haloColor;
+      ctx.strokeText(text, lx, ly);
+      ctx.fillStyle = color;
+      ctx.fillText(text, lx, ly);
+    };
+
+    // 1. Mirrorwater Tarn calligraphic water label ("镜水冰湖")
+    // Placed in the crystal center of Mirrorwater Tarn so it ALWAYS has its own reserved bounding rect!
+    const lakeLm = landmarks.find((l) => l.id === 'mirrorwater_tarn');
+    const lakeCenterX = WORLD_CONFIG.LAKE_CENTER.x + 6;
+    const lakeCenterZ = WORLD_CONFIG.LAKE_CENTER.z - 5;
+    // If landmark diamond sits very close to lakeCenter, shift calligraphy slightly deeper NE into open water
+    const distToLm = lakeLm
+      ? Math.hypot(lakeLm.position.x - lakeCenterX, lakeLm.position.z - lakeCenterZ)
+      : 999;
+    const lakeLabelX = distToLm < 14 ? WORLD_CONFIG.LAKE_CENTER.x + 14 : lakeCenterX;
+    const lakeLabelZ = distToLm < 14 ? WORLD_CONFIG.LAKE_CENTER.z - 9 : lakeCenterZ;
+
+    registerGeoLabel(
+      '镜水冰湖',
+      lakeLabelX,
+      lakeLabelZ,
+      '#164c61',
+      1.12,
+      '700',
+      'rgba(236, 247, 250, 0.92)'
+    );
+
+    // 2. Winding mountain creek label ("山溪") placed cleanly beside the mid creek bend
+    registerGeoLabel(
+      '山 溪',
+      CREEK_POINTS[3].x - 12,
+      CREEK_POINTS[3].z - 6,
+      '#1f5c70',
+      0.84,
+      '600',
+      'rgba(244, 238, 224, 0.92)'
+    );
+
+    // 3. Subtle alpine snow ridge calligraphy ("雾岭雪脊") in northwest high ridges
+    const summitDiscovered = landmarks.some((l) => l.id === 'frostspire_summit' && l.discovered);
+    registerGeoLabel(
+      '雾 岭 雪 脊',
+      -84,
+      -58,
+      summitDiscovered ? 'rgba(74, 92, 108, 0.72)' : 'rgba(74, 92, 108, 0.82)',
+      0.82,
+      '600',
+      'rgba(246, 244, 238, 0.86)'
+    );
 
     ctx.restore();
   }
@@ -916,166 +1356,216 @@ export class MinimapRenderer {
     margin: number,
     isCompact: boolean,
     playerMapX: number,
-    playerMapY: number
+    playerMapY: number,
+    placedRects: Rect[]
   ): void {
     ctx.save();
     const minDim = Math.min(w, h);
     const scale = Math.max(0.68, minDim / 360);
     const fontSize = isCompact
-      ? Math.max(8, Math.round(minDim * 0.058))
-      : Math.max(11.5, Math.round(minDim * 0.032));
-    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.0032);
-
-    // Reserve bounding boxes to prevent any landmark label overlapping another or the player marker
-    interface Rect { x1: number; y1: number; x2: number; y2: number }
-    const padR = isCompact ? 6 : 11;
-    const placedRects: Rect[] = [
-      { x1: playerMapX - padR, y1: playerMapY - padR, x2: playerMapX + padR, y2: playerMapY + padR },
-      // Reserve top-right compass badge area
-      {
-        x1: w - margin - (isCompact ? 28 : 42),
-        y1: margin,
-        x2: w - margin,
-        y2: margin + (isCompact ? 28 : 44),
-      },
-    ];
+      ? Math.max(8, Math.round(minDim * 0.056))
+      : Math.max(12, Math.round(minDim * 0.031));
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.0034);
 
     const overlaps = (a: Rect, b: Rect): boolean =>
       !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
 
-    const placeLabel = (
-      text: string,
-      mx: number,
-      my: number,
-      markerR: number,
-      fillColor: string,
-      isDiscovered: boolean
-    ): void => {
-      ctx.font = isDiscovered
-        ? `600 ${fontSize}px "Noto Serif SC", "Songti SC", "PingFang SC", serif`
-        : `500 ${Math.max(9, fontSize - 1.5)}px "PingFang SC", "Microsoft YaHei", sans-serif`;
-      const tw = ctx.measureText(text).width + (isCompact ? 5 : 8);
-      const th = fontSize * 1.32;
-      const gap = markerR + (isCompact ? 3 : 5);
-      const vShift = isCompact ? fontSize * 0.85 : fontSize * 1.05;
+    const reserveMarkerCircle = (mx: number, my: number, r: number) => {
+      placedRects.push({ x1: mx - r, y1: my - r, x2: mx + r, y2: my + r });
+    };
+
+    const placeDiscoveredLabel = (text: string, mx: number, my: number, markerR: number): void => {
+      ctx.font = `700 ${fontSize}px "Noto Serif SC", "Songti SC", "PingFang SC", serif`;
+      const tw = ctx.measureText(text).width + (isCompact ? 6 : 12);
+      const th = fontSize * 1.48;
+      const gap = markerR + (isCompact ? 4 : 7);
+      const vShift = isCompact ? fontSize * 0.95 : fontSize * 1.25;
 
       const candidates: Array<{ x1: number; y1: number; align: 'left' | 'right' | 'center'; tx: number; ty: number }> = [
-        { x1: mx + gap, y1: my - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 2 : 3), ty: my },
-        { x1: mx - gap - tw, y1: my - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 2 : 3), ty: my },
+        { x1: mx + gap, y1: my - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 3 : 5), ty: my },
+        { x1: mx - gap - tw, y1: my - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 3 : 5), ty: my },
         { x1: mx - tw * 0.5, y1: my - gap - th, align: 'center', tx: mx, ty: my - gap - th * 0.5 },
         { x1: mx - tw * 0.5, y1: my + gap, align: 'center', tx: mx, ty: my + gap + th * 0.5 },
-        { x1: mx + gap, y1: my - vShift - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 2 : 3), ty: my - vShift },
-        { x1: mx + gap, y1: my + vShift - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 2 : 3), ty: my + vShift },
-        { x1: mx - gap - tw, y1: my - vShift - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 2 : 3), ty: my - vShift },
-        { x1: mx - gap - tw, y1: my + vShift - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 2 : 3), ty: my + vShift },
+        { x1: mx + gap, y1: my - vShift - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 3 : 5), ty: my - vShift },
+        { x1: mx + gap, y1: my + vShift - th * 0.5, align: 'left', tx: mx + gap + (isCompact ? 3 : 5), ty: my + vShift },
+        { x1: mx - gap - tw, y1: my - vShift - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 3 : 5), ty: my - vShift },
+        { x1: mx - gap - tw, y1: my + vShift - th * 0.5, align: 'right', tx: mx - gap - (isCompact ? 3 : 5), ty: my + vShift },
       ];
 
       let chosen: { x1: number; y1: number; align: 'left' | 'right' | 'center'; tx: number; ty: number } | null = null;
       for (const c of candidates) {
         const rect: Rect = { x1: c.x1, y1: c.y1, x2: c.x1 + tw, y2: c.y1 + th };
-        if (rect.x1 < margin + 2 || rect.x2 > w - margin - 2 || rect.y1 < margin + 2 || rect.y2 > h - margin - 2) {
+        if (rect.x1 < margin + 3 || rect.x2 > w - margin - 3 || rect.y1 < margin + 3 || rect.y2 > h - margin - 3) {
           continue;
         }
         if (!placedRects.some((r) => overlaps(rect, r))) {
           chosen = c;
-          placedRects.push(rect);
+          placedRects.push({ x1: rect.x1 - 3, y1: rect.y1 - 2, x2: rect.x2 + 3, y2: rect.y2 + 2 });
           break;
         }
       }
 
-      // Fallback clamped to map bounds if tight compact canvas
       if (!chosen) {
         if (isCompact) return;
-        const rx = Math.max(margin + 3, Math.min(w - margin - tw - 3, mx + gap));
-        const ry = Math.max(margin + th * 0.5 + 2, Math.min(h - margin - th * 0.5 - 2, my));
-        chosen = { x1: rx, y1: ry - th * 0.5, align: 'left', tx: rx + 3, ty: ry };
-        placedRects.push({ x1: rx, y1: ry - th * 0.5, x2: rx + tw, y2: ry + th * 0.5 });
+        const rx = Math.max(margin + 4, Math.min(w - margin - tw - 4, mx + gap));
+        const ry = Math.max(margin + th * 0.5 + 3, Math.min(h - margin - th * 0.5 - 3, my + vShift));
+        chosen = { x1: rx, y1: ry - th * 0.5, align: 'left', tx: rx + 5, ty: ry };
+        placedRects.push({ x1: rx - 3, y1: ry - th * 0.5 - 2, x2: rx + tw + 3, y2: ry + th * 0.5 + 2 });
+      }
+
+      // Delicate leader hairline when offset vertically
+      if (Math.abs(chosen.y1 + th * 0.5 - my) > th * 0.9 && !isCompact) {
+        ctx.strokeStyle = 'rgba(176, 108, 42, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(chosen.align === 'right' ? chosen.x1 + tw : chosen.align === 'left' ? chosen.x1 : mx, chosen.y1 + th * 0.5);
+        ctx.stroke();
       }
 
       ctx.textAlign = chosen.align;
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = isDiscovered ? 'rgba(10, 16, 13, 0.76)' : 'rgba(10, 16, 13, 0.56)';
-      ctx.fillRect(chosen.x1, chosen.y1, tw, th);
-      if (isDiscovered) {
-        ctx.strokeStyle = 'rgba(232, 168, 85, 0.34)';
+
+      if (isCompact) {
+        ctx.fillStyle = 'rgba(13, 20, 16, 0.82)';
+        ctx.fillRect(chosen.x1, chosen.y1, tw, th);
+        ctx.strokeStyle = 'rgba(232, 168, 85, 0.55)';
         ctx.lineWidth = 1;
         ctx.strokeRect(chosen.x1 + 0.5, chosen.y1 + 0.5, tw - 1, th - 1);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(8, 13, 11, 0.9)';
+        ctx.strokeText(text, chosen.tx, chosen.ty);
+        ctx.fillStyle = '#f9eed8';
+        ctx.fillText(text, chosen.tx, chosen.ty);
+      } else {
+        // Luminous warm parchment pill with brass amber hairline and crisp dark calligraphic serif
+        ctx.fillStyle = 'rgba(249, 241, 224, 0.93)';
+        ctx.fillRect(chosen.x1, chosen.y1, tw, th);
+        ctx.strokeStyle = 'rgba(182, 114, 42, 0.8)';
+        ctx.lineWidth = 1.1;
+        ctx.strokeRect(chosen.x1 + 0.5, chosen.y1 + 0.5, tw - 1, th - 1);
+        ctx.fillStyle = '#1e1710';
+        ctx.fillText(text, chosen.tx, chosen.ty);
       }
-      ctx.lineWidth = Math.max(1.8, fontSize * 0.22);
-      ctx.strokeStyle = 'rgba(8, 13, 11, 0.92)';
-      ctx.strokeText(text, chosen.tx, chosen.ty);
-      ctx.fillStyle = fillColor;
-      ctx.fillText(text, chosen.tx, chosen.ty);
     };
 
-    // Draw undiscovered markers first so discovered glowing diamonds always sit cleanly on top
-    const sorted = [...landmarks].sort((a, b) => Number(a.discovered) - Number(b.discovered));
+    // Minimal whisper '？' label for undiscovered landmarks — zero bulky dark boxes!
+    const placeWhisperQuestion = (mx: number, my: number, markerR: number): void => {
+      if (isCompact) return;
+      const qSize = Math.max(12, Math.round(fontSize * 0.98));
+      ctx.font = `700 ${qSize}px "Noto Serif SC", "Songti SC", serif`;
+      const tw = ctx.measureText('？').width + 6;
+      const th = qSize * 1.28;
+      const gap = markerR + 4.5;
 
-    // On large Field Map, draw a subtle water calligraphy label only if Mirrorwater Tarn landmark is NOT discovered
-    const lakeDiscovered = landmarks.some((l) => l.id === 'mirrorwater_tarn' && l.discovered);
-    if (!isCompact && !lakeDiscovered) {
-      const lx = toX(WORLD_CONFIG.LAKE_CENTER.x + 4);
-      const ly = toY(WORLD_CONFIG.LAKE_CENTER.z + 3);
-      ctx.font = `600 ${Math.round(fontSize * 1.02)}px "Noto Serif SC", "Songti SC", serif`;
-      ctx.fillStyle = 'rgba(186, 224, 238, 0.62)';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('镜水冰湖', lx, ly);
-    }
+      const candidates: Array<{ x1: number; y1: number; tx: number; ty: number }> = [
+        { x1: mx + gap, y1: my - th * 0.5, tx: mx + gap + tw * 0.5, ty: my },
+        { x1: mx - gap - tw, y1: my - th * 0.5, tx: mx - gap - tw * 0.5, ty: my },
+        { x1: mx - tw * 0.5, y1: my - gap - th, tx: mx, ty: my - gap - th * 0.5 },
+        { x1: mx - tw * 0.5, y1: my + gap, tx: mx, ty: my + gap + th * 0.5 },
+      ];
 
-    for (const lm of sorted) {
+      for (const c of candidates) {
+        const rect: Rect = { x1: c.x1 - 2, y1: c.y1 - 1, x2: c.x1 + tw + 2, y2: c.y1 + th + 1 };
+        if (rect.x1 < margin + 2 || rect.x2 > w - margin - 2 || rect.y1 < margin + 2 || rect.y2 > h - margin - 2) {
+          continue;
+        }
+        if (!placedRects.some((r) => overlaps(rect, r))) {
+          placedRects.push(rect);
+          // Delicate translucent parchment whisper dot so '？' stays legible even over lake/ridges
+          ctx.fillStyle = 'rgba(246, 238, 222, 0.78)';
+          ctx.beginPath();
+          ctx.arc(c.tx, c.ty, qSize * 0.56, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = 'rgba(248, 241, 228, 0.94)';
+          ctx.strokeText('？', c.tx, c.ty);
+          ctx.fillStyle = 'rgba(54, 46, 38, 0.88)';
+          ctx.fillText('？', c.tx, c.ty);
+          return;
+        }
+      }
+    };
+
+    // Draw discovered landmarks FIRST (top visual priority) and undiscovered compass rings cleanly underneath
+    const discoveredList = landmarks.filter((l) => l.discovered);
+    const undiscoveredList = landmarks.filter((l) => !l.discovered);
+
+    for (const lm of discoveredList) {
       const x = toX(lm.position.x);
       const y = toY(lm.position.z);
       if (x < margin || x > w - margin || y < margin || y > h - margin) continue;
 
-      if (lm.discovered) {
-        // Glowing amber diamond halo
-        const haloR = (isCompact ? 8.5 : 13) * scale + pulse * (isCompact ? 1.8 : 3.2);
-        const glow = ctx.createRadialGradient(x, y, 1, x, y, haloR);
-        glow.addColorStop(0, `rgba(242, 184, 102, ${0.56 + pulse * 0.16})`);
-        glow.addColorStop(0.55, 'rgba(232, 168, 85, 0.24)');
-        glow.addColorStop(1, 'rgba(232, 168, 85, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(x, y, haloR, 0, Math.PI * 2);
-        ctx.fill();
+      // Vivid glowing amber diamond halo
+      const haloR = (isCompact ? 8.5 : 15) * scale + pulse * (isCompact ? 1.8 : 3.4);
+      const glow = ctx.createRadialGradient(x, y, 1, x, y, haloR);
+      glow.addColorStop(0, `rgba(242, 168, 66, ${0.62 + pulse * 0.16})`);
+      glow.addColorStop(0.55, 'rgba(228, 138, 46, 0.25)');
+      glow.addColorStop(1, 'rgba(228, 138, 46, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, haloR, 0, Math.PI * 2);
+      ctx.fill();
 
-        // Crisp amber diamond marker
-        const d = (isCompact ? 3.8 : 6.2) * scale;
-        ctx.beginPath();
-        ctx.moveTo(x, y - d);
-        ctx.lineTo(x + d, y);
-        ctx.lineTo(x, y + d);
-        ctx.lineTo(x - d, y);
-        ctx.closePath();
-        ctx.fillStyle = '#e8a855';
-        ctx.fill();
-        ctx.strokeStyle = '#fff5e3';
-        ctx.lineWidth = Math.max(1, 1.2 * scale);
-        ctx.stroke();
+      // Crisp warm amber expedition diamond
+      const d = (isCompact ? 3.8 : 6.8) * scale;
+      ctx.beginPath();
+      ctx.moveTo(x, y - d);
+      ctx.lineTo(x + d, y);
+      ctx.lineTo(x, y + d);
+      ctx.lineTo(x - d, y);
+      ctx.closePath();
+      ctx.fillStyle = '#e88c36';
+      ctx.fill();
+      ctx.strokeStyle = '#fff8ea';
+      ctx.lineWidth = Math.max(1.2, 1.5 * scale);
+      ctx.stroke();
 
-        // Inner warm core
-        ctx.fillStyle = '#fff9ee';
-        ctx.beginPath();
-        ctx.arc(x, y, Math.max(1.1, d * 0.28), 0, Math.PI * 2);
-        ctx.fill();
+      // Deep ink outer outline for contrast over snow & parchment
+      ctx.strokeStyle = isCompact ? 'rgba(12, 18, 15, 0.78)' : 'rgba(54, 34, 16, 0.72)';
+      ctx.lineWidth = Math.max(0.7, 0.9 * scale);
+      ctx.stroke();
 
-        placeLabel(lm.name, x, y, d, '#f7eedc', true);
-      } else {
-        // Undiscovered landmark: subtle compass survey mark
-        const r = (isCompact ? 3.2 : 5.2) * scale;
-        ctx.strokeStyle = 'rgba(212, 198, 174, 0.62)';
-        ctx.fillStyle = 'rgba(16, 24, 20, 0.65)';
-        ctx.lineWidth = Math.max(1, 1.1 * scale);
+      // Warm bright core
+      ctx.fillStyle = '#fff8e8';
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(1.3, d * 0.3), 0, Math.PI * 2);
+      ctx.fill();
 
+      reserveMarkerCircle(x, y, d + 4);
+      placeDiscoveredLabel(lm.name, x, y, d);
+    }
+
+    for (const lm of undiscoveredList) {
+      const x = toX(lm.position.x);
+      const y = toY(lm.position.z);
+      if (x < margin || x > w - margin || y < margin || y > h - margin) continue;
+
+      // Clean, subtle dotted compass-rose ring (NO bulky dark box!)
+      const r = (isCompact ? 3.2 : 5.8) * scale;
+
+      if (!isCompact) {
+        // Delicate dashed survey ring + cream parchment backing dot
+        ctx.fillStyle = 'rgba(244, 236, 220, 0.52)';
         ctx.beginPath();
         ctx.arc(x, y, r, 0, Math.PI * 2);
         ctx.fill();
-        ctx.stroke();
 
-        const cr = r * 0.95;
-        ctx.strokeStyle = 'rgba(218, 198, 162, 0.72)';
-        ctx.lineWidth = Math.max(0.8, 1.0 * scale);
+        ctx.save();
+        ctx.setLineDash([2.4, 2.2]);
+        ctx.strokeStyle = 'rgba(68, 58, 46, 0.82)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        // Subtle compass ticks
+        const cr = r * 1.15;
+        ctx.strokeStyle = 'rgba(68, 58, 46, 0.72)';
+        ctx.lineWidth = 1.05;
         ctx.beginPath();
         ctx.moveTo(x, y - cr);
         ctx.lineTo(x, y + cr);
@@ -1083,15 +1573,27 @@ export class MinimapRenderer {
         ctx.lineTo(x + cr, y);
         ctx.stroke();
 
-        ctx.fillStyle = 'rgba(232, 168, 85, 0.55)';
+        ctx.fillStyle = 'rgba(148, 96, 48, 0.72)';
         ctx.beginPath();
-        ctx.arc(x, y, Math.max(1, 1.25 * scale), 0, Math.PI * 2);
+        ctx.arc(x, y, 1.4 * scale, 0, Math.PI * 2);
         ctx.fill();
 
-        // Subtle unnamed survey hint on full Field Map (skip on compact HUD minimap to keep it crisp)
-        if (!isCompact && w >= 260) {
-          placeLabel('未知印记', x, y, r, 'rgba(198, 187, 168, 0.7)', false);
-        }
+        reserveMarkerCircle(x, y, r + 4);
+        placeWhisperQuestion(x, y, r);
+      } else {
+        // Compact minimap: tiny delicate survey ring
+        ctx.strokeStyle = 'rgba(250, 240, 222, 0.82)';
+        ctx.fillStyle = 'rgba(18, 25, 20, 0.55)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(242, 184, 102, 0.72)';
+        ctx.beginPath();
+        ctx.arc(x, y, 1.1 * scale, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
 
@@ -1104,20 +1606,21 @@ export class MinimapRenderer {
     yaw: number,
     toX: (wx: number) => number,
     toY: (wz: number) => number,
-    minDim: number
+    minDim: number,
+    isCompact: boolean
   ): void {
     const px = toX(playerPos.x);
     const py = toY(playerPos.z);
-    const scale = Math.max(0.72, minDim / 320);
+    const scale = Math.max(0.76, minDim / 320);
     const now = performance.now();
 
     ctx.save();
     ctx.translate(px, py);
 
-    // Soft player pulse halo
-    const ringR = (9.5 + Math.sin(now * 0.005) * 1.4) * scale;
-    ctx.strokeStyle = 'rgba(245, 198, 122, 0.42)';
-    ctx.lineWidth = 1.2;
+    // Soft amber player pulse ring
+    const ringR = (10 + Math.sin(now * 0.005) * 1.5) * scale;
+    ctx.strokeStyle = isCompact ? 'rgba(245, 198, 122, 0.52)' : 'rgba(196, 104, 34, 0.72)';
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.arc(0, 0, ringR, 0, Math.PI * 2);
     ctx.stroke();
@@ -1125,11 +1628,11 @@ export class MinimapRenderer {
     // Rotating FOV cone & directional arrow (-yaw aligns Three.js camera -Z=North to canvas up=North)
     ctx.rotate(-yaw);
 
-    const coneLen = 22 * scale;
-    const coneAngle = 0.46; // ~26 deg half-FOV
+    const coneLen = 24 * scale;
+    const coneAngle = 0.48;
     const coneGrad = ctx.createRadialGradient(0, 0, 2 * scale, 0, 0, coneLen);
-    coneGrad.addColorStop(0, 'rgba(246, 214, 156, 0.42)');
-    coneGrad.addColorStop(1, 'rgba(246, 214, 156, 0)');
+    coneGrad.addColorStop(0, isCompact ? 'rgba(246, 210, 146, 0.46)' : 'rgba(214, 118, 42, 0.45)');
+    coneGrad.addColorStop(1, 'rgba(232, 168, 85, 0)');
     ctx.fillStyle = coneGrad;
     ctx.beginPath();
     ctx.moveTo(0, 0);
@@ -1137,10 +1640,10 @@ export class MinimapRenderer {
     ctx.closePath();
     ctx.fill();
 
-    // Player expedition arrowhead pointing UP (North when yaw = 0)
-    const len = 7.2 * scale;
-    const halfW = 4.8 * scale;
-    const notch = 3.6 * scale;
+    // High-contrast expedition arrowhead
+    const len = 7.8 * scale;
+    const halfW = 5.2 * scale;
+    const notch = 3.8 * scale;
     ctx.beginPath();
     ctx.moveTo(0, -len);
     ctx.lineTo(halfW, len * 0.82);
@@ -1148,15 +1651,14 @@ export class MinimapRenderer {
     ctx.lineTo(-halfW, len * 0.82);
     ctx.closePath();
 
-    ctx.fillStyle = '#fbf3e4';
+    ctx.fillStyle = '#fffaf0';
     ctx.fill();
-    ctx.lineWidth = Math.max(1.4, 1.8 * scale);
-    ctx.strokeStyle = '#e8a855';
+    ctx.lineWidth = Math.max(1.6, 2.0 * scale);
+    ctx.strokeStyle = '#e68c36';
     ctx.stroke();
 
-    // Crisp dark outer ink outline for contrast against pale lake/snow
-    ctx.strokeStyle = 'rgba(10, 16, 13, 0.9)';
-    ctx.lineWidth = Math.max(0.8, 1.0 * scale);
+    ctx.strokeStyle = '#16120d';
+    ctx.lineWidth = Math.max(0.9, 1.1 * scale);
     ctx.stroke();
 
     ctx.restore();

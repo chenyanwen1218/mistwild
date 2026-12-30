@@ -14,16 +14,21 @@ import type {
 import { TIME_PRESET_HOURS } from '../types/game';
 import {
   clamp,
+  CLOTHING_ITEM_META,
   describeEdibleAction,
   escapeHtml,
   estimateElevationLabel,
+  extractCanteenReadout,
+  extractClothingReadout,
   formatCompassBearing,
   formatDay,
   formatDistance,
+  formatItemName,
   formatTemperature,
   formatTimeOfDay,
   formatWeatherTimePoetry,
   getVitalStatusChips,
+  isClothingItem,
   parseActionHint,
   QUALITY_LABELS,
   RECIPE_CATEGORY_LABELS,
@@ -55,7 +60,7 @@ const TITLE_MOODS: MoodChipDef[] = [
   { id: 'dawn_mist', label: '清晨薄雾', sublabel: 'DAWN MIST', hours: 6.4, weather: 'misty', icon: ICONS.misty },
   { id: 'clear_noon', label: '晴朗正午', sublabel: 'CLEAR NOON', hours: 12.5, weather: 'clear', icon: ICONS.clear },
   { id: 'golden_hour', label: '金色黄昏', sublabel: 'GOLDEN HOUR', hours: 17.4, weather: 'clear', icon: ICONS.golden_hour },
-  { id: 'rainy_night', label: '篝火雨夜', sublabel: 'RAINY CAMP', hours: 21.2, weather: 'rain', icon: ICONS.rain },
+  { id: 'rainy_night', label: '篝火雨夜', sublabel: 'RAINY CAMP', hours: 21.2, weather: 'rain', icon: ICONS.night_rain },
   { id: 'starry_night', label: '星夜营地', sublabel: 'STARRY NIGHT', hours: 22.8, weather: 'clear', icon: ICONS.night },
 ];
 
@@ -71,24 +76,52 @@ const QUICK_RESOURCES: Array<{ id: ItemId; short: string }> = [
   { id: 'cooked_meat', short: '烤肉' },
 ];
 
-const DEFAULT_ITEM_NAMES: Record<ItemId, string> = {
+const DEFAULT_ITEM_IDS: string[] = [
+  'axe',
+  'bow',
+  'arrow',
+  'torch',
+  'canteen',
+  'boiled_water',
+  'deer_cloak',
+  'alpine_poncho',
+  'fur_wrap',
+  'cooked_meat',
+  'cooked_fish',
+  'raw_meat',
+  'raw_fish',
+  'berry',
+  'mushroom',
+  'herb',
+  'wood',
+  'stick',
+  'stone',
+  'flint',
+  'deer_hide',
+];
+
+const DEFAULT_ITEM_NAMES: Record<string, string> = {
   wood: '云杉木材',
   stick: '干燥枯枝',
   stone: '河滩砾石',
   flint: '黑燧石',
-  berry: '高山浆果',
-  mushroom: '林地菌菇',
-  herb: '野生药草',
-  raw_meat: '生兽肉',
+  berry: '高山越橘',
+  mushroom: '松茸菌菇',
+  herb: '雾岭草药',
+  raw_meat: '生鹿肉',
   cooked_meat: '炙烤兽肉',
-  raw_fish: '湖中生鱼',
+  raw_fish: '鲜湖鱼',
   cooked_fish: '炙烤湖鱼',
-  axe: '燧石手斧',
+  axe: '石斧',
   bow: '反曲猎弓',
   arrow: '燧石箭矢',
   torch: '松脂火把',
   canteen: '旅行水壶',
   boiled_water: '煮沸净水',
+  deer_hide: '柔韧鹿皮',
+  deer_cloak: '鹿皮披肩',
+  alpine_poncho: '防雨斗篷',
+  fur_wrap: '皮草护腕',
 };
 
 const COMPASS_MARKS: Array<{ deg: number; zh?: string; major: boolean }> = [
@@ -110,14 +143,42 @@ const COMPASS_MARKS: Array<{ deg: number; zh?: string; major: boolean }> = [
   { deg: 337.5, major: false },
 ];
 
+const POINTER_HINT_AUTO_HIDE_MS = 4000;
+const DAMAGE_FLASH_DEBOUNCE_MS = 125;
+
+type ExtendedCallbacks = IUICallbacks & {
+  onReturnToTitle?: () => void;
+  onPauseGame?: () => void;
+};
+
+type ExtendedSnapshot = GameSnapshot & {
+  hasInteracted?: boolean;
+  structures?: PlacedStructure[];
+  canteenCharges?: number;
+  maxCanteenCharges?: number;
+  summitFireLit?: boolean;
+  summitBeaconLit?: boolean;
+};
+
+function isTypingElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function isValidToolSlot(slot: unknown): slot is ToolSlot {
+  return slot === 'hands' || slot === 'axe' || slot === 'bow' || slot === 'torch' || slot === 'canteen';
+}
+
 /**
  * AAA Chinese Wilderness Expedition UI Controller for MISTWILD.
- * Renders Loading, Title, Minimalist HUD, Crafting & Backpack, Topographic Field Map & Journal,
- * Pause & Settings, Cinematic Photo Mode, and Fallen Memorial screens.
+ * Zero-blur matte dark-pine expedition surfaces, illustrated multi-tone icons,
+ * bug-free night moon indicator, scrollable 5-landmark Field Journal, alpine parchment
+ * topographic map, canteen/clothing readouts, damage flash, summit victory & immersive HUD.
  */
 export class UIManager {
   private root: HTMLElement;
-  private callbacks: IUICallbacks;
+  private callbacks: ExtendedCallbacks;
   private container: HTMLDivElement;
   private minimap: MinimapRenderer;
 
@@ -127,19 +188,32 @@ export class UIManager {
   private listeners: Array<() => void> = [];
   private visible = true;
   private currentScreen: GameSnapshot['screen'] | null = null;
-  private lastSnapshot: GameSnapshot | null = null;
+  private lastSnapshot: ExtendedSnapshot | null = null;
 
   // Interactive local UI state
   private craftCategory: 'all' | RecipeDefinition['category'] = 'all';
   private resetConfirmArmed = false;
   private resetConfirmTimer: number | null = null;
   private fpsNoticeUntil = 0;
+  private immersiveHud = false;
+  private survivalNotesExpanded = false;
 
-  // Notification timing tracker (independent of timestamp units!)
+  // Pointer-lock hint auto-hide tracker (hides once pointerLocked || hasInteracted || user acts || 4s passes)
+  private internalHasInteracted = false;
+  private playingEnteredAtMs = 0;
+  private lastPointerPos: { x: number; y: number } | null = null;
+
+  // Notification & atmospheric FX state
   private notifFirstSeen = new Map<number, number>();
   private activeDiscoveryId: number | null = null;
   private lastHitPulseTime = -1;
+  private lastDamageFlashMs = 0;
+  private lastObservedHealth: number | null = null;
+  private lastObservedSummitLit = false;
+  private summitVictoryHideTimer: number | null = null;
   private lastShutterTimer: number | null = null;
+  private lastCanteenSig = '';
+  private lastClothingSig = '';
 
   // Change detection signatures to keep 60fps updates ultra-lightweight
   private lastBackpackSig = '';
@@ -148,15 +222,15 @@ export class UIManager {
   private lastSettingsSig = '';
   private lastResourceCounts: Partial<Record<ItemId, number>> = {};
   private resourceFlashTimers: Partial<Record<ItemId, number>> = {};
-  private lastMinimapDrawMs = 0;
-  private lastFieldMapDrawMs = 0;
+  private lastMinimapDrawMs = -1000;
+  private lastFieldMapDrawMs = -1000;
 
   // Cached DOM element references
   private els: Record<string, HTMLElement> = {};
 
   constructor(root: HTMLElement, callbacks: IUICallbacks) {
     this.root = root;
-    this.callbacks = callbacks;
+    this.callbacks = callbacks as ExtendedCallbacks;
     this.minimap = new MinimapRenderer();
     this.container = document.createElement('div');
     this.container.className = 'mw-ui-root';
@@ -173,8 +247,8 @@ export class UIManager {
   ): void {
     this.heightSampler = sampler;
     this.minimap.setHeightSampler(sampler, waterLevelSampler);
-    this.lastFieldMapDrawMs = 0;
-    this.lastMinimapDrawMs = 0;
+    this.lastFieldMapDrawMs = -1000;
+    this.lastMinimapDrawMs = -1000;
   }
 
   /**
@@ -182,8 +256,80 @@ export class UIManager {
    */
   setStructuresProvider(provider: () => PlacedStructure[]): void {
     this.structuresProvider = provider;
-    this.lastFieldMapDrawMs = 0;
-    this.lastMinimapDrawMs = 0;
+    this.lastFieldMapDrawMs = -1000;
+    this.lastMinimapDrawMs = -1000;
+  }
+
+  /**
+   * Toggle or set minimalist immersive HUD mode (fades secondary chrome & dims non-critical vitals).
+   */
+  setImmersiveHud(enabled: boolean): void {
+    this.immersiveHud = enabled;
+    this.toggleClass(this.container, 'mw-immersive-hud', enabled);
+    this.toggleClass(this.els.tog_immersiveHud, 'on', enabled);
+    this.toggleClass(this.els.btnToggleHud, 'active', enabled);
+    if (this.lastSnapshot && this.lastSnapshot.screen === 'playing' && !this.lastSnapshot.photoMode.active) {
+      this.setDisplay(this.els.immersiveRestorePill, enabled);
+    }
+  }
+
+  isImmersiveHud(): boolean {
+    return this.immersiveHud;
+  }
+
+  toggleImmersiveHud(): boolean {
+    this.setImmersiveHud(!this.immersiveHud);
+    return this.immersiveHud;
+  }
+
+  /**
+   * Triggers a lightweight, non-blocking crimson edge flash when taking fall/combat/hazard damage.
+   */
+  triggerDamageFlash(intensity = 1): void {
+    const now = performance.now();
+    if (now - this.lastDamageFlashMs < DAMAGE_FLASH_DEBOUNCE_MS) return;
+    this.lastDamageFlashMs = now;
+
+    const hitEl = this.els.vignetteHit;
+    if (!hitEl) return;
+    const clamped = clamp(intensity, 0.25, 1.6);
+    hitEl.style.setProperty('--hit-intensity', clamped.toFixed(2));
+    hitEl.classList.remove('pulse');
+    void hitEl.offsetWidth;
+    hitEl.classList.add('pulse');
+  }
+
+  /**
+   * Triggers an unforgettable non-blocking golden celebration banner upon lighting the Frostspire Summit Beacon.
+   */
+  triggerSummitVictory(
+    title = '霜顶烽火 · 已点亮',
+    subtitle = '烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。',
+    durationSec = 8.2
+  ): void {
+    const banner = this.els.summitVictoryBanner;
+    if (!banner) return;
+
+    if (this.summitVictoryHideTimer !== null) {
+      window.clearTimeout(this.summitVictoryHideTimer);
+      this.summitVictoryHideTimer = null;
+    }
+
+    this.setText(this.els.summitVictoryTitle, title);
+    this.setText(this.els.summitVictorySub, subtitle);
+    this.setDisplay(banner, true);
+    banner.classList.remove('active');
+    void banner.offsetWidth;
+    banner.classList.add('active');
+
+    const holdMs = Math.max(2500, Math.round(durationSec * 1000));
+    this.summitVictoryHideTimer = window.setTimeout(() => {
+      banner.classList.remove('active');
+      this.summitVictoryHideTimer = window.setTimeout(() => {
+        this.setDisplay(banner, false);
+        this.summitVictoryHideTimer = null;
+      }, 950);
+    }, holdMs);
   }
 
   setVisible(visible: boolean): void {
@@ -192,66 +338,96 @@ export class UIManager {
   }
 
   update(snapshot: GameSnapshot): void {
-    this.lastSnapshot = snapshot;
+    const ext = snapshot as ExtendedSnapshot;
+    this.lastSnapshot = ext;
     if (!this.visible) return;
 
     const nowMs = performance.now();
     const prevScreen = this.currentScreen;
-    const screenChanged = prevScreen !== snapshot.screen;
-    this.currentScreen = snapshot.screen;
+    const screenChanged = prevScreen !== ext.screen;
+    this.currentScreen = ext.screen;
+
+    if (ext.screen === 'playing' && prevScreen !== 'playing') {
+      this.playingEnteredAtMs = nowMs;
+      if (prevScreen === 'title' || prevScreen === null) {
+        this.internalHasInteracted = Boolean(ext.hasInteracted);
+        this.lastObservedHealth = ext.vitals.health;
+      }
+    } else if (ext.screen === 'title' && prevScreen !== 'title') {
+      this.internalHasInteracted = false;
+      this.lastObservedHealth = ext.vitals.health;
+    }
 
     // Sync top-level screen visibility & photo mode state classes
-    const isPhoto = snapshot.photoMode.active && (snapshot.screen === 'playing' || snapshot.screen === 'paused');
+    const isPhoto = ext.photoMode.active && (ext.screen === 'playing' || ext.screen === 'paused');
 
-    this.toggleClass(this.container, 'mw-screen-loading', snapshot.screen === 'loading');
-    this.toggleClass(this.container, 'mw-screen-title', snapshot.screen === 'title');
-    this.toggleClass(this.container, 'mw-screen-playing', snapshot.screen === 'playing');
-    this.toggleClass(this.container, 'mw-screen-paused', snapshot.screen === 'paused');
-    this.toggleClass(this.container, 'mw-screen-crafting', snapshot.screen === 'crafting');
-    this.toggleClass(this.container, 'mw-screen-map', snapshot.screen === 'map');
-    this.toggleClass(this.container, 'mw-screen-dead', snapshot.screen === 'dead');
+    this.toggleClass(this.container, 'mw-screen-loading', ext.screen === 'loading');
+    this.toggleClass(this.container, 'mw-screen-title', ext.screen === 'title');
+    this.toggleClass(this.container, 'mw-screen-playing', ext.screen === 'playing');
+    this.toggleClass(this.container, 'mw-screen-paused', ext.screen === 'paused');
+    this.toggleClass(this.container, 'mw-screen-crafting', ext.screen === 'crafting');
+    this.toggleClass(this.container, 'mw-screen-map', ext.screen === 'map');
+    this.toggleClass(this.container, 'mw-screen-dead', ext.screen === 'dead');
     this.toggleClass(this.container, 'mw-photo-active', isPhoto);
-    this.toggleClass(this.container, 'mw-photo-hud-hidden', isPhoto && snapshot.photoMode.hideHud);
-    this.toggleClass(this.container, 'mw-letterbox-active', isPhoto && snapshot.photoMode.letterbox);
+    this.toggleClass(this.container, 'mw-photo-hud-hidden', isPhoto && ext.photoMode.hideHud);
+    this.toggleClass(this.container, 'mw-letterbox-active', isPhoto && ext.photoMode.letterbox);
+    this.toggleClass(this.container, 'mw-immersive-hud', this.immersiveHud && ext.screen === 'playing' && !isPhoto);
+
+    // Detect sudden health drop for automatic lightweight damage flash
+    if (ext.screen === 'playing' && this.lastObservedHealth !== null) {
+      const drop = this.lastObservedHealth - ext.vitals.health;
+      if (drop > 1.5) {
+        this.triggerDamageFlash(clamp(0.65 + drop * 0.05, 0.65, 1.35));
+      }
+    }
+    this.lastObservedHealth = ext.vitals.health;
+
+    // Detect summit beacon ignition transition automatically
+    const summitNowLit = Boolean(ext.summitBeaconLit || ext.summitFireLit);
+    if (summitNowLit && !this.lastObservedSummitLit) {
+      this.triggerSummitVictory();
+    }
+    this.lastObservedSummitLit = summitNowLit;
 
     // Update ambient atmospheric feedback overlays
-    this.updateAmbientOverlays(snapshot, nowMs);
+    this.updateAmbientOverlays(ext, nowMs);
 
     // Sync screen section display toggles
-    this.setDisplay(this.els.loadingScreen, snapshot.screen === 'loading');
-    this.setDisplay(this.els.titleScreen, snapshot.screen === 'title');
-    this.setDisplay(this.els.hudRoot, snapshot.screen === 'playing' && !isPhoto);
-    this.setDisplay(this.els.craftingModal, snapshot.screen === 'crafting');
-    this.setDisplay(this.els.mapModal, snapshot.screen === 'map');
-    this.setDisplay(this.els.pausedModal, snapshot.screen === 'paused' && !isPhoto);
-    this.setDisplay(this.els.photoModeBar, isPhoto && !snapshot.photoMode.hideHud);
-    this.setDisplay(this.els.photoRestorePill, isPhoto && snapshot.photoMode.hideHud);
-    this.setDisplay(this.els.deadScreen, snapshot.screen === 'dead');
+    this.setDisplay(this.els.loadingScreen, ext.screen === 'loading');
+    this.setDisplay(this.els.titleScreen, ext.screen === 'title');
+    this.setDisplay(this.els.hudRoot, ext.screen === 'playing' && !isPhoto);
+    this.setDisplay(this.els.immersiveRestorePill, this.immersiveHud && ext.screen === 'playing' && !isPhoto);
+    this.setDisplay(this.els.craftingModal, ext.screen === 'crafting');
+    this.setDisplay(this.els.mapModal, ext.screen === 'map');
+    this.setDisplay(this.els.pausedModal, ext.screen === 'paused' && !isPhoto);
+    this.setDisplay(this.els.photoModeBar, isPhoto && !ext.photoMode.hideHud);
+    this.setDisplay(this.els.photoRestorePill, isPhoto && ext.photoMode.hideHud);
+    this.setDisplay(this.els.deadScreen, ext.screen === 'dead');
 
     // Update active views
-    if (snapshot.screen === 'loading') {
-      this.updateLoading(snapshot);
-    } else if (snapshot.screen === 'title') {
-      this.updateTitle(snapshot);
-    } else if (snapshot.screen === 'playing') {
+    if (ext.screen === 'loading') {
+      this.updateLoading(ext);
+    } else if (ext.screen === 'title') {
+      this.updateTitle(ext);
+    } else if (ext.screen === 'playing') {
       if (isPhoto) {
-        this.updatePhotoMode(snapshot);
+        this.updatePhotoMode(ext);
       } else {
-        this.updateHud(snapshot, nowMs);
+        this.updateHud(ext, nowMs);
       }
-    } else if (snapshot.screen === 'crafting') {
-      this.updateCrafting(snapshot, screenChanged);
-    } else if (snapshot.screen === 'map') {
-      this.updateMapModal(snapshot, nowMs, screenChanged);
-    } else if (snapshot.screen === 'paused') {
-      this.updatePaused(snapshot, screenChanged);
-    } else if (snapshot.screen === 'dead') {
-      this.updateDead(snapshot);
+    } else if (ext.screen === 'crafting') {
+      this.updateCrafting(ext, screenChanged);
+    } else if (ext.screen === 'map') {
+      this.updateMapModal(ext, nowMs, screenChanged);
+    } else if (ext.screen === 'paused') {
+      this.updatePaused(ext, screenChanged);
+    } else if (ext.screen === 'dead') {
+      this.updateDead(ext);
     }
 
     // Keep 2.39:1 letterbox bars updated whenever Photo Mode letterbox is active
-    this.setDisplay(this.els.letterboxTop, isPhoto && snapshot.photoMode.letterbox);
-    this.setDisplay(this.els.letterboxBottom, isPhoto && snapshot.photoMode.letterbox);
+    this.setDisplay(this.els.letterboxTop, isPhoto && ext.photoMode.letterbox);
+    this.setDisplay(this.els.letterboxBottom, isPhoto && ext.photoMode.letterbox);
   }
 
   dispose(): void {
@@ -259,6 +435,7 @@ export class UIManager {
     this.listeners.length = 0;
     if (this.resetConfirmTimer !== null) window.clearTimeout(this.resetConfirmTimer);
     if (this.lastShutterTimer !== null) window.clearTimeout(this.lastShutterTimer);
+    if (this.summitVictoryHideTimer !== null) window.clearTimeout(this.summitVictoryHideTimer);
     for (const t of Object.values(this.resourceFlashTimers)) {
       if (t !== undefined) window.clearTimeout(t);
     }
@@ -282,7 +459,7 @@ export class UIManager {
       .join('');
 
     this.container.innerHTML = `
-      <!-- Ambient Environmental & Cinematic Feedback Layer -->
+      <!-- Ambient Environmental, Damage Flash & Cinematic Feedback Layer -->
       <div class="mw-atmosphere-layer" aria-hidden="true">
         <div class="mw-vignette-base"></div>
         <div class="mw-vignette-warmth" data-ref="vignetteWarmth"></div>
@@ -327,7 +504,8 @@ export class UIManager {
           <span class="mw-live-dot"></span>
           <span class="mw-title-telem-label">雾岭山谷 · 实况</span>
           <span class="mw-dot-sep">·</span>
-          <span data-ref="titleTelemConditions">第1天 · 07:27 · 晴朗 · 14°C</span>
+          <span class="mw-title-telem-ico" data-ref="titleTelemIcon">${ICONS.clear}</span>
+          <span data-ref="titleTelemConditions">第1天 · 07:27 · 晴朗 · 12°C</span>
           <span class="mw-pill-tag" data-ref="titleTelemQuality">高清</span>
         </div>
 
@@ -378,16 +556,19 @@ export class UIManager {
           </div>
         </div>
 
-        <!-- Bottom keybind strip -->
+        <!-- Bottom keybind strip (accurate controls copy — removed nonexistent '防御') -->
         <div class="mw-title-keybinds ui-interactive">
           <div class="mw-keybind-group"><kbd>WASD</kbd><span>移动</span></div>
           <div class="mw-keybind-group"><kbd>Shift</kbd><span>疾行</span></div>
           <div class="mw-keybind-group"><kbd>Space</kbd><span>跳跃</span></div>
-          <div class="mw-keybind-group"><kbd>E / F</kbd><span>交互 / 点火</span></div>
-          <div class="mw-keybind-group"><kbd>左键</kbd><span>工具 / 砍伐</span></div>
-          <div class="mw-keybind-group"><kbd>右键</kbd><span>防御 / 取消</span></div>
+          <div class="mw-keybind-group"><kbd>C</kbd><span>蹲伏</span></div>
+          <div class="mw-keybind-group"><kbd>E</kbd><span>交互</span></div>
+          <div class="mw-keybind-group"><kbd>F</kbd><span>点火/熄火</span></div>
+          <div class="mw-keybind-group"><kbd>左键</kbd><span>使用 / 挥砍</span></div>
+          <div class="mw-keybind-group"><kbd>右键</kbd><span>取消建造</span></div>
           <div class="mw-keybind-group"><kbd>Tab</kbd><span>制作背包</span></div>
           <div class="mw-keybind-group"><kbd>M</kbd><span>荒野地图</span></div>
+          <div class="mw-keybind-group"><kbd>H</kbd><span>极简界面</span></div>
           <div class="mw-keybind-group"><kbd>P</kbd><span>摄影模式</span></div>
           <div class="mw-keybind-group"><kbd>Esc</kbd><span>暂停设置</span></div>
         </div>
@@ -423,7 +604,7 @@ export class UIManager {
             <span class="mw-dot-sep">·</span>
             <span data-ref="hudWeather">晴朗</span>
             <span class="mw-dot-sep">·</span>
-            <span class="mw-time-temp" data-ref="hudTemp">14°C</span>
+            <span class="mw-time-temp" data-ref="hudTemp">12°C</span>
           </div>
         </div>
 
@@ -438,6 +619,9 @@ export class UIManager {
             </button>
             <button type="button" class="mw-shortcut-pill" data-ref="btnOpenPhoto">
               <span>摄影</span><kbd>P</kbd>
+            </button>
+            <button type="button" class="mw-shortcut-pill" data-ref="btnToggleHud" title="切换极简沉浸 HUD [H]">
+              <span>极简</span><kbd>H</kbd>
             </button>
             <button type="button" class="mw-shortcut-pill" data-ref="btnPauseHint">
               <span>设置</span><kbd>Esc</kbd>
@@ -503,7 +687,22 @@ export class UIManager {
           <p class="mw-discovery-sub" data-ref="discoverySub"></p>
         </div>
 
-        <!-- Bottom-Left: refined translucent survival vitals -->
+        <!-- Epic Frostspire Summit Victory Banner (non-blocking golden celebration) -->
+        <div class="mw-summit-banner" data-ref="summitVictoryBanner" style="display:none" aria-live="polite">
+          <div class="mw-summit-glow" aria-hidden="true"></div>
+          <div class="mw-summit-ornament">
+            <span class="mw-orn-line"></span>
+            <span class="mw-summit-flame">${ICONS.campfire}</span>
+            <span class="mw-orn-line"></span>
+          </div>
+          <div class="mw-summit-kicker">FROSTSPIRE SUMMIT BEACON · 雾岭守望者</div>
+          <h2 class="mw-summit-title" data-ref="summitVictoryTitle">霜顶烽火 · 已点亮</h2>
+          <p class="mw-summit-sub" data-ref="summitVictorySub">
+            烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。
+          </p>
+        </div>
+
+        <!-- Bottom-Left: crisp matte dark-pine survival vitals + canteen/clothing status -->
         <div class="mw-hud-bottom-left">
           <div class="mw-breath-panel" data-ref="breathPanel" style="display:none">
             <div class="mw-vital-row mw-vital-breath">
@@ -576,7 +775,7 @@ export class UIManager {
                 </div>
                 <div class="mw-placement-hints">
                   <span><kbd>左键</kbd> 放置</span>
-                  <span><kbd>Q</kbd> 取消</span>
+                  <span><kbd>Q / 右键</kbd> 取消</span>
                 </div>
               </div>
             </div>
@@ -615,6 +814,11 @@ export class UIManager {
         </div>
       </div>
 
+      <!-- Whisper-subtle restore control when Immersive Minimal HUD is active -->
+      <button type="button" class="mw-immersive-restore-pill ui-interactive" data-ref="immersiveRestorePill" style="display:none">
+        ${ICONS.hud_toggle}<span>极简沉浸 · 恢复完整 HUD [H]</span>
+      </button>
+
       <!-- 4. CRAFTING & BACKPACK MODAL -->
       <section class="mw-modal-overlay ui-interactive" data-ref="craftingModal" style="display:none">
         <div class="mw-journal-modal mw-crafting-modal">
@@ -630,14 +834,15 @@ export class UIManager {
           </header>
 
           <div class="mw-crafting-body">
-            <!-- Left Column: Backpack Inventory -->
+            <!-- Left Column: Backpack Inventory + Canteen & Clothing Gear Status -->
             <div class="mw-craft-col mw-backpack-col">
               <div class="mw-col-heading">
                 <span class="mw-col-ico">${ICONS.backpack}</span>
                 <h3>随身行囊</h3>
-                <span class="mw-col-sub">点击食物或饮水即可食用恢复</span>
+                <span class="mw-col-sub">点击食物或饮水即可恢复状态</span>
               </div>
               <div class="mw-backpack-vitals" data-ref="backpackVitals"></div>
+              <div class="mw-backpack-gear" data-ref="backpackGear"></div>
               <div class="mw-backpack-list" data-ref="backpackList"></div>
             </div>
 
@@ -676,7 +881,7 @@ export class UIManager {
           </header>
 
           <div class="mw-map-body">
-            <!-- Left: Topographic Map Canvas + Expedition Telemetry -->
+            <!-- Left: Topographic Alpine Parchment Canvas + Expedition Telemetry -->
             <div class="mw-map-left">
               <div class="mw-fieldmap-frame">
                 <div class="mw-fieldmap-stage">
@@ -693,23 +898,23 @@ export class UIManager {
               <div class="mw-map-stats-row" data-ref="mapStatsRow"></div>
             </div>
 
-            <!-- Right: 5 Landmarks Lore Journal + Wilderness Notes -->
+            <!-- Right: Scrollable 5 Landmarks Lore Journal + Compact Wilderness Notes -->
             <div class="mw-map-right">
               <div class="mw-journal-section-head">
                 <span class="mw-col-ico">${ICONS.book}</span>
                 <h3>五大荒野印记</h3>
-                <span class="mw-col-sub">踏足地标范围即可解锁山谷手记</span>
+                <div class="mw-journal-progress-dots" data-ref="journalProgressDots"></div>
               </div>
-              <div class="mw-landmarks-list" data-ref="landmarksList"></div>
+              <div class="mw-landmarks-scroll-wrap">
+                <div class="mw-landmarks-list" data-ref="landmarksList"></div>
+              </div>
 
-              <div class="mw-survival-notes">
-                <div class="mw-notes-title">${ICONS.flame_lit}<span>荒野生存手记</span></div>
-                <ul class="mw-notes-list">
-                  <li>山雨与深夜会带走体温，靠近点燃的营火可烘干衣物并迅速回暖。</li>
-                  <li>砍伐云杉可收获木材与枯枝，用于搭建篝火、木棚庇护所与指路石垒。</li>
-                  <li>湖水虽能解渴但冰凉刺骨，靠近篝火可将水壶煮沸并烹饪猎获的兽肉与湖鱼。</li>
-                  <li>西谷冷杉深处的苔痕石环盛产草药与菌菇，霜顶主峰的烽火台静候归途守望者。</li>
-                </ul>
+              <div class="mw-survival-notes" data-ref="survivalNotes">
+                <button type="button" class="mw-notes-header-btn" data-ref="btnToggleNotes">
+                  <span class="mw-notes-title">${ICONS.flame_lit}<span>荒野生存手记</span></span>
+                  <span class="mw-notes-toggle-label" data-ref="notesToggleLabel">展开 +2</span>
+                </button>
+                <ul class="mw-notes-list" data-ref="notesList"></ul>
               </div>
             </div>
           </div>
@@ -828,6 +1033,9 @@ export class UIManager {
                   <button type="button" class="mw-toggle-row" data-toggle="showFps" data-ref="tog_showFps">
                     <span>显示 FPS</span><span class="mw-switch"></span>
                   </button>
+                  <button type="button" class="mw-toggle-row" data-toggle="immersiveHud" data-ref="tog_immersiveHud">
+                    <span>极简沉浸 [H]</span><span class="mw-switch"></span>
+                  </button>
                 </div>
               </div>
 
@@ -852,7 +1060,10 @@ export class UIManager {
           <footer class="mw-modal-footer">
             <div class="mw-footer-left">
               <button type="button" class="mw-btn-secondary" data-ref="btnPausePhoto">
-                ${ICONS.camera}<span>进入摄影模式 [P]</span>
+                ${ICONS.camera}<span>摄影模式 [P]</span>
+              </button>
+              <button type="button" class="mw-btn-ghost" data-ref="btnReturnToTitle">
+                ${ICONS.title_home}<span>返回主标题</span>
               </button>
               <button type="button" class="mw-btn-danger-ghost" data-ref="btnResetGame">
                 重置远征
@@ -925,15 +1136,21 @@ export class UIManager {
             雾岭的寒风掩埋了足迹，但山谷的溪流、石垒与星夜依旧静候你的归来。
           </p>
           <div class="mw-dead-stats" data-ref="deadStats"></div>
-          <button type="button" class="mw-btn-primary mw-dead-cta" data-ref="btnRespawn">
-            重新踏入荒野
-          </button>
+          <div class="mw-dead-actions">
+            <button type="button" class="mw-btn-primary mw-dead-cta" data-ref="btnRespawn">
+              重新踏入荒野
+            </button>
+            <button type="button" class="mw-btn-secondary mw-dead-home" data-ref="btnDeadReturnTitle">
+              ${ICONS.title_home}<span>返回主标题</span>
+            </button>
+          </div>
         </div>
       </section>
     `;
 
     this.indexRefs(this.container);
     this.buildCompassTicks();
+    this.renderSurvivalNotes();
     this.bindEvents();
   }
 
@@ -949,9 +1166,8 @@ export class UIManager {
   private buildCompassTicks(): void {
     const strip = this.els.compassStrip;
     if (!strip) return;
-    // Build 3 full 360-degree cycles (-360..720) of crisp expedition compass marks for infinite smooth scroll
     const pixelsPerDeg = 3.1;
-    const widthDeg = 1080; // -360 to +720
+    const widthDeg = 1080;
     strip.style.width = `${widthDeg * pixelsPerDeg}px`;
 
     const parts: string[] = [];
@@ -971,6 +1187,24 @@ export class UIManager {
     strip.innerHTML = parts.join('');
   }
 
+  private renderSurvivalNotes(): void {
+    if (!this.els.notesList || !this.els.notesToggleLabel) return;
+    const notes = this.survivalNotesExpanded
+      ? [
+          '山雨与深夜会带走体温，靠近点燃的营火可烘干湿衣并迅速回暖。',
+          '砍伐云杉可获原木与枯枝，用以搭建营火、避风木棚与石垒路标。',
+          '水壶储水有限，可在镜水冰湖与山溪按 [E] 补水，或在营火旁煮沸净水。',
+          '缝制鹿皮披肩与防雨斗篷能大幅抵御风寒；登顶霜顶主峰点燃烽火可照亮整座山谷。',
+        ]
+      : [
+          '寒雨与星夜易失温，靠近营火可烘干湿衣；缝制鹿皮披肩与防雨斗篷能持久御寒。',
+          '镜水冰湖与山溪可补满水壶，西谷苔痕石环盛产草药菌菇，霜顶主峰静候点燃烽火。',
+        ];
+    this.els.notesList.innerHTML = notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('');
+    this.setText(this.els.notesToggleLabel, this.survivalNotesExpanded ? '收起' : '展开 +2');
+    this.toggleClass(this.els.survivalNotes, 'expanded', this.survivalNotesExpanded);
+  }
+
   private listen<K extends keyof HTMLElementEventMap>(
     target: EventTarget | null,
     type: K | string,
@@ -981,12 +1215,76 @@ export class UIManager {
     this.listeners.push(() => target.removeEventListener(type, handler));
   }
 
+  private triggerReturnToTitle(): void {
+    this.internalHasInteracted = false;
+    this.activeDiscoveryId = null;
+    this.notifFirstSeen.clear();
+    this.lastObservedSummitLit = false;
+    if (this.summitVictoryHideTimer !== null) {
+      window.clearTimeout(this.summitVictoryHideTimer);
+      this.summitVictoryHideTimer = null;
+    }
+    if (this.els.summitVictoryBanner) {
+      this.els.summitVictoryBanner.classList.remove('active');
+      this.setDisplay(this.els.summitVictoryBanner, false);
+    }
+    if (typeof this.callbacks.onReturnToTitle === 'function') {
+      this.callbacks.onReturnToTitle();
+    } else {
+      this.callbacks.onResetGame();
+    }
+  }
+
   private bindEvents(): void {
     // Prevent clicks inside interactive panels from bleeding down to the 3D canvas
     this.listen(this.container, 'mousedown', (e) => {
       const target = e.target as HTMLElement | null;
       if (target && target.closest('.ui-interactive')) {
         e.stopPropagation();
+      }
+    });
+
+    // Track first real player interaction in gameplay so pointer-lock hint auto-hides cleanly
+    this.listen(window, 'mousedown', (e) => {
+      if (this.currentScreen !== 'playing') return;
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('.ui-interactive')) return;
+      this.internalHasInteracted = true;
+    });
+    this.listen(window, 'mousemove', (e) => {
+      if (this.currentScreen !== 'playing') {
+        this.lastPointerPos = null;
+        return;
+      }
+      const me = e as MouseEvent;
+      if (this.lastPointerPos) {
+        const dist = Math.hypot(me.clientX - this.lastPointerPos.x, me.clientY - this.lastPointerPos.y);
+        if (dist > 6 || Math.abs(me.movementX) + Math.abs(me.movementY) > 4) {
+          this.internalHasInteracted = true;
+        }
+      }
+      this.lastPointerPos = { x: me.clientX, y: me.clientY };
+    });
+    this.listen(window, 'keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (isTypingElement(ke.target)) return;
+
+      if (this.currentScreen === 'playing') {
+        if (
+          ke.code === 'KeyW' ||
+          ke.code === 'KeyA' ||
+          ke.code === 'KeyS' ||
+          ke.code === 'KeyD' ||
+          ke.code === 'Space' ||
+          ke.code === 'KeyE' ||
+          ke.code === 'KeyF' ||
+          ke.code.startsWith('Arrow')
+        ) {
+          this.internalHasInteracted = true;
+        }
+        if (ke.code === 'KeyH' && !ke.repeat && !(this.lastSnapshot?.photoMode.active)) {
+          this.toggleImmersiveHud();
+        }
       }
     });
 
@@ -1018,8 +1316,14 @@ export class UIManager {
     bindClick(this.els.btnOpenMap, () => this.callbacks.onToggleMap());
     bindClick(this.els.minimapTrigger, () => this.callbacks.onToggleMap());
     bindClick(this.els.btnOpenPhoto, () => this.callbacks.onUpdatePhotoMode({ active: true }));
+    bindClick(this.els.btnToggleHud, () => this.toggleImmersiveHud());
+    bindClick(this.els.immersiveRestorePill, () => this.setImmersiveHud(false));
     bindClick(this.els.btnPauseHint, () => {
-      this.fpsNoticeUntil = performance.now() + 2200;
+      if (typeof this.callbacks.onPauseGame === 'function') {
+        this.callbacks.onPauseGame();
+      } else {
+        this.fpsNoticeUntil = performance.now() + 2200;
+      }
     });
     bindClick(this.els.btnCancelPlacement, () => this.callbacks.onCancelPlacement());
 
@@ -1069,10 +1373,15 @@ export class UIManager {
 
     // Field Map Modal
     bindClick(this.els.btnCloseMap, () => this.callbacks.onToggleMap());
+    bindClick(this.els.btnToggleNotes, () => {
+      this.survivalNotesExpanded = !this.survivalNotesExpanded;
+      this.renderSurvivalNotes();
+    });
 
     // Pause & Settings Modal
     bindClick(this.els.btnResumeTop, () => this.callbacks.onResumeGame());
     bindClick(this.els.btnResumeBottom, () => this.callbacks.onResumeGame());
+    bindClick(this.els.btnReturnToTitle, () => this.triggerReturnToTitle());
     bindClick(this.els.btnPausePhoto, () => {
       this.callbacks.onResumeGame();
       this.callbacks.onUpdatePhotoMode({ active: true });
@@ -1118,6 +1427,8 @@ export class UIManager {
         this.callbacks.onApplySettings({ [key]: !cur });
       });
     }
+
+    bindClick(this.els.tog_immersiveHud, () => this.toggleImmersiveHud());
 
     this.bindRange(this.els.sliderPauseTime, (v) => this.callbacks.onSetTimeOfDay(v));
     this.bindRange(this.els.sliderTimeSpeed, (v) => this.callbacks.onApplySettings({ timeSpeed: v }));
@@ -1172,6 +1483,7 @@ export class UIManager {
 
     // Fallen screen
     bindClick(this.els.btnRespawn, () => this.callbacks.onResetGame());
+    bindClick(this.els.btnDeadReturnTitle, () => this.triggerReturnToTitle());
   }
 
   private bindRange(el: HTMLElement, onChange: (val: number) => void): void {
@@ -1186,15 +1498,13 @@ export class UIManager {
   // UPDATE HELPERS PER SCREEN
   // =========================================================================
 
-  private updateAmbientOverlays(snapshot: GameSnapshot, nowMs: number): void {
+  private updateAmbientOverlays(snapshot: ExtendedSnapshot, nowMs: number): void {
     const playing = snapshot.screen === 'playing' || snapshot.screen === 'paused';
     const v = snapshot.vitals;
 
-    // Warm campfire amber glow
     const warmthOn = playing && v.isWarmingByFire;
     this.toggleClass(this.els.vignetteWarmth, 'active', warmthOn);
 
-    // Freezing frosty edge
     const frostSeverity = playing ? clamp((34 - v.warmth) / 34, 0, 1) : 0;
     const frostEl = this.els.vignetteFrost;
     this.toggleClass(frostEl, 'active', frostSeverity > 0.04 || (playing && v.freezing));
@@ -1203,19 +1513,15 @@ export class UIManager {
       frostEl.style.opacity = opacity.toFixed(2);
     }
 
-    // Underwater aquatic veil
     this.toggleClass(this.els.vignetteUnderwater, 'active', playing && v.isUnderwater);
 
-    // Subtle hurt edge flash when hit pulse changes
+    // Also trigger damage flash on hit pulse
     const pulse = snapshot.lastActionPulse;
     if (playing && pulse && pulse.type === 'hit' && pulse.t !== this.lastHitPulseTime) {
       this.lastHitPulseTime = pulse.t;
-      const hitEl = this.els.vignetteHit;
-      hitEl.classList.remove('pulse');
-      // Force reflow for clean re-trigger
-      void hitEl.offsetWidth;
-      hitEl.classList.add('pulse');
+      this.triggerDamageFlash(1.0);
     }
+    void nowMs;
   }
 
   private updateLoading(snapshot: GameSnapshot): void {
@@ -1227,11 +1533,17 @@ export class UIManager {
 
   private updateTitle(snapshot: GameSnapshot): void {
     const atmo = snapshot.atmosphere;
+    const isNight = Boolean(atmo.isNight);
     const cond = `${formatDay(atmo.dayCount)} · ${formatTimeOfDay(atmo.timeOfDay)} · ${WEATHER_LABELS[atmo.weather]} · ${formatTemperature(snapshot.vitals.ambientTempC)}`;
     this.setText(this.els.titleTelemConditions, cond);
     this.setText(this.els.titleTelemQuality, QUALITY_LABELS[snapshot.settings.quality].zh);
+    const titleIconKey = `${atmo.weather}_${isNight ? 'night' : 'day'}`;
+    if (this.els.titleTelemIcon.dataset.key !== titleIconKey) {
+      this.els.titleTelemIcon.dataset.key = titleIconKey;
+      this.els.titleTelemIcon.innerHTML = iconForWeather(atmo.weather, isNight);
+      this.toggleClass(this.els.titleTelemIcon, 'is-night', isNight);
+    }
 
-    // Highlight active mood chip if atmosphere closely matches one of the 5 presets
     let activeMoodId = '';
     if (atmo.weather === 'misty' && Math.abs(atmo.timeOfDay - 6.4) < 1.8) activeMoodId = 'dawn_mist';
     else if (atmo.weather === 'rain' && Math.abs(atmo.timeOfDay - 21.2) < 2.2) activeMoodId = 'rainy_night';
@@ -1246,8 +1558,10 @@ export class UIManager {
     });
   }
 
-  private updateHud(snapshot: GameSnapshot, nowMs: number): void {
-    const { vitals, inventory, atmosphere, player, interaction, settings, metrics } = snapshot;
+  private updateHud(snapshot: ExtendedSnapshot, nowMs: number): void {
+    const { vitals, inventory, atmosphere, player, settings, metrics } = snapshot;
+    const canteen = extractCanteenReadout(snapshot);
+    const clothing = extractClothingReadout(snapshot);
 
     // Top-left landmark tally
     const totalLm = snapshot.landmarks?.length || 5;
@@ -1266,17 +1580,20 @@ export class UIManager {
 
     this.updateCompassWaypoint(snapshot);
 
-    // Time / day / weather / temp pill
+    // Time / day / weather / temp pill — FIXED: ALWAYS render crescent moon + stars at night (e.g. 21:48)!
     const weatherKey = atmosphere.weather;
-    if (this.els.hudWeatherIcon.dataset.weather !== weatherKey) {
-      this.els.hudWeatherIcon.dataset.weather = weatherKey;
-      this.els.hudWeatherIcon.innerHTML = iconForWeather(weatherKey);
+    const isNight = Boolean(atmosphere.isNight);
+    const weatherIconKey = `${weatherKey}_${isNight ? 'night' : 'day'}`;
+    if (this.els.hudWeatherIcon.dataset.weather !== weatherIconKey) {
+      this.els.hudWeatherIcon.dataset.weather = weatherIconKey;
+      this.els.hudWeatherIcon.innerHTML = iconForWeather(weatherKey, isNight);
+      this.toggleClass(this.els.hudWeatherIcon, 'is-night', isNight);
     }
     this.setText(this.els.hudClock, formatTimeOfDay(atmosphere.timeOfDay));
     this.setText(this.els.hudDay, formatDay(atmosphere.dayCount));
     this.setText(this.els.hudWeather, WEATHER_LABELS[weatherKey]);
     this.setText(this.els.hudTemp, formatTemperature(vitals.ambientTempC));
-    this.toggleClass(this.els.hudTemp, 'cold', vitals.ambientTempC <= 2 || vitals.freezing);
+    this.toggleClass(this.els.hudTemp, 'cold', vitals.ambientTempC <= 3.5 || vitals.freezing);
     this.toggleClass(this.els.hudTemp, 'warm', vitals.isWarmingByFire);
 
     // Top-right FPS readout (optional setting OR brief notice when clicking Settings pill)
@@ -1297,8 +1614,8 @@ export class UIManager {
       this.setDisplay(this.els.hudFps, false);
     }
 
-    // Top-right compact topographic minimap (throttled to ~15fps buttery smooth)
-    if (nowMs - this.lastMinimapDrawMs >= 66) {
+    // Top-right compact topographic minimap (throttled to ~15fps)
+    if (!this.immersiveHud && (this.lastMinimapDrawMs < 0 || nowMs - this.lastMinimapDrawMs >= 66)) {
       this.lastMinimapDrawMs = nowMs;
       const mmCanvas = this.els.hudMinimapCanvas as HTMLCanvasElement;
       this.minimap.render(mmCanvas, snapshot, {
@@ -1309,35 +1626,42 @@ export class UIManager {
     // Center reticle, bow draw ring & contextual interaction prompt
     this.updateReticleAndInteraction(snapshot);
 
-    // Bottom-left survival vitals
-    this.updateVitals(snapshot);
+    // Bottom-left survival vitals + canteen & clothing status chips
+    this.updateVitals(snapshot, canteen, clothing);
 
-    // Bottom-right resources & quick-tool belt
-    this.updateQuickBelt(snapshot, nowMs);
+    // Bottom-right resources & quick-tool belt (including canteen water readout)
+    this.updateQuickBelt(snapshot, canteen, nowMs);
 
-    // Bottom-center placement banner & unlocked pointer hint
+    // Bottom-center placement banner & auto-hiding pointer-lock hint
     this.updatePlacementBanner(snapshot);
-    const showPointerHint = !snapshot.pointerLocked && !snapshot.photoMode.active;
+    const externalHasInteracted = Boolean(snapshot.hasInteracted);
+    const elapsedSincePlaying = nowMs - this.playingEnteredAtMs;
+    const showPointerHint =
+      !snapshot.pointerLocked &&
+      !externalHasInteracted &&
+      !this.internalHasInteracted &&
+      !snapshot.photoMode.active &&
+      !this.immersiveHud &&
+      elapsedSincePlaying < POINTER_HINT_AUTO_HIDE_MS;
     this.setDisplay(this.els.pointerHint, showPointerHint);
 
-    // Notifications: poetic discovery banner + expedition toasts
+    // Notifications: poetic discovery banner + summit beacon auto-trigger + expedition toasts
     this.updateNotifications(snapshot, nowMs);
   }
 
-  private updateCompassWaypoint(snapshot: GameSnapshot): void {
+  private updateCompassWaypoint(snapshot: ExtendedSnapshot): void {
     const wpEl = this.els.compassWaypoint;
     const px = snapshot.player.position.x;
     const pz = snapshot.player.position.z;
 
-    // Prefer nearest lit campfire within 55m, otherwise nearest undiscovered landmark
     let label = '';
     let wx = 0;
     let wz = 0;
     let tone = 'amber';
 
-    const structures = this.structuresProvider
+    const structures: PlacedStructure[] = this.structuresProvider
       ? this.structuresProvider()
-      : (snapshot as GameSnapshot & { structures?: PlacedStructure[] }).structures ?? [];
+      : snapshot.structures ?? [];
     const litFires = structures.filter((s) => s.type === 'campfire' && s.lit);
     if (litFires.length > 0) {
       let bestD = 55;
@@ -1389,7 +1713,11 @@ export class UIManager {
     const { interaction, inventory } = snapshot;
     const hasTarget = interaction !== null;
     this.toggleClass(this.els.reticle, 'has-target', hasTarget);
-    this.toggleClass(this.els.reticleWrap, 'bow-aiming', inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.02);
+    this.toggleClass(
+      this.els.reticleWrap,
+      'bow-aiming',
+      inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.02
+    );
 
     const showBow = inventory.equippedTool === 'bow' && inventory.bowDrawAmount > 0.01;
     this.setDisplay(this.els.bowDrawRing, showBow);
@@ -1445,7 +1773,11 @@ export class UIManager {
     }
   }
 
-  private updateVitals(snapshot: GameSnapshot): void {
+  private updateVitals(
+    snapshot: GameSnapshot,
+    canteen: ReturnType<typeof extractCanteenReadout>,
+    clothing: ReturnType<typeof extractClothingReadout>
+  ): void {
     const v = snapshot.vitals;
     const hpPct = clamp((v.health / Math.max(1, v.maxHealth)) * 100, 0, 100);
     const stPct = clamp((v.stamina / Math.max(1, v.maxStamina)) * 100, 0, 100);
@@ -1466,6 +1798,17 @@ export class UIManager {
     this.toggleClass(this.els.vitalsPanel, 'by-fire', v.isWarmingByFire);
     this.toggleClass(this.els.vitalsPanel, 'freezing', v.freezing || wmPct < 22);
 
+    // Alert state for minimalist immersive HUD (always shows clearly when vitals are strained!)
+    const vitalAlert =
+      hpPct < 42 ||
+      wmPct < 36 ||
+      thPct < 24 ||
+      huPct < 24 ||
+      v.isWarmingByFire ||
+      v.isUnderwater ||
+      v.freezing;
+    this.toggleClass(this.els.vitalsPanel, 'alert', vitalAlert);
+
     // Underwater breath bar
     const showBreath = v.isUnderwater || v.breath < 98.5;
     this.setDisplay(this.els.breathPanel, showBreath);
@@ -1473,9 +1816,9 @@ export class UIManager {
       this.setVitalBar('Breath', brPct, Math.round(v.breath), brPct < 28);
     }
 
-    // Active condition status chips
-    const chips = getVitalStatusChips(v);
-    const sig = chips.map((c) => `${c.id}:${c.label}`).join('|');
+    // Active condition, canteen & crafted warmth gear chips
+    const chips = getVitalStatusChips(v, { clothing, canteen });
+    const sig = chips.map((c) => `${c.id}:${c.label}:${c.tone}`).join('|');
     if (this.els.vitalsChips.dataset.sig !== sig) {
       this.els.vitalsChips.dataset.sig = sig;
       this.els.vitalsChips.innerHTML = chips
@@ -1495,7 +1838,11 @@ export class UIManager {
     }
   }
 
-  private updateQuickBelt(snapshot: GameSnapshot, nowMs: number): void {
+  private updateQuickBelt(
+    snapshot: GameSnapshot,
+    canteen: ReturnType<typeof extractCanteenReadout>,
+    nowMs: number
+  ): void {
     const { inventory } = snapshot;
 
     // Key resource badges with subtle increment flash
@@ -1520,7 +1867,7 @@ export class UIManager {
       }
     }
 
-    // Quick-tool belt slots
+    // Quick-tool belt slots (with clear canteen water charge readout!)
     for (const slot of TOOL_ORDER) {
       const btn = this.els[`tool_${slot}`];
       const sub = this.els[`toolsub_${slot}`];
@@ -1539,8 +1886,8 @@ export class UIManager {
           const arrows = inventory.items.arrow || 0;
           label = owned ? `箭×${arrows}` : '未制作';
         } else if (slot === 'canteen') {
-          const boiled = inventory.items.boiled_water || 0;
-          label = owned ? (boiled > 0 ? `净水×${boiled}` : '空壶') : '未制作';
+          label = canteen.shortLabel;
+          this.toggleClass(sub, 'canteen-empty', canteen.owned && canteen.isEmpty);
         } else if (slot === 'axe' || slot === 'torch') {
           label = owned ? '' : '未制作';
         } else {
@@ -1549,6 +1896,7 @@ export class UIManager {
         this.setText(sub, label);
       }
     }
+    void nowMs;
   }
 
   private updatePlacementBanner(snapshot: GameSnapshot): void {
@@ -1587,28 +1935,40 @@ export class UIManager {
       if (firstSeen === undefined) {
         firstSeen = nowMs;
         this.notifFirstSeen.set(msg.id, firstSeen);
+
+        // Auto-detect Frostspire Summit Beacon ignition notifications for epic victory banner
+        const combined = `${msg.text || ''} ${msg.subtext || ''}`;
+        if (
+          (msg.kind === 'discovery' || msg.kind === 'success') &&
+          (combined.includes('烽火') || (combined.includes('霜顶主峰') && (combined.includes('点燃') || combined.includes('点亮'))))
+        ) {
+          this.triggerSummitVictory(
+            msg.text && msg.text.length >= 4 ? msg.text : '霜顶烽火 · 已点亮',
+            msg.subtext || '烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。'
+          );
+        }
       }
       const ageSec = (nowMs - firstSeen) / 1000;
 
       if (msg.kind === 'discovery') {
-        if (ageSec <= 6.2) {
+        if (ageSec <= 5.2) {
           activeDiscovery = msg;
         }
-      } else if (ageSec <= 4.4) {
+      } else if (ageSec <= 4.2) {
         const fadeIn = clamp(ageSec / 0.25, 0, 1);
-        const fadeOut = clamp((4.4 - ageSec) / 0.65, 0, 1);
+        const fadeOut = clamp((4.2 - ageSec) / 0.65, 0, 1);
         activeToasts.push({ msg, opacity: Math.min(fadeIn, fadeOut) });
       }
     }
 
-    // Clean up expired notification ids
     for (const id of Array.from(this.notifFirstSeen.keys())) {
       if (!activeIds.has(id)) this.notifFirstSeen.delete(id);
     }
 
-    // Discovery banner
+    // Discovery banner (suppressed while summit victory banner is shining so they never stack)
     const discEl = this.els.discoveryBanner;
-    if (activeDiscovery) {
+    const summitShowing = this.els.summitVictoryBanner && this.els.summitVictoryBanner.style.display !== 'none';
+    if (activeDiscovery && !summitShowing) {
       this.setDisplay(discEl, true);
       if (this.activeDiscoveryId !== activeDiscovery.id) {
         this.activeDiscoveryId = activeDiscovery.id;
@@ -1619,7 +1979,7 @@ export class UIManager {
         discEl.classList.add('enter');
       }
       const ageSec = (nowMs - (this.notifFirstSeen.get(activeDiscovery.id) ?? nowMs)) / 1000;
-      discEl.style.opacity = String(clamp((6.2 - ageSec) / 0.9, 0, 1));
+      discEl.style.opacity = String(clamp((5.2 - ageSec) / 0.85, 0, 1));
     } else {
       this.activeDiscoveryId = null;
       this.setDisplay(discEl, false);
@@ -1657,12 +2017,14 @@ export class UIManager {
   }
 
   // =========================================================================
-  // CRAFTING & BACKPACK MODAL
+  // CRAFTING & BACKPACK MODAL (WITH CANTEEN WATER, CLOTHING & FULL DESCRIPTIONS)
   // =========================================================================
 
-  private updateCrafting(snapshot: GameSnapshot, force: boolean): void {
+  private updateCrafting(snapshot: ExtendedSnapshot, force: boolean): void {
     const { vitals, inventory, recipes, itemDefs, nearestFireDistance, nearestFireLit } = snapshot;
     const fireReady = nearestFireLit && nearestFireDistance < 6.5;
+    const canteen = extractCanteenReadout(snapshot);
+    const clothing = extractClothingReadout(snapshot);
 
     // Campfire proximity indicator
     const firePill = this.els.craftFireStatus;
@@ -1691,6 +2053,50 @@ export class UIManager {
       this.els.backpackVitals.innerHTML = vitalsHtml;
     }
 
+    // Canteen water & crafted warmth clothing status readout strip
+    const canteenPipsHtml =
+      canteen.owned && canteen.charges !== null
+        ? `<span class="mw-canteen-pips">${Array.from({ length: canteen.maxCharges }, (_, i) => `<i class="${i < (canteen.charges ?? 0) ? 'filled' : ''}"></i>`).join('')}</span>`
+        : '';
+    const clothingTagsHtml =
+      clothing.items.length > 0
+        ? `<div class="mw-gear-tags">${clothing.items
+            .map(
+              (g) =>
+                `<span class="mw-gear-chip ${g.rainProof ? 'rain' : 'warm'}">${escapeHtml(g.name)} <b>+${g.warmthBonus}°</b></span>`
+            )
+            .join('')}</div>`
+        : `<span class="mw-gear-empty-hint">单层秋装 · 缝制衣物可抵御风寒</span>`;
+
+    const gearHtml = `
+      <div class="mw-gear-tile canteen ${canteen.owned ? 'owned' : 'unowned'} ${canteen.owned && canteen.isEmpty ? 'empty' : ''}">
+        <div class="mw-gear-tile-ico">${ICONS.canteen}</div>
+        <div class="mw-gear-tile-body">
+          <div class="mw-gear-tile-head">
+            <span class="mw-gear-tile-title">饮水补给</span>
+            ${canteenPipsHtml}
+          </div>
+          <div class="mw-gear-tile-sub">${escapeHtml(canteen.label)}</div>
+        </div>
+      </div>
+      <div class="mw-gear-tile clothing ${clothing.items.length > 0 ? 'equipped' : 'basic'}">
+        <div class="mw-gear-tile-ico">${clothing.rainProtection ? ICONS.alpine_poncho : ICONS.deer_cloak}</div>
+        <div class="mw-gear-tile-body">
+          <div class="mw-gear-tile-head">
+            <span class="mw-gear-tile-title">御寒装束</span>
+            ${clothing.totalWarmthBonus > 0 ? `<span class="mw-gear-bonus">+${clothing.totalWarmthBonus}°</span>` : ''}
+          </div>
+          ${clothingTagsHtml}
+        </div>
+      </div>
+    `;
+    const gearSig = `${canteen.label}#${canteen.charges}#${clothing.items.map((g) => g.id).join(',')}#${clothing.totalWarmthBonus}`;
+    if (this.lastCanteenSig + '|' + this.lastClothingSig !== gearSig) {
+      this.lastCanteenSig = canteen.label + String(canteen.charges);
+      this.lastClothingSig = clothing.items.map((g) => g.id).join(',') + String(clothing.totalWarmthBonus);
+      this.els.backpackGear.innerHTML = gearHtml;
+    }
+
     // Compute craftable status for each recipe
     const isRecipeCraftable = (r: RecipeDefinition): { ok: boolean; reason: string } => {
       if (r.requiresNearbyFire && !fireReady) {
@@ -1709,12 +2115,22 @@ export class UIManager {
     const craftableCount = recipes.filter((r) => isRecipeCraftable(r).ok).length;
     this.setText(this.els.craftableSummary, `当前可制作 ${craftableCount} 项`);
 
+    // Dynamic union of ALL item IDs (supports new clothing/survival items added by SurvivalSystem!)
+    const itemIdsSet = new Set<string>([
+      ...DEFAULT_ITEM_IDS,
+      ...Object.keys(DEFAULT_ITEM_NAMES),
+      ...Object.keys(itemDefs || {}),
+      ...Object.keys(inventory.items || {}),
+    ]);
+    const allItemIds = Array.from(itemIdsSet) as ItemId[];
+
     // Dirty-check backpack & recipes together
-    const invSig = (Object.keys(DEFAULT_ITEM_NAMES) as ItemId[])
-      .map((id) => `${id}:${inventory.items[id] || 0}`)
-      .join('|');
-    const recipesSig = recipes.map((r) => r.id).join(',');
-    const sig = `${invSig}#${inventory.equippedTool}#${fireReady}#${this.craftCategory}#${recipesSig}`;
+    const invSig = allItemIds.map((id) => `${id}:${(inventory.items as Record<string, number>)[id] || 0}`).join('|');
+    const recipesSig = recipes
+      .map((r) => `${r.id}:${r.name}:${r.description}:${Object.entries(r.costs).map(([k, v]) => `${k}${v}`).join('')}`)
+      .join(',');
+    const itemsDefsSig = Object.keys(itemDefs || {}).join(',');
+    const sig = `${invSig}#${inventory.equippedTool}#${fireReady}#${this.craftCategory}#${recipesSig}#${itemsDefsSig}#${canteen.charges}`;
     if (!force && sig === this.lastCraftSig) return;
     this.lastCraftSig = sig;
 
@@ -1722,16 +2138,19 @@ export class UIManager {
     const tabs = this.els.craftCategoryTabs.querySelectorAll<HTMLButtonElement>('.mw-cat-tab');
     tabs.forEach((t) => this.toggleClass(t, 'active', t.dataset.cat === this.craftCategory));
 
-    // Render Left Column: Backpack Items
-    const ownedItems = (Object.keys(DEFAULT_ITEM_NAMES) as ItemId[]).filter(
-      (id) => (inventory.items[id] || 0) > 0
-    );
-    // Sort consumables first, then tools, then resources
+    // Render Left Column: Backpack Items (complete descriptions, zero '...' truncation!)
+    const itemsRecord = inventory.items as Record<string, number>;
+    const ownedItems = allItemIds.filter((id) => (itemsRecord[id] || 0) > 0);
     ownedItems.sort((a, b) => {
       const da = itemDefs[a];
       const db = itemDefs[b];
-      const rank = (id: ItemId, edible?: boolean, equip?: ToolSlot) =>
-        edible ? 0 : equip ? 1 : 2 + (id === 'wood' || id === 'stick' || id === 'stone' || id === 'flint' ? 0 : 1);
+      const rank = (id: ItemId, edible?: boolean, equip?: string) => {
+        if (edible) return 0;
+        if (isClothingItem(id, itemDefs[id])) return 1;
+        if (equip) return 2;
+        if (id === 'wood' || id === 'stick' || id === 'stone' || id === 'flint') return 3;
+        return 4;
+      };
       return rank(a, Boolean(da?.edible), da?.equippable) - rank(b, Boolean(db?.edible), db?.equippable);
     });
 
@@ -1746,16 +2165,28 @@ export class UIManager {
     } else {
       this.els.backpackList.innerHTML = ownedItems
         .map((id) => {
-          const count = inventory.items[id] || 0;
+          const count = itemsRecord[id] || 0;
           const def = itemDefs[id];
-          const name = def?.name || DEFAULT_ITEM_NAMES[id];
+          const name = formatItemName(id, def);
           const desc = def?.description || '';
           const edibleInfo = def ? describeEdibleAction(id, def) : null;
-          const equipSlot = def?.equippable;
+          const rawEquip = (def as { equippable?: string } | undefined)?.equippable;
+          const equipSlot = isValidToolSlot(rawEquip) ? rawEquip : undefined;
           const isEquipped = equipSlot && inventory.equippedTool === equipSlot;
+          const clothingMeta = CLOTHING_ITEM_META[id];
+          const isClothing = isClothingItem(id, def);
 
           let actionBtn = `<span class="mw-item-passive-tag">材料</span>`;
-          if (edibleInfo) {
+          if (id === 'canteen' && edibleInfo) {
+            if (canteen.charges !== null && canteen.charges <= 0) {
+              actionBtn = `<span class="mw-item-passive-tag empty-canteen">空壶 · 湖畔补水</span>`;
+            } else {
+              actionBtn = `
+                <button type="button" class="mw-item-action consume" data-consume-item="${id}">
+                  ${edibleInfo.verb}
+                </button>`;
+            }
+          } else if (edibleInfo) {
             actionBtn = `
               <button type="button" class="mw-item-action consume" data-consume-item="${id}">
                 ${edibleInfo.verb}
@@ -1765,19 +2196,32 @@ export class UIManager {
               <button type="button" class="mw-item-action equip ${isEquipped ? 'equipped' : ''}" data-equip-slot="${equipSlot}">
                 ${isEquipped ? '已装备' : '装备'}
               </button>`;
+          } else if (isClothing) {
+            actionBtn = `<span class="mw-item-worn-tag">${clothingMeta?.rainProof ? '防雨保暖' : '御寒穿戴'}</span>`;
           } else if (id === 'arrow') {
             actionBtn = `<span class="mw-item-passive-tag">弓矢</span>`;
+          } else if ((id as string) === 'deer_hide') {
+            actionBtn = `<span class="mw-item-passive-tag">制衣良材</span>`;
+          }
+
+          // Show complete description (plus water charges / warmth bonus info when applicable!)
+          let detailText = edibleInfo ? edibleInfo.effect : desc;
+          if (id === 'canteen') {
+            detailText = `${canteen.label}${desc ? ` · ${desc}` : ''}`;
+          } else if (clothingMeta) {
+            const perks = `保暖 +${clothingMeta.warmthBonus}°${clothingMeta.rainProof ? ' · 防雨隔湿' : ''}`;
+            detailText = desc ? `${perks} — ${desc}` : perks;
           }
 
           return `
-            <div class="mw-item-card ${edibleInfo ? 'consumable' : equipSlot ? 'tool' : 'resource'}">
+            <div class="mw-item-card ${edibleInfo ? 'consumable' : isClothing ? 'clothing' : equipSlot ? 'tool' : 'resource'}">
               <div class="mw-item-icon">${iconForItem(id)}</div>
               <div class="mw-item-info">
                 <div class="mw-item-top">
                   <span class="mw-item-name">${escapeHtml(name)}</span>
                   <span class="mw-item-count">×${count}</span>
                 </div>
-                <div class="mw-item-desc">${escapeHtml(edibleInfo ? edibleInfo.effect : desc)}</div>
+                <div class="mw-item-desc">${escapeHtml(detailText)}</div>
               </div>
               ${actionBtn}
             </div>
@@ -1786,7 +2230,7 @@ export class UIManager {
         .join('');
     }
 
-    // Render Right Column: Crafting Recipes
+    // Render Right Column: Crafting Recipes (complete descriptions, zero '...' truncation!)
     const filtered =
       this.craftCategory === 'all'
         ? recipes
@@ -1798,13 +2242,13 @@ export class UIManager {
       this.els.recipesList.innerHTML = filtered
         .map((r) => {
           const check = isRecipeCraftable(r);
-          const catInfo = RECIPE_CATEGORY_LABELS[r.category];
+          const catInfo = RECIPE_CATEGORY_LABELS[r.category] || RECIPE_CATEGORY_LABELS.survival;
           const costEntries = Object.entries(r.costs) as Array<[ItemId, number]>;
           const costsHtml = costEntries
             .map(([matId, need]) => {
-              const have = inventory.items[matId] || 0;
+              const have = itemsRecord[matId] || 0;
               const enough = have >= need;
-              const matName = itemDefs[matId]?.name || DEFAULT_ITEM_NAMES[matId];
+              const matName = formatItemName(matId, itemDefs[matId]);
               return `
                 <span class="mw-cost-pill ${enough ? 'met' : 'missing'}">
                   <span class="mw-cost-ico">${iconForItem(matId)}</span>
@@ -1818,27 +2262,42 @@ export class UIManager {
             ? '放置建筑'
             : r.outputCount && r.outputCount > 1
             ? `产出 ×${r.outputCount}`
+            : r.outputItem && isClothingItem(r.outputItem, itemDefs[r.outputItem])
+            ? '御寒装束'
             : '制作装备';
 
           const fireBadge = r.requiresNearbyFire
             ? `<span class="mw-recipe-fire ${fireReady ? 'ready' : 'needed'}">${ICONS.fire_nearby}${fireReady ? '营火就绪' : '需点燃营火'}</span>`
             : '';
 
+          const alreadyOwned =
+            !r.createsStructure &&
+            r.outputItem &&
+            (itemsRecord[r.outputItem] || 0) > 0 &&
+            r.outputItem !== 'arrow' &&
+            r.outputItem !== 'boiled_water' &&
+            r.outputItem !== 'cooked_meat' &&
+            r.outputItem !== 'cooked_fish' &&
+            r.outputItem !== 'herb';
+
           const actionLabel =
             r.category === 'cooking'
               ? '烹饪'
               : r.createsStructure
               ? '开始建造'
+              : alreadyOwned && check.ok
+              ? '再制'
               : '制作';
 
           return `
-            <article class="mw-recipe-card ${check.ok ? 'craftable' : 'locked'}">
+            <article class="mw-recipe-card ${check.ok ? 'craftable' : 'locked'} ${alreadyOwned ? 'owned' : ''}">
               <div class="mw-recipe-head">
                 <div class="mw-recipe-icon">${iconForRecipe(r.id)}</div>
                 <div class="mw-recipe-title-wrap">
                   <div class="mw-recipe-title-line">
                     <h4>${escapeHtml(r.name)}</h4>
                     <span class="mw-recipe-cat">${catInfo.zh} · ${outputTag}</span>
+                    ${alreadyOwned ? `<span class="mw-recipe-owned">${ICONS.check}已备</span>` : ''}
                     ${fireBadge}
                   </div>
                   <p class="mw-recipe-desc">${escapeHtml(r.description)}</p>
@@ -1864,19 +2323,28 @@ export class UIManager {
   }
 
   // =========================================================================
-  // FIELD MAP & DISCOVERY JOURNAL MODAL
+  // FIELD MAP & DISCOVERY JOURNAL MODAL (ALL 5 LANDMARKS CLEANLY ACCESSIBLE!)
   // =========================================================================
 
-  private updateMapModal(snapshot: GameSnapshot, nowMs: number, screenChanged: boolean): void {
+  private updateMapModal(snapshot: ExtendedSnapshot, nowMs: number, screenChanged: boolean): void {
     const landmarks = snapshot.landmarks || [];
     const discovered = landmarks.filter((l) => l.discovered).length;
     this.setText(this.els.mapProgressBadge, `已勘察地标 ${discovered} / ${landmarks.length}`);
 
-    // Render topographic map canvas cleanly (live pulsing glow throttled to ~15fps)
+    // Crisp 5-landmark expedition progress pips
+    const dotsHtml = landmarks
+      .map((l) => `<span class="mw-prog-dot ${l.discovered ? 'done' : ''}" title="${escapeHtml(l.name)}"></span>`)
+      .join('');
+    if (this.els.journalProgressDots.dataset.html !== dotsHtml) {
+      this.els.journalProgressDots.dataset.html = dotsHtml;
+      this.els.journalProgressDots.innerHTML = dotsHtml;
+    }
+
+    // Render alpine parchment topographic map canvas cleanly (live pulsing glow throttled to ~15fps)
     if (screenChanged || nowMs - this.lastFieldMapDrawMs >= 66) {
       this.lastFieldMapDrawMs = nowMs;
       const mapCanvas = this.els.fieldMapCanvas as HTMLCanvasElement;
-      const size = Math.min(Math.max(300, mapCanvas.clientWidth || 420), 560);
+      const size = Math.min(Math.max(320, mapCanvas.clientWidth || 430), 560);
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const targetPx = Math.round(size * dpr);
       if (mapCanvas.width !== targetPx || mapCanvas.height !== targetPx) {
@@ -1906,6 +2374,7 @@ export class UIManager {
       this.els.mapTelemetry.innerHTML = telemHtml;
     }
 
+    const structureCount = (this.structuresProvider ? this.structuresProvider().length : snapshot.craftedStructuresCount) || 0;
     const statsHtml = `
       <div class="mw-stat-tile">
         <span class="mw-stat-label">存活天数</span>
@@ -1917,7 +2386,7 @@ export class UIManager {
       </div>
       <div class="mw-stat-tile">
         <span class="mw-stat-label">搭建建筑</span>
-        <strong>${snapshot.craftedStructuresCount}</strong>
+        <strong>${structureCount}</strong>
       </div>
       <div class="mw-stat-tile">
         <span class="mw-stat-label">山谷时刻</span>
@@ -1929,8 +2398,13 @@ export class UIManager {
       this.els.mapStatsRow.innerHTML = statsHtml;
     }
 
-    // Landmark Journal Cards
-    const lmSig = landmarks.map((l) => `${l.id}:${l.discovered}`).join('|');
+    // Landmark Journal Cards (distances included in sig so they update smoothly)
+    const lmSig = landmarks
+      .map((l) => {
+        const d = Math.round(Math.hypot(l.position.x - px, l.position.z - pz));
+        return `${l.id}:${l.discovered}:${d}`;
+      })
+      .join('|');
     if (screenChanged || lmSig !== this.lastMapJournalSig) {
       this.lastMapJournalSig = lmSig;
       this.els.landmarksList.innerHTML = landmarks.map((lm) => this.renderLandmarkCard(lm, snapshot)).join('');
@@ -1943,18 +2417,23 @@ export class UIManager {
       lm.position.z - snapshot.player.position.z
     );
     if (lm.discovered) {
+      const summitExtra =
+        lm.id === 'frostspire_summit'
+          ? `<div class="mw-lm-summit-tag">${ICONS.campfire}<span>峰顶烽火台已就绪 · 可在此点燃照亮整座山谷</span></div>`
+          : '';
       return `
         <article class="mw-landmark-card discovered">
           <div class="mw-lm-header">
-            <div class="mw-lm-crest discovered">${ICONS.sparkles}</div>
+            <div class="mw-lm-crest discovered">${ICONS.check}</div>
             <div class="mw-lm-titles">
               <div class="mw-lm-name">${escapeHtml(lm.name)}</div>
               <div class="mw-lm-en">${escapeHtml(lm.englishName)}</div>
             </div>
-            <span class="mw-lm-badge discovered">已勘察 · ${formatDistance(dist)}</span>
+            <span class="mw-lm-badge discovered">${ICONS.check}<span>已勘察 · ${formatDistance(dist)}</span></span>
           </div>
           <p class="mw-lm-desc">${escapeHtml(lm.description)}</p>
           <blockquote class="mw-lm-lore">“${escapeHtml(lm.storyNote)}”</blockquote>
+          ${summitExtra}
         </article>
       `;
     }
@@ -1984,11 +2463,9 @@ export class UIManager {
   private updatePaused(snapshot: GameSnapshot, screenChanged: boolean): void {
     const { atmosphere, settings } = snapshot;
 
-    // Weather active button
     const wBtns = this.els.pauseWeatherBtns.querySelectorAll<HTMLButtonElement>('[data-weather]');
     wBtns.forEach((b) => this.toggleClass(b, 'active', b.dataset.weather === atmosphere.weather));
 
-    // Time preset active button
     const tBtns = this.els.pauseTimePresets.querySelectorAll<HTMLButtonElement>('[data-time-preset]');
     tBtns.forEach((b) => {
       const key = b.dataset.timePreset as keyof typeof TIME_PRESET_HOURS | undefined;
@@ -1996,11 +2473,9 @@ export class UIManager {
       this.toggleClass(b, 'active', Math.abs(atmosphere.timeOfDay - h) < 1.1);
     });
 
-    // Quality active button
     const qBtns = this.els.pauseQualityBtns.querySelectorAll<HTMLButtonElement>('[data-quality]');
     qBtns.forEach((b) => this.toggleClass(b, 'active', b.dataset.quality === settings.quality));
 
-    // Toggles active state
     for (const key of [
       'shadowsEnabled',
       'godRaysEnabled',
@@ -2011,8 +2486,8 @@ export class UIManager {
     ] as const) {
       this.toggleClass(this.els[`tog_${key}`], 'on', settings[key]);
     }
+    this.toggleClass(this.els.tog_immersiveHud, 'on', this.immersiveHud);
 
-    // Sync sliders cleanly WITHOUT fighting user drag!
     this.syncRange(this.els.sliderPauseTime, atmosphere.timeOfDay, screenChanged);
     this.setText(this.els.valPauseTime, formatTimeOfDay(atmosphere.timeOfDay));
 
@@ -2126,7 +2601,6 @@ export class UIManager {
 }
 
 function yawToBearingFromDelta(dx: number, dz: number): number {
-  // North is -Z (0 deg), East is +X (90 deg), South is +Z (180 deg), West is -X (270 deg)
   const rad = Math.atan2(dx, -dz);
   return ((rad * 180) / Math.PI + 360) % 360;
 }

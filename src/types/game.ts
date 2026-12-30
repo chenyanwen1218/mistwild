@@ -22,7 +22,11 @@ export type ItemId =
   | 'arrow'
   | 'torch'
   | 'canteen'
-  | 'boiled_water';
+  | 'boiled_water'
+  | 'deer_hide'
+  | 'deer_cloak'
+  | 'alpine_poncho'
+  | 'fur_wrap';
 
 export type RecipeId =
   | 'axe'
@@ -35,7 +39,10 @@ export type RecipeId =
   | 'boiled_water'
   | 'cook_meat'
   | 'cook_fish'
-  | 'herb_poultice';
+  | 'herb_poultice'
+  | 'deer_cloak'
+  | 'alpine_poncho'
+  | 'fur_wrap';
 
 export type ActionSoundId =
   | 'chop_wood'
@@ -114,6 +121,7 @@ export interface GameSettings {
   cameraBob: boolean;
   timeSpeed: number; // multiplier, 1 = ~15 min full day
   showFps: boolean;
+  dynamicWeather: boolean;
 }
 
 export interface LandmarkInfo {
@@ -306,6 +314,13 @@ export interface GameSnapshot {
   loadingProgress: number; // 0..1
   loadingStatus: string;
   pointerLocked: boolean;
+  hasInteracted?: boolean;
+  hudHidden?: boolean;
+  damageFlash?: number;
+  canteenCharges?: number;
+  warmthGear?: string[];
+  clothing?: Record<string, boolean>;
+  colorGrade?: number;
   vitals: SurvivalVitals;
   inventory: InventoryState;
   player: PlayerTransform;
@@ -415,8 +430,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   fov: 68,
   mouseSensitivity: 1.0,
   masterVolume: 0.85,
-  ambientVolume: 0.75,
-  sfxVolume: 0.85,
+  ambientVolume: 0.78,
+  sfxVolume: 0.88,
   shadowsEnabled: true,
   godRaysEnabled: true,
   ssaoEnabled: true,
@@ -424,6 +439,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   cameraBob: true,
   timeSpeed: 1.0,
   showFps: false,
+  dynamicWeather: true,
 };
 
 export const TIME_PRESET_HOURS: Record<TimeOfDayPreset, number> = {
@@ -445,17 +461,20 @@ export interface MovementInput {
 
 export interface PlayerActionInput {
   interactPressed: boolean;
+  toggleFirePressed?: boolean;
   primaryPressed: boolean;
   primaryHeld: boolean;
   bowDrawHeld: boolean;
   bowRelease: boolean;
   placePressed: boolean;
+  rotatePressed?: boolean;
   cancelPressed: boolean;
 }
 
 export interface IUICallbacks {
   onStartGame: () => void;
   onResumeGame: () => void;
+  onReturnToTitle?: () => void;
   onOpenCrafting: () => void;
   onCloseCrafting: () => void;
   onToggleMap: () => void;
@@ -467,6 +486,7 @@ export interface IUICallbacks {
   onSetTimeOfDay: (hours: number) => void;
   onApplySettings: (settings: Partial<GameSettings>) => void;
   onUpdatePhotoMode: (patch: Partial<PhotoModeState>) => void;
+  onSetColorGrade?: (grade: number) => void;
   onCapturePhoto: () => void;
   onClosePhotoMode: () => void;
   onResetGame: () => void;

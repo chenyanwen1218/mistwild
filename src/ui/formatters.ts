@@ -1,7 +1,8 @@
 import type {
   AtmosphereState,
-  ItemId,
+  GameSnapshot,
   ItemDefinition,
+  ItemId,
   QualityPreset,
   RecipeDefinition,
   SurvivalVitals,
@@ -59,6 +60,45 @@ export const RECIPE_CATEGORY_LABELS: Record<
   cooking: { zh: '烹饪', en: 'COOKING' },
 };
 
+export const EXTRA_ITEM_NAMES: Record<string, string> = {
+  wood: '云杉木材',
+  stick: '干燥枯枝',
+  stone: '河滩砾石',
+  flint: '黑燧石',
+  berry: '高山越橘',
+  mushroom: '松茸菌菇',
+  herb: '雾岭草药',
+  raw_meat: '生鹿肉',
+  cooked_meat: '炙烤兽肉',
+  raw_fish: '鲜湖鱼',
+  cooked_fish: '炙烤湖鱼',
+  axe: '石斧',
+  bow: '反曲猎弓',
+  arrow: '燧石箭矢',
+  torch: '松脂火把',
+  canteen: '旅行水壶',
+  boiled_water: '煮沸净水',
+  deer_hide: '柔韧鹿皮',
+  deer_cloak: '鹿皮披肩',
+  alpine_poncho: '防雨斗篷',
+  fur_wrap: '皮草护腕',
+  warm_cloak: '保暖斗篷',
+  wool_cloak: '羊毛斗篷',
+  rain_poncho: '油布雨披',
+};
+
+export const CLOTHING_ITEM_META: Record<
+  string,
+  { name: string; short: string; warmthBonus: number; rainProof?: boolean }
+> = {
+  deer_cloak: { name: '鹿皮披肩', short: '鹿皮披肩', warmthBonus: 14, rainProof: false },
+  warm_cloak: { name: '保暖斗篷', short: '保暖斗篷', warmthBonus: 14, rainProof: false },
+  wool_cloak: { name: '羊毛斗篷', short: '羊毛斗篷', warmthBonus: 12, rainProof: false },
+  alpine_poncho: { name: '防雨斗篷', short: '防雨斗篷', warmthBonus: 8, rainProof: true },
+  rain_poncho: { name: '油布雨披', short: '油布雨披', warmthBonus: 6, rainProof: true },
+  fur_wrap: { name: '皮草护腕', short: '皮草护腕', warmthBonus: 7, rainProof: false },
+};
+
 export function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
@@ -90,7 +130,7 @@ export function formatWeatherTimePoetry(atmo: AtmosphereState): string {
   if (h >= 7.8 && h < 11.2) return '晴朗清晨';
   if (h >= 11.2 && h < 15.8) return '晴朗正午';
   if (h >= 15.8 && h < 18.6) return '金色黄昏';
-  if (h >= 18.6 && h < 19.9) return '暮色四合';
+  if (h >= 18.6 && h < 20.0) return '暮色四合';
   return '静谧星夜';
 }
 
@@ -146,19 +186,221 @@ export function formatDistance(meters: number): string {
   return `${Math.round(meters)}m`;
 }
 
+export interface CanteenReadout {
+  owned: boolean;
+  charges: number | null;
+  maxCharges: number;
+  boiledCount: number;
+  label: string;
+  shortLabel: string;
+  isEmpty: boolean;
+}
+
+export function extractCanteenReadout(snapshot: GameSnapshot): CanteenReadout {
+  const inv = snapshot.inventory as GameSnapshot['inventory'] & {
+    canteenCharges?: number;
+    maxCanteenCharges?: number;
+  };
+  const snapExt = snapshot as GameSnapshot & {
+    canteenCharges?: number;
+    maxCanteenCharges?: number;
+  };
+  const vitalsExt = snapshot.vitals as SurvivalVitals & {
+    canteenCharges?: number;
+    maxCanteenCharges?: number;
+  };
+
+  const owned = (inv?.items?.canteen || 0) > 0;
+  const boiledCount = inv?.items?.boiled_water || 0;
+  const rawCharges =
+    typeof snapExt.canteenCharges === 'number'
+      ? snapExt.canteenCharges
+      : typeof inv?.canteenCharges === 'number'
+      ? inv.canteenCharges
+      : typeof vitalsExt?.canteenCharges === 'number'
+      ? vitalsExt.canteenCharges
+      : null;
+  const maxCharges = Math.max(
+    1,
+    Math.round(snapExt.maxCanteenCharges ?? inv?.maxCanteenCharges ?? vitalsExt?.maxCanteenCharges ?? 3)
+  );
+
+  const charges = owned && rawCharges !== null ? clamp(Math.round(rawCharges), 0, maxCharges) : null;
+
+  if (!owned) {
+    return {
+      owned: false,
+      charges: null,
+      maxCharges,
+      boiledCount,
+      label: boiledCount > 0 ? `未制水壶 · 净水×${boiledCount}` : '未制作水壶',
+      shortLabel: boiledCount > 0 ? `净水×${boiledCount}` : '未制作',
+      isEmpty: boiledCount === 0,
+    };
+  }
+
+  if (charges !== null) {
+    const isEmpty = charges <= 0 && boiledCount <= 0;
+    const shortLabel =
+      boiledCount > 0 ? `水量 ${charges}/${maxCharges} · 净水×${boiledCount}` : `水量 ${charges}/${maxCharges}`;
+    return {
+      owned: true,
+      charges,
+      maxCharges,
+      boiledCount,
+      label:
+        charges > 0
+          ? boiledCount > 0
+            ? `水量 ${charges}/${maxCharges} · 净水×${boiledCount}`
+            : `储水 ${charges}/${maxCharges} 份`
+          : boiledCount > 0
+          ? `壶已空 · 净水×${boiledCount}`
+          : '水壶已空 · 需至湖畔装水',
+      shortLabel,
+      isEmpty: charges <= 0,
+    };
+  }
+
+  return {
+    owned: true,
+    charges: null,
+    maxCharges,
+    boiledCount,
+    label: boiledCount > 0 ? `水壶就绪 · 净水×${boiledCount}` : '水壶就绪 · 可湖畔饮水',
+    shortLabel: boiledCount > 0 ? `净水×${boiledCount}` : '已备水',
+    isEmpty: false,
+  };
+}
+
+export interface WarmthGearBadge {
+  id: string;
+  name: string;
+  warmthBonus: number;
+  rainProof: boolean;
+}
+
+export interface ClothingReadout {
+  items: WarmthGearBadge[];
+  totalWarmthBonus: number;
+  rainProtection: boolean;
+  summaryText: string;
+}
+
+export function isClothingItem(id: string, def?: ItemDefinition): boolean {
+  if (CLOTHING_ITEM_META[id]) return true;
+  const equipVal = def ? (def as { equippable?: string }).equippable : undefined;
+  if (equipVal === 'clothing') return true;
+  if (id.includes('cloak') || id.includes('poncho') || id.includes('wrap') || id.includes('coat')) {
+    return true;
+  }
+  return false;
+}
+
+export function extractClothingReadout(snapshot: GameSnapshot): ClothingReadout {
+  const snapExt = snapshot as GameSnapshot & {
+    clothing?: string[] | Record<string, boolean> | { cloak?: boolean; poncho?: boolean; gloves?: boolean; warmthBonus?: number; rainProtection?: boolean };
+    equippedClothing?: string[] | Record<string, boolean>;
+    warmthGear?: string[];
+    clothingWarmthBonus?: number;
+    rainProtection?: boolean;
+  };
+  const vitalsExt = snapshot.vitals as SurvivalVitals & {
+    clothingWarmthBonus?: number;
+    warmthBonus?: number;
+    rainProtection?: boolean;
+    equippedClothing?: string[];
+  };
+
+  const ownedIds = new Set<string>();
+
+  // 1. Inspect inventory items for crafted/owned warmth gear
+  const itemsMap = snapshot.inventory?.items as Record<string, number> | undefined;
+  if (itemsMap) {
+    for (const [id, count] of Object.entries(itemsMap)) {
+      if (count > 0 && (CLOTHING_ITEM_META[id] || isClothingItem(id))) {
+        ownedIds.add(id);
+      }
+    }
+  }
+
+  // 2. Inspect explicit snapshot clothing arrays / maps if supplied by SurvivalSystem
+  const collectList = (src: unknown) => {
+    if (!src) return;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        if (typeof item === 'string' && item) ownedIds.add(item);
+      }
+    } else if (typeof src === 'object') {
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+        if (v === true) ownedIds.add(k);
+      }
+    }
+  };
+  collectList(snapExt.clothing);
+  collectList(snapExt.equippedClothing);
+  collectList(snapExt.warmthGear);
+  collectList(vitalsExt.equippedClothing);
+
+  const badges: WarmthGearBadge[] = [];
+  let totalWarmthBonus = 0;
+  let rainProtection = Boolean(snapExt.rainProtection || vitalsExt.rainProtection);
+
+  for (const id of ownedIds) {
+    const meta = CLOTHING_ITEM_META[id];
+    const def = snapshot.itemDefs?.[id as ItemId];
+    const name = meta?.name || def?.name || EXTRA_ITEM_NAMES[id] || id;
+    const warmthBonus = meta?.warmthBonus ?? (id.includes('cloak') ? 14 : id.includes('poncho') ? 8 : 6);
+    const isRain = Boolean(meta?.rainProof || id.includes('poncho'));
+    if (isRain) rainProtection = true;
+    totalWarmthBonus += warmthBonus;
+    badges.push({ id, name, warmthBonus, rainProof: isRain });
+  }
+
+  const explicitBonus = snapExt.clothingWarmthBonus ?? vitalsExt.clothingWarmthBonus ?? vitalsExt.warmthBonus;
+  if (typeof explicitBonus === 'number' && explicitBonus > totalWarmthBonus) {
+    totalWarmthBonus = Math.round(explicitBonus);
+  }
+
+  if (typeof snapExt.clothing === 'object' && snapExt.clothing && !Array.isArray(snapExt.clothing)) {
+    const cObj = snapExt.clothing as { warmthBonus?: number; rainProtection?: boolean };
+    if (typeof cObj.warmthBonus === 'number' && cObj.warmthBonus > totalWarmthBonus) {
+      totalWarmthBonus = Math.round(cObj.warmthBonus);
+    }
+    if (cObj.rainProtection) rainProtection = true;
+  }
+
+  const summaryText =
+    badges.length > 0
+      ? badges.map((b) => b.name).join(' · ')
+      : '单层秋装 · 可缝制御寒衣物';
+
+  return {
+    items: badges,
+    totalWarmthBonus,
+    rainProtection,
+    summaryText,
+  };
+}
+
 export interface StatusChip {
   id: string;
   label: string;
   tone: 'warm' | 'frost' | 'warn' | 'info';
 }
 
-export function getVitalStatusChips(vitals: SurvivalVitals): StatusChip[] {
+export function getVitalStatusChips(
+  vitals: SurvivalVitals,
+  extra?: {
+    clothing?: ClothingReadout;
+    canteen?: CanteenReadout;
+  }
+): StatusChip[] {
   const chips: StatusChip[] = [];
   if (vitals.isUnderwater) {
     chips.push({ id: 'underwater', label: '水下屏息', tone: 'frost' });
   }
   if (vitals.isWarmingByFire) {
-    chips.push({ id: 'fire', label: '篝火取暖', tone: 'warm' });
+    chips.push({ id: 'fire', label: vitals.isWet ? '篝火烘干回暖' : '篝火取暖', tone: 'warm' });
   }
   if (vitals.isSheltered) {
     chips.push({ id: 'shelter', label: '避风庇护', tone: 'warm' });
@@ -167,12 +409,37 @@ export function getVitalStatusChips(vitals: SurvivalVitals): StatusChip[] {
     chips.push({ id: 'freeze', label: '失温危险', tone: 'frost' });
   }
   if (vitals.isWet) {
-    chips.push({ id: 'wet', label: '衣物潮湿', tone: 'frost' });
+    const rainProof = Boolean(extra?.clothing?.rainProtection);
+    chips.push({
+      id: 'wet',
+      label: rainProof ? '雨披隔湿' : '衣物潮湿',
+      tone: rainProof ? 'info' : 'frost',
+    });
   }
   if (vitals.exhausted) {
     chips.push({ id: 'exhausted', label: '体力透支', tone: 'warn' });
   }
-  if (vitals.perceivedTempC < 4 && !vitals.isWarmingByFire) {
+  if (extra?.canteen?.owned && extra.canteen.charges !== null) {
+    if (extra.canteen.charges <= 0 && extra.canteen.boiledCount <= 0) {
+      chips.push({ id: 'canteen_empty', label: '水壶空 · 湖畔补水', tone: 'warn' });
+    } else {
+      chips.push({
+        id: 'canteen_water',
+        label: `水量 ${extra.canteen.charges}/${extra.canteen.maxCharges}`,
+        tone: 'info',
+      });
+    }
+  }
+  if (extra?.clothing && extra.clothing.items.length > 0) {
+    for (const gear of extra.clothing.items) {
+      chips.push({
+        id: `gear_${gear.id}`,
+        label: gear.name,
+        tone: gear.rainProof ? 'info' : 'warm',
+      });
+    }
+  }
+  if (vitals.perceivedTempC < 3.5 && !vitals.isWarmingByFire) {
     chips.push({ id: 'perceived', label: `体感 ${formatTemperature(vitals.perceivedTempC)}`, tone: 'frost' });
   }
   return chips;
@@ -195,6 +462,10 @@ export function describeEdibleAction(id: ItemId, def: ItemDefinition): { verb: s
     verb,
     effect: parts.join(' · ') || '恢复状态',
   };
+}
+
+export function formatItemName(id: string, def?: ItemDefinition): string {
+  return def?.name || EXTRA_ITEM_NAMES[id] || id;
 }
 
 export function escapeHtml(str: string): string {
