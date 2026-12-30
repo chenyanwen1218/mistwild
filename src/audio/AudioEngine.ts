@@ -1,5 +1,6 @@
 import type {
   ActionSoundId,
+  AtmosphereState,
   AudioFrameState,
   GameSettings,
   SurfaceType,
@@ -8,7 +9,7 @@ import type {
 import { WORLD_CONFIG } from '../types/game';
 
 export interface IAudioEngine {
-  init(): Promise<void>;
+  init(terrain?: unknown): Promise<void>;
   resume(): Promise<void>;
   suspend(): void;
   setVolumes(masterOrSettings: number | GameSettings, ambient?: number, sfx?: number): void;
@@ -24,6 +25,7 @@ export interface IAudioEngine {
   ): void;
   playThunder(intensity?: number): void;
   playSpatialThunder(dirX: number, dirZ: number, distance?: number, intensity?: number): void;
+  notifyLightningFlash(dirX: number, dirZ: number, distance: number): void;
   notifyLightningStrike(dirX: number, dirZ: number, distance?: number): void;
   playArrowHit(kind: 'wood' | 'flesh' | 'water', pos?: Vec3, volume?: number): void;
   playTreeCreak(pos: Vec3, intensity?: number): void;
@@ -31,6 +33,9 @@ export interface IAudioEngine {
   playSummitBeaconChord(): void;
   setSheltered(sheltered: boolean): void;
   setSummitBeaconLit(lit: boolean): void;
+  setSummitBeaconPos?(pos: Vec3): void;
+  setCreekSampler?(sampler: (x: number, z: number) => { x: number; y: number; z: number; dist: number; rapid: number }): void;
+  resetSessionState?(): void;
   dispose(): void;
 }
 
@@ -70,6 +75,15 @@ interface OneShotOutput {
   remaining: number;
 }
 
+interface CreekVoice {
+  panner: PannerNode;
+  gain: GainNode;
+  rushFilter: BiquadFilterNode;
+  sparkleFilter: BiquadFilterNode;
+  burblePhase: number;
+  offsetT: number;
+}
+
 // Exact mountain creek control points matching TerrainSystem CREEK_CONTROL_POINTS
 const CREEK_SPLINE: ReadonlyArray<{ x: number; z: number; y: number }> = [
   { x: -28, z: -118, y: 13.4 },
@@ -87,7 +101,7 @@ const LAKE_RZ = 33.0;
 const LAKE_CX = WORLD_CONFIG.LAKE_CENTER.x;
 const LAKE_CZ = WORLD_CONFIG.LAKE_CENTER.z;
 
-const SUMMIT_BEACON_POS: Vec3 = { x: -64, y: 34.0, z: -78 };
+const SUMMIT_BEACON_DEFAULT_POS: Vec3 = { x: -64, y: 34.0, z: -78 };
 
 // Warm Alpine D Major / B Minor Pentatonic Palette (Hz)
 const SCALE_D_MAJ = [146.83, 220.0, 246.94, 293.66, 329.63, 369.99, 440.0, 493.88, 587.33, 659.25, 739.99, 880.0];
@@ -95,8 +109,10 @@ const CHORD_DAWN = [196.0, 246.94, 293.66, 369.99, 440.0]; // Gmaj7/D sunrise wa
 const CHORD_DAWN_2 = [146.83, 220.0, 293.66, 329.63, 440.0]; // Dadd9 sunlight
 const CHORD_CAMPFIRE = [146.83, 220.0, 293.66, 369.99, 440.0]; // Cozy Dmaj9
 const CHORD_CAMPFIRE_NIGHT = [123.47, 185.0, 220.0, 293.66, 329.63]; // Starry Bm7/D
-const CHORD_SUMMIT_SWELL_1 = [73.42, 146.83, 220.0, 293.66, 369.99, 440.0, 587.33]; // Epic Dmaj9 alpine roar
-const CHORD_SUMMIT_SWELL_2 = [110.0, 164.81, 220.0, 329.63, 440.0, 554.37, 659.25]; // Radiant Aadd9 summit bloom
+const CHORD_SUMMIT_DMAJ9 = [73.42, 146.83, 220.0, 293.66, 329.63, 369.99, 440.0, 587.33]; // Epic Dmaj9 alpine roar
+const CHORD_SUMMIT_GMAJ9 = [98.0, 146.83, 196.0, 246.94, 293.66, 369.99, 440.0, 587.33]; // Soaring Gmaj9/D summit vista
+const CHORD_SUMMIT_AADD9 = [110.0, 164.81, 220.0, 277.18, 329.63, 440.0, 493.88, 659.25]; // Radiant Aadd9 apex
+const CHORD_SUMMIT_FINALE = [73.42, 110.0, 146.83, 220.0, 293.66, 369.99, 440.0, 587.33, 739.99]; // Glorious 12s Dmaj9 resolution
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -141,14 +157,22 @@ export class AudioEngine implements IAudioEngine {
   private canopyGain: GainNode | null = null;
   private canopyFilter: BiquadFilterNode | null = null;
   private shelterWarmthFilter: BiquadFilterNode | null = null;
+  private wildlifeOcclusionFilter: BiquadFilterNode | null = null;
+  private snowWindGain: GainNode | null = null;
+  private snowWindFilter: BiquadFilterNode | null = null;
 
   // 4 Shore-positioned HRTF Lake Wave PannerNodes
   private shoreWaveVoices: LakeShoreVoice[] = [];
 
+  // 3 Rich Stereo HRTF Mountain Creek Voices along the winding creek spline
+  private creekVoices: CreekVoice[] = [];
   private creekPanner: PannerNode | null = null;
   private creekGain: GainNode | null = null;
   private creekFilter1: BiquadFilterNode | null = null;
   private creekFilter2: BiquadFilterNode | null = null;
+  private creekSampler:
+    | ((x: number, z: number) => { x: number; y: number; z: number; dist: number; rapid: number })
+    | null = null;
 
   // Multi-layered rain & shelter roof acoustics
   private rainOpenGain: GainNode | null = null;
@@ -168,12 +192,16 @@ export class AudioEngine implements IAudioEngine {
   private campfireVoices: CampfireVoice[] = [];
   private readonly MAX_CAMPFIRE_VOICES = 4;
 
-  // Schedulers for wildlife, directional thunder, physiological body audio & adaptive score
+  // Schedulers for wildlife, synchronized directional thunder, physiological body audio & adaptive score
   private birdTimer = 2.5;
   private cricketTimer = 1.6;
   private owlTimer = 16.0;
   private thunderTimer = 4.2;
   private wasLightningFlashing = false;
+  private lastLightningTriggerSimTime = -10;
+  private lastLightningEventTimestamp = -1;
+  private syncedLightningActiveTimer = 0;
+  private lastLightningSchedule: { dirX: number; dirZ: number; distance: number; delaySec: number } | null = null;
   private heartbeatTimer = 0;
   private breathPhase = 0;
   private breathTimer = 0;
@@ -187,8 +215,13 @@ export class AudioEngine implements IAudioEngine {
   private dawnSessionPlayed = false;
   private wasNightCampfire = false;
   private summitBeaconScorePlayed = false;
+  private lastSummitChordPlaySimTime = -10;
   private summitBeaconAuraTimer = 6.0;
   private summitBeaconFlag = false;
+  private summitBeaconPos: Vec3 = { ...SUMMIT_BEACON_DEFAULT_POS };
+  private discoveryChordPlayCount = 0;
+  private summitSymphonyPlayCount = 0;
+  private boundTerrain: unknown = null;
 
   // Cached listener pose & acoustic environment state
   private listenerPos: Vec3 = { x: 0, y: 5, z: 0 };
@@ -196,7 +229,8 @@ export class AudioEngine implements IAudioEngine {
   private cachedSheltered = false;
   private cachedWetness = 0;
 
-  public async init(): Promise<void> {
+  public async init(terrain?: unknown): Promise<void> {
+    if (terrain) this.boundTerrain = terrain;
     if (this.disposed) return;
     if (this.initialized) {
       await this.resume();
@@ -270,9 +304,52 @@ export class AudioEngine implements IAudioEngine {
   public setSummitBeaconLit(lit: boolean): void {
     const newlyLit = lit && !this.summitBeaconFlag;
     this.summitBeaconFlag = lit;
-    if (newlyLit && this.initialized && this.ctx?.state === 'running') {
+    if (!lit) {
+      this.summitBeaconScorePlayed = false;
+      return;
+    }
+    if (newlyLit && this.initialized && this.ctx && this.ctx.state !== 'closed') {
       this.playSummitBeaconChord();
     }
+  }
+
+  public setSummitBeaconPos(pos: Vec3): void {
+    this.summitBeaconPos = { x: pos.x, y: pos.y, z: pos.z };
+  }
+
+  public setCreekSampler(
+    sampler: (x: number, z: number) => { x: number; y: number; z: number; dist: number; rapid: number }
+  ): void {
+    this.creekSampler = sampler;
+  }
+
+  public resetSessionState(): void {
+    this.dawnSessionPlayed = false;
+    this.wasNightCampfire = false;
+    this.summitBeaconScorePlayed = false;
+    this.lastSummitChordPlaySimTime = -10;
+    this.summitBeaconFlag = false;
+    this.lastLightningTriggerSimTime = -10;
+    this.lastLightningEventTimestamp = -1;
+    this.syncedLightningActiveTimer = 0;
+    this.thunderTimer = 4.2;
+    this.wasLightningFlashing = false;
+  }
+
+  public getAudioDiagnostics(): {
+    initialized: boolean;
+    ctxState: string;
+    discoveryChordPlayCount: number;
+    summitSymphonyPlayCount: number;
+    lastLightningSchedule: { dirX: number; dirZ: number; distance: number; delaySec: number } | null;
+  } {
+    return {
+      initialized: this.initialized,
+      ctxState: this.ctx?.state ?? 'none',
+      discoveryChordPlayCount: this.discoveryChordPlayCount,
+      summitSymphonyPlayCount: this.summitSymphonyPlayCount,
+      lastLightningSchedule: this.lastLightningSchedule ? { ...this.lastLightningSchedule } : null,
+    };
   }
 
   public update(dt: number, frame: AudioFrameState): void {
@@ -281,6 +358,7 @@ export class AudioEngine implements IAudioEngine {
 
     const clampedDt = clamp(dt, 0.001, 0.1);
     this.simTime += clampedDt;
+    this.syncedLightningActiveTimer = Math.max(0, this.syncedLightningActiveTimer - clampedDt);
     const now = this.ctx.currentTime;
 
     this.listenerPos.x = frame.playerPos.x;
@@ -293,9 +371,17 @@ export class AudioEngine implements IAudioEngine {
     this.cachedWetness = frame.atmosphere.wetness || 0;
     this.updateListenerPose(frame.playerPos, frame.forward, now);
 
-    const atmo = frame.atmosphere;
+    const atmo = frame.atmosphere as AtmosphereState & {
+      snowIntensity?: number;
+      summitBeaconLit?: boolean;
+    };
     const underwater = frame.underwater || atmo.isUnderwater;
     const sheltered = frame.isSheltered || this.cachedSheltered;
+
+    // Sync optional summitBeaconLit flag on atmosphere frame if supplied!
+    if (atmo.summitBeaconLit && !this.summitBeaconFlag) {
+      this.setSummitBeaconLit(true);
+    }
 
     // 1. Underwater Low-Pass Submersion Filter
     if (this.submersionFilter && this.underwaterDroneGain) {
@@ -309,18 +395,32 @@ export class AudioEngine implements IAudioEngine {
     // 2. Dynamic Acoustic Reverb Switching (Wooden Shelter vs Alpine Canyon vs Frostspire Cliff Echo!)
     this.updateAcousticReverbSpace(sheltered, underwater, frame.playerPos.y, now);
 
-    // 3. Dynamic Alpine Wind & Conifer Canopy (plus Frostspire ridge wind whistle above y=20m!)
+    // 2b. Shelter Exterior Wildlife & World Acoustic Occlusion Filter (cozy muffled timber shelter!)
+    if (this.wildlifeOcclusionFilter) {
+      this.wildlifeOcclusionFilter.frequency.setTargetAtTime(
+        underwater ? 380 : sheltered ? 1650 : 19500,
+        now,
+        0.22
+      );
+    }
+
+    // 3. Dynamic Alpine Wind, Conifer Canopy & High-Altitude Snow Flurry Whistle
     this.windGustPhase += clampedDt * (0.42 + atmo.windSpeed * 0.65);
     const gust =
       0.68 +
       0.22 * Math.sin(this.windGustPhase * 0.73) +
       0.1 * Math.sin(this.windGustPhase * 1.93 + 1.1);
-    const altitudeWindBoost = clamp((frame.playerPos.y - 14) / 20, 0, 1.0) * 0.42;
-    const windAmt = clamp(atmo.windSpeed * gust + altitudeWindBoost * (0.7 + 0.3 * Math.sin(this.windGustPhase * 1.4)), 0.05, 1.4);
+    const isSnowWeather = atmo.weather === 'snow' || (atmo.snowIntensity ?? 0) > 0.1;
+    const altitudeWindBoost = clamp((frame.playerPos.y - 14) / 20, 0, 1.0) * (isSnowWeather ? 0.68 : 0.42);
+    const windAmt = clamp(
+      atmo.windSpeed * gust + altitudeWindBoost * (0.7 + 0.3 * Math.sin(this.windGustPhase * 1.4)),
+      0.05,
+      1.5
+    );
     const shelterMuffle = sheltered ? 0.28 : 1.0;
 
     if (this.windLowGain && this.windLowFilter) {
-      const lowTarget = (0.045 + windAmt * 0.27) * (sheltered ? 0.44 : 1.0);
+      const lowTarget = (0.045 + windAmt * (isSnowWeather ? 0.34 : 0.27)) * (sheltered ? 0.44 : 1.0);
       this.windLowGain.gain.setTargetAtTime(lowTarget, now, 0.22);
       this.windLowFilter.frequency.setTargetAtTime(
         sheltered ? 115 + windAmt * 85 : 130 + windAmt * 380,
@@ -331,26 +431,35 @@ export class AudioEngine implements IAudioEngine {
     if (this.canopyGain && this.canopyFilter) {
       const canopyTarget = (0.015 + windAmt * 0.18) * shelterMuffle;
       this.canopyGain.gain.setTargetAtTime(canopyTarget, now, 0.22);
-      const ridgeWhistle = frame.playerPos.y > 22 ? 950 : 0;
+      const ridgeWhistle = frame.playerPos.y > 22 || isSnowWeather ? 1250 : 0;
       this.canopyFilter.frequency.setTargetAtTime(
         sheltered ? 680 : 940 + windAmt * 1350 + ridgeWhistle,
         now,
         0.24
       );
     }
+    if (this.snowWindGain && this.snowWindFilter) {
+      const snowTarget = isSnowWeather && !underwater ? (sheltered ? 0.045 : 0.14 + windAmt * 0.14) : 0.0001;
+      this.snowWindGain.gain.setTargetAtTime(snowTarget, now, 0.25);
+      this.snowWindFilter.frequency.setTargetAtTime(
+        1350 + Math.sin(this.windGustPhase * 2.3) * 340 + windAmt * 520,
+        now,
+        0.22
+      );
+    }
     if (this.shelterWarmthFilter) {
-      // Subtle warm timber enclosure filter on exterior world wind/canopy when under shelter roof
-      this.shelterWarmthFilter.frequency.setTargetAtTime(sheltered ? 1650 : 19500, now, 0.2);
+      // Subtle warm timber enclosure filter on exterior world wind/canopy/water when under shelter roof
+      this.shelterWarmthFilter.frequency.setTargetAtTime(sheltered ? 1550 : 19500, now, 0.2);
     }
 
     // 4. Spatial Lake Shore Waves (4 HRTF PannerNodes positioned right beside player along Mirrorwater Tarn's shoreline!)
-    this.updateLakeShoreWaves(frame, underwater, sheltered, now);
+    this.updateLakeShoreWaves(clampedDt, frame, underwater, sheltered, now);
 
-    // 5. Spatial Mountain Creek Rush (HRTF panned along actual meandering creek spline!)
+    // 5. Rich Stereo Mountain Creek Rush (HRTF panned along actual meandering creek spline!)
     this.updateMountainCreekAudio(frame, underwater, sheltered, now);
 
-    // 6. Multi-Layer Rain & Shelter Roof Acoustics
-    this.updateRainAndRoofAudio(clampedDt, atmo.rainIntensity, underwater, sheltered, now);
+    // 6. Multi-Layer Rain, Snow Hush & Shelter Roof Acoustics
+    this.updateRainAndRoofAudio(clampedDt, atmo.rainIntensity, underwater, sheltered, now, isSnowWeather);
 
     // 7. Underwater subtle bubble resonance
     if (underwater) {
@@ -364,9 +473,9 @@ export class AudioEngine implements IAudioEngine {
     }
 
     // 8. True 3D HRTF Spatial Campfires (+ auto-detect Frostspire Summit Beacon ignition!)
-    this.updateSpatialCampfires(clampedDt, frame.campfires, underwater, sheltered, now);
+    this.updateSpatialCampfires(clampedDt, frame.campfires, atmo.rainIntensity, underwater, sheltered, now);
 
-    // 9. Wildlife Biophony & Spatial Directional Delayed Storm Thunder
+    // 9. Wildlife Biophony & Synchronized Spatial Directional Delayed Storm Thunder
     this.updateWildlifeAndWeatherAudio(clampedDt, frame, underwater, sheltered);
 
     // 10. Physiological Body Audio (Heartbeat, Heavy Breathing, Cold Shivering)
@@ -505,13 +614,9 @@ export class AudioEngine implements IAudioEngine {
 
   /**
    * Spatial directional thunder originating from the EXACT lightning azimuth,
-   * delayed realistically by `distance / 340s` with multi-peak alpine mountain slap-back echo!
+   * delayed realistically by physical `distance / 340s` with multi-peak alpine canyon slap-back echo!
    */
   public playSpatialThunder(dirX: number, dirZ: number, distance = 260, intensity = 1.0): void {
-    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state !== 'running') return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-
     let len = Math.hypot(dirX, dirZ);
     let ndx: number;
     let ndz: number;
@@ -524,77 +629,104 @@ export class AudioEngine implements IAudioEngine {
       ndz = dirZ / len;
     }
 
-    const dist = clamp(distance, 70, 650);
-    const delaySec = clamp(dist / 340, 0.14, 2.15);
-    const vol = clamp(intensity, 0.2, 1.35);
-    const closeFactor = clamp(1 - (dist - 80) / 450, 0, 1);
+    const dist = clamp(distance, 55, 750);
+    // Physical speed of sound in alpine air (340 m/s)
+    const delaySec = clamp(dist / 340, 0.12, 2.35);
+    this.lastLightningSchedule = { dirX: ndx, dirZ: ndz, distance: dist, delaySec };
+
+    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state !== 'running') return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const vol = clamp(intensity, 0.25, 1.35);
+    const closeFactor = clamp(1 - (dist - 60) / 480, 0, 1);
+    const shelterOccluded = this.cachedSheltered;
+    const shelterFreqScale = shelterOccluded ? 0.45 : 1.0;
+    const shelterVolScale = shelterOccluded ? 0.68 : 1.0;
 
     // Main strike position along exact lightning azimuth in 3D space!
     const strikePos: Vec3 = {
       x: this.listenerPos.x + ndx * dist,
-      y: this.listenerPos.y + clamp(dist * 0.24, 24, 115),
+      y: this.listenerPos.y + clamp(dist * 0.22, 22, 118),
       z: this.listenerPos.z + ndz * dist,
     };
-    const out = this.createOneShotOutput(strikePos, dist * 0.92, dist * 2.6, 0.22, 0.52);
+    const out = this.createOneShotOutput(strikePos, dist * 0.92, dist * 2.6, 0.22, shelterOccluded ? 0.22 : 0.54);
     if (!out) return;
 
     const t0 = now + delaySec;
 
-    // 1. Initial tearing lightning crack (sharper when close, muffled thump when far)
+    // 1. Tearing close-range lightning crack (sharper when close, muffled rolling crack when distant/sheltered)
     this.oneShotNoise(
       out,
       t0,
-      0.28 + (1 - closeFactor) * 0.16,
+      0.32 + (1 - closeFactor) * 0.18,
       'lowpass',
-      360 + closeFactor * 1550,
-      0.85,
-      (0.22 + closeFactor * 0.42) * vol,
-      0.008
+      (360 + closeFactor * 1950) * shelterFreqScale,
+      0.9,
+      (0.24 + closeFactor * 0.46) * vol * shelterVolScale,
+      0.006
     );
-    // 2. Sub-bass concussion boom
-    this.oneShotTone(out, t0 + 0.03, 1.85, 72 - closeFactor * 10, 26, 'sine', 0.52 * vol);
+    // 2. Deep sub-bass concussion boom
+    this.oneShotTone(out, t0 + 0.025, 2.0, 76 - closeFactor * 12, 25, 'sine', 0.58 * vol * shelterVolScale);
     // 3. Rolling alpine valley thunder peals across peaks
-    this.oneShotNoiseSweep(out, t0 + 0.14, 2.9, 155, 96, 42, 1.4, 0.78 * vol, 'brown');
-    this.oneShotNoiseSweep(out, t0 + 0.82, 2.35, 125, 74, 35, 1.75, 0.54 * vol, 'brown');
-    this.oneShotNoiseSweep(out, t0 + 1.55, 1.85, 98, 62, 32, 1.9, 0.34 * vol, 'brown');
+    this.oneShotNoiseSweep(out, t0 + 0.14, 3.1, 165 * shelterFreqScale, 98 * shelterFreqScale, 40, 1.4, 0.82 * vol * shelterVolScale, 'brown');
+    this.oneShotNoiseSweep(out, t0 + 0.84, 2.45, 130 * shelterFreqScale, 76 * shelterFreqScale, 34, 1.75, 0.56 * vol * shelterVolScale, 'brown');
+    this.oneShotNoiseSweep(out, t0 + 1.62, 2.05, 102 * shelterFreqScale, 62 * shelterFreqScale, 31, 1.9, 0.36 * vol * shelterVolScale, 'brown');
     this.releaseOneShotWhenDone(out);
 
-    // 4. Two directional Alpine Mountain Slap-Back Echoes (bouncing off Frostspire & eastern granite walls!)
+    // 4. Three directional Alpine Canyon Slap-Back Echoes (bouncing off Frostspire & eastern granite walls!)
     const baseAngle = Math.atan2(ndz, ndx);
     const echoSpecs = [
-      { dAngle: 0.58, extraDist: 145, delayOffset: 0.46, gainScale: 0.44 },
-      { dAngle: -0.66, extraDist: 185, delayOffset: 1.04, gainScale: 0.32 },
+      { dAngle: 0.56, extraDist: 145, delayOffset: 0.46, gainScale: 0.48 },
+      { dAngle: -0.64, extraDist: 195, delayOffset: 1.04, gainScale: 0.36 },
+      { dAngle: 1.18, extraDist: 265, delayOffset: 1.68, gainScale: 0.22 },
     ];
     for (const echo of echoSpecs) {
       const ea = baseAngle + echo.dAngle;
       const eDist = dist + echo.extraDist;
       const echoPos: Vec3 = {
         x: this.listenerPos.x + Math.cos(ea) * eDist,
-        y: this.listenerPos.y + 52,
+        y: this.listenerPos.y + 56,
         z: this.listenerPos.z + Math.sin(ea) * eDist,
       };
-      const echoOut = this.createOneShotOutput(echoPos, eDist * 0.9, eDist * 2.5, 0.22, 0.6);
+      const echoOut = this.createOneShotOutput(echoPos, eDist * 0.9, eDist * 2.5, 0.22, 0.68);
       if (!echoOut) continue;
       const et0 = t0 + echo.delayOffset;
       this.oneShotNoiseSweep(
         echoOut,
         et0,
-        2.2,
-        112,
-        76,
+        2.35,
+        118 * shelterFreqScale,
+        76 * shelterFreqScale,
         38,
         1.6,
-        0.72 * vol * echo.gainScale,
+        0.76 * vol * echo.gainScale * shelterVolScale,
         'brown'
       );
-      this.oneShotTone(echoOut, et0 + 0.08, 1.45, 56, 30, 'sine', 0.35 * vol * echo.gainScale);
+      this.oneShotTone(echoOut, et0 + 0.08, 1.5, 58, 29, 'sine', 0.38 * vol * echo.gainScale * shelterVolScale);
       this.releaseOneShotWhenDone(echoOut);
     }
   }
 
+  /**
+   * Exact visual-to-audio lightning synchronization hook!
+   * Forwarded by GameEngine whenever SkyWeatherSystem flashes lightning from (dirX, dirZ) at distance (m).
+   * Schedules spatial thunder from that EXACT sky azimuth after physical `distance / 340s` delay with alpine canyon echo!
+   */
+  public notifyLightningFlash(dirX: number, dirZ: number, distance = 260): void {
+    // Deduplicate within 0.45s so both explicit GameEngine forwarding AND update(frame.atmosphere) never double-fire!
+    if (this.simTime - this.lastLightningTriggerSimTime < 0.45) {
+      return;
+    }
+    this.lastLightningTriggerSimTime = this.simTime;
+    this.syncedLightningActiveTimer = 14.0;
+    const dist = clamp(distance, 55, 750);
+    const intensity = clamp(1.22 - (dist - 90) / 580, 0.48, 1.22);
+    this.playSpatialThunder(dirX, dirZ, dist, intensity);
+  }
+
   public notifyLightningStrike(dirX: number, dirZ: number, distance?: number): void {
     const dist = distance ?? 170 + Math.random() * 260;
-    this.playSpatialThunder(dirX, dirZ, dist, clamp(1.15 - (dist - 120) / 550, 0.45, 1.15));
+    this.notifyLightningFlash(dirX, dirZ, dist);
   }
 
   public playThunder(intensity = 0.9): void {
@@ -660,52 +792,169 @@ export class AudioEngine implements IAudioEngine {
   }
 
   /**
-   * Serene rising plucked alpine chord & shimmer upon discovering a wilderness landmark!
+   * Warm, chiming alpine harmonic triad upon discovering a wilderness landmark!
+   * Plays a lush D-major harmonic triad + crystalline high alpine chime + gentle harmonic pad bloom.
    */
   public playDiscoveryChord(pos?: Vec3): void {
-    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state !== 'running') return;
+    this.discoveryChordPlayCount += 1;
+    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state === 'closed') return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    if (this.ctx.state !== 'running') return;
+
     const ctx = this.ctx;
-    const now = ctx.currentTime;
-    const out = this.createOneShotOutput(pos, 4.0, 55, 0.9, 0.72);
+    const now = ctx.currentTime + 0.02;
+    const out = this.createOneShotOutput(pos, 4.0, 58, 0.9, 0.82);
     if (!out) return;
 
-    // Warm alpine harmonic bloom + plucked harp arpeggio (D4 -> A4 -> D5 -> E5 -> F#5)
-    const notes = [293.66, 440.0, 587.33, 659.25, 739.99];
-    notes.forEach((freq, i) => {
-      const t0 = now + i * 0.13;
-      this.playPluckedAlpineNote(out, freq, t0, 2.8 - i * 0.18, (0.17 - i * 0.02) * 0.95, 0.75);
+    // 1. Warm glowing D-major harmonic triad pad cushion (D4 + F#4 + A4)
+    this.playAlpinePadChord(out, [146.83, 293.66, 369.99, 440.0], now, 0.22, 1.35, 1.6, 0.14);
+
+    // 2. Luminous chiming plucked alpine harmonic triad (D4 -> F#4 -> A4 -> D5 -> E5 -> F#5)
+    const triadNotes = [293.66, 369.99, 440.0, 587.33, 659.25, 739.99];
+    triadNotes.forEach((freq, i) => {
+      const t0 = now + i * 0.115;
+      this.playPluckedAlpineNote(out, freq, t0, 3.0 - i * 0.16, (0.22 - i * 0.022) * 1.05, 0.85);
     });
+
+    // 3. Delicate crystalline alpine bell shimmer overtone (A5) fading over the valley
+    this.playBronzeAlpineBell(out, 880.0, now + 0.46, 2.6, 0.065);
+
     this.releaseOneShotWhenDone(out);
   }
 
   /**
-   * Unforgettable soaring 3-movement alpine chord & cascading harp harmonics upon lighting
-   * the Frostspire Summit Beacon!
+   * Truly breathtaking 12-second Frostspire Summit Beacon Symphony!
+   * Movement I  (0.0s..4.8s): Deep cast-bronze alpine bell harmonics + majestic alpine horn/brass swell
+   * Movement II (0.5s..8.2s): Soaring warm D-major acoustic harp & fingerpicked guitar progression (Dmaj9 -> Gmaj9 -> Aadd9)
+   * Movement III(7.6s..12.0s): Radiant Dmaj9 alpine resolution + shimmering summit bells + 4-tap stereo mountain canyon echo!
    */
   public playSummitBeaconChord(): void {
-    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state !== 'running') return;
+    this.summitBeaconFlag = true;
     this.summitBeaconScorePlayed = true;
+
+    if (!this.ctx || !this.initialized || this.disposed || this.ctx.state === 'closed') return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    if (this.ctx.state !== 'running') return;
+
+    // Prevent double overlapping symphonies when both setSummitBeaconLit(true) & GameEngine call playSummitBeaconChord()!
+    if (this.simTime - this.lastSummitChordPlaySimTime < 3.0) {
+      return;
+    }
+    this.lastSummitChordPlaySimTime = this.simTime;
+    this.summitSymphonyPlayCount += 1;
+
     const ctx = this.ctx;
-    const now = ctx.currentTime + 0.08;
-    const out = this.createOneShotOutput(undefined, 1, 1, 1, 0.78);
-    if (!out) return;
+    const now = ctx.currentTime + 0.05;
 
-    // Movement 1: Deep resonant alpine horn-pad swell rising over Frostspire peaks!
-    this.playAlpinePadChord(out, CHORD_SUMMIT_SWELL_1, now, 1.45, 3.6, 4.2, 0.24);
-    // Movement 2: Radiant high-altitude Aadd9 alpine bloom
-    this.playAlpinePadChord(out, CHORD_SUMMIT_SWELL_2, now + 2.1, 1.6, 4.4, 4.8, 0.22);
+    // Dedicated Symphony Bus with 4-Tap Stereo Alpine Mountain Canyon Echo Network!
+    const symBus = ctx.createGain();
+    symBus.gain.value = 1.05;
+    const dryOut = ctx.createGain();
+    dryOut.gain.value = 0.86;
+    const canyonRevOut = ctx.createGain();
+    canyonRevOut.gain.value = 0.88;
 
-    // Cascading triumphant acoustic guitar / harp harmonics echoing down the valley!
-    const arpeggio = [293.66, 369.99, 440.0, 587.33, 659.25, 739.99, 880.0, 1174.66];
-    arpeggio.forEach((freq, i) => {
-      this.playPluckedAlpineNote(out, freq, now + 0.35 + i * 0.36, 3.8, 0.16 - i * 0.01, 0.9);
+    symBus.connect(dryOut);
+    dryOut.connect(this.sfxGain!);
+    dryOut.connect(this.musicGain!);
+    symBus.connect(canyonRevOut);
+    canyonRevOut.connect(this.reverbSend!);
+
+    // 4-Tap Stereo Mountain Canyon Echo Network (Frostspire granite slap-back rolling down to Mirrorwater Tarn!)
+    const echoTaps: Array<{ delay: number; pan: number; lp: number; gain: number }> = [
+      { delay: 0.34, pan: -0.58, lp: 2800, gain: 0.32 },
+      { delay: 0.72, pan: 0.62, lp: 2100, gain: 0.24 },
+      { delay: 1.24, pan: -0.42, lp: 1450, gain: 0.16 },
+      { delay: 1.92, pan: 0.45, lp: 980, gain: 0.1 },
+    ];
+    const echoNodes: AudioNode[] = [symBus, dryOut, canyonRevOut];
+    for (const tap of echoTaps) {
+      const delayNode = ctx.createDelay(2.5);
+      delayNode.delayTime.setValueAtTime(tap.delay, now);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(tap.lp, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(tap.gain, now);
+      symBus.connect(delayNode).connect(lp).connect(g);
+      if (typeof ctx.createStereoPanner === 'function') {
+        const sp = ctx.createStereoPanner();
+        sp.pan.setValueAtTime(tap.pan, now);
+        g.connect(sp).connect(this.musicGain!);
+        echoNodes.push(sp);
+      } else {
+        g.connect(this.musicGain!);
+      }
+      echoNodes.push(delayNode, lp, g);
+    }
+
+    const symDest: OneShotOutput = { input: symBus, panner: null, rGain: null, remaining: 1 };
+
+    // =========================================================================
+    // MOVEMENT I (0.0s .. 4.8s) — DEEP RESONANT ALPINE BRONZE BELL & BRASS HORN SWELL
+    // =========================================================================
+    this.playBronzeAlpineBell(symDest, 73.42, now, 6.8, 0.34); // Deep D2 cathedral bronze bell toll
+    this.playBronzeAlpineBell(symDest, 110.0, now + 0.14, 6.2, 0.24); // Resonant A2 fifth bell harmonic
+    this.playBronzeAlpineBell(symDest, 146.83, now + 1.85, 5.4, 0.22); // Second proud D3 alpine bell toll
+    this.playBronzeAlpineBell(symDest, 220.0, now + 2.02, 4.8, 0.16); // Shimmering A3 overtone bell
+
+    // Warm Alpine French Horn / Brass Swell rising out of the mountain mist (0.1s..5.2s)
+    this.playAlpineBrassSwell(symDest, [73.42, 110.0, 146.83, 185.0, 220.0], now + 0.08, 1.9, 2.1, 2.4, 0.26);
+
+    // =========================================================================
+    // MOVEMENT II (0.4s .. 8.4s) — SOARING D-MAJOR ALPINE PAD & HARP/GUITAR SWELL
+    // =========================================================================
+    // Chord progression across the 12-second arc: Dmaj9 -> Gmaj9/D -> Aadd9 -> Glorious Dmaj9 Finale
+    this.playAlpinePadChord(symDest, CHORD_SUMMIT_DMAJ9, now + 0.3, 1.6, 2.4, 2.8, 0.24);
+    this.playAlpinePadChord(symDest, CHORD_SUMMIT_GMAJ9, now + 3.2, 1.6, 2.2, 2.8, 0.23);
+    this.playAlpinePadChord(symDest, CHORD_SUMMIT_AADD9, now + 5.6, 1.5, 1.9, 2.6, 0.22);
+    // Movement III Resolution Bloom (7.8s .. 12.0s!)
+    this.playAlpinePadChord(symDest, CHORD_SUMMIT_FINALE, now + 7.6, 1.35, 2.0, 2.45, 0.28);
+
+    // Soaring D-major Acoustic Harp / Fingerpicked Alpine Guitar Wave 1 (1.0s .. 4.4s)
+    const arpWave1 = [146.83, 220.0, 293.66, 369.99, 440.0, 493.88, 587.33, 659.25];
+    arpWave1.forEach((freq, i) => {
+      this.playPluckedAlpineNote(symDest, freq, now + 0.95 + i * 0.36, 3.4, 0.2 - i * 0.012, 0.82);
     });
-    // Final soaring crystalline summit chime octave
-    this.playPluckedAlpineNote(out, 587.33, now + 3.8, 4.5, 0.15, 0.85);
-    this.playPluckedAlpineNote(out, 880.0, now + 4.25, 4.8, 0.13, 0.95);
-    this.playPluckedAlpineNote(out, 1174.66, now + 4.75, 4.5, 0.09, 1.0);
 
-    this.releaseOneShotWhenDone(out);
+    // Soaring Acoustic Harp / Guitar Wave 2 — Gmaj9 Sunrise Lift (4.5s .. 7.8s)
+    const arpWave2 = [196.0, 246.94, 293.66, 369.99, 440.0, 587.33, 659.25, 739.99, 880.0];
+    arpWave2.forEach((freq, i) => {
+      this.playPluckedAlpineNote(symDest, freq, now + 4.55 + i * 0.34, 3.5, 0.19 - i * 0.01, 0.9);
+    });
+
+    // =========================================================================
+    // MOVEMENT III (7.8s .. 12.0s) — TRIUMPHANT PEAK ARPEGGIO & SHIMMERING SUMMIT BELLS
+    // =========================================================================
+    const arpWave3 = [293.66, 440.0, 587.33, 659.25, 739.99, 880.0, 1174.66];
+    arpWave3.forEach((freq, i) => {
+      this.playPluckedAlpineNote(symDest, freq, now + 7.85 + i * 0.38, 3.8, 0.2 - i * 0.014, 0.96);
+    });
+
+    // Final triumphant alpine brass harmonic lift & crystalline summit bells echoing down into the valley!
+    this.playAlpineBrassSwell(symDest, [146.83, 220.0, 293.66, 369.99, 440.0], now + 7.7, 1.1, 1.8, 2.4, 0.22);
+    this.playBronzeAlpineBell(symDest, 293.66, now + 8.2, 3.8, 0.18); // D4 warm bronze chime
+    this.playBronzeAlpineBell(symDest, 587.33, now + 8.9, 3.1, 0.15); // D5 summit light bell
+    this.playBronzeAlpineBell(symDest, 880.0, now + 9.6, 2.4, 0.12); // A5 starry peak chime
+    this.playBronzeAlpineBell(symDest, 1174.66, now + 10.25, 1.75, 0.095); // D6 crystalline valley shimmer
+
+    // Disconnect symphony bus & echo network cleanly after 13.2 seconds (zero Web Audio node leaks!)
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        for (const n of echoNodes) {
+          try {
+            n.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+      }, 13200);
+    }
+    this.releaseOneShotWhenDone(symDest);
   }
 
   public dispose(): void {
@@ -886,11 +1135,17 @@ export class AudioEngine implements IAudioEngine {
     const ctx = this.ctx!;
     const now = ctx.currentTime;
 
-    // Shelter acoustic warmth filter (inserted on wind & canopy bus)
+    // Shelter acoustic warmth filter (inserted on wind, canopy & creek bus)
     this.shelterWarmthFilter = ctx.createBiquadFilter();
     this.shelterWarmthFilter.type = 'lowpass';
     this.shelterWarmthFilter.frequency.value = 19500;
     this.shelterWarmthFilter.connect(this.ambientGain!);
+
+    // Exterior wildlife acoustic occlusion filter (low-passes outside birds/crickets when inside wooden shelter!)
+    this.wildlifeOcclusionFilter = ctx.createBiquadFilter();
+    this.wildlifeOcclusionFilter.type = 'lowpass';
+    this.wildlifeOcclusionFilter.frequency.value = 19500;
+    this.wildlifeOcclusionFilter.connect(this.ambientGain!);
 
     // 1. Wind low alpine valley bed
     const windLowSrc = this.createLoopingNoiseSource(this.brownBuffer!, 0.9);
@@ -901,6 +1156,17 @@ export class AudioEngine implements IAudioEngine {
     this.windLowGain.gain.value = 0.08;
     windLowSrc.connect(this.windLowFilter).connect(this.windLowGain).connect(this.shelterWarmthFilter);
     windLowSrc.start(now);
+
+    // 1b. High-altitude Snow Flurry Whistling Ridge Wind
+    const snowSrc = this.createLoopingNoiseSource(this.pinkBuffer!, 1.18);
+    this.snowWindFilter = ctx.createBiquadFilter();
+    this.snowWindFilter.type = 'bandpass';
+    this.snowWindFilter.frequency.value = 1650;
+    this.snowWindFilter.Q.value = 3.2;
+    this.snowWindGain = ctx.createGain();
+    this.snowWindGain.gain.value = 0.0001;
+    snowSrc.connect(this.snowWindFilter).connect(this.snowWindGain).connect(this.shelterWarmthFilter);
+    snowSrc.start(now + 0.2);
 
     // 2. Conifer needle canopy rustle
     const canopySrc = this.createLoopingNoiseSource(this.pinkBuffer!, 1.05);
@@ -972,41 +1238,52 @@ export class AudioEngine implements IAudioEngine {
       });
     }
 
-    // 4. Spatial Mountain Creek Rush (HRTF panned along exact meandering mountain creek!)
-    this.creekPanner = ctx.createPanner();
-    this.creekPanner.panningModel = 'HRTF';
-    this.creekPanner.distanceModel = 'inverse';
-    this.creekPanner.refDistance = 5.5;
-    this.creekPanner.maxDistance = 95;
-    this.creekPanner.rolloffFactor = 1.2;
-    this.setPannerPosition(
-      this.creekPanner,
-      WORLD_CONFIG.CREEK_END.x,
-      0.2,
-      WORLD_CONFIG.CREEK_END.z,
-      now
-    );
-    const creekSrc1 = this.createLoopingNoiseSource(this.whiteBuffer!, 0.95);
-    this.creekFilter1 = ctx.createBiquadFilter();
-    this.creekFilter1.type = 'bandpass';
-    this.creekFilter1.frequency.value = 1450;
-    this.creekFilter1.Q.value = 1.6;
+    // 4. THREE Rich Stereo HRTF Mountain Creek Voices along the winding alpine creek!
+    this.creekVoices = [];
+    const creekOffsets = [-0.16, 0.0, 0.16];
+    for (let i = 0; i < 3; i++) {
+      const panner = ctx.createPanner();
+      panner.panningModel = 'HRTF';
+      panner.distanceModel = 'inverse';
+      panner.refDistance = 5.2;
+      panner.maxDistance = 110;
+      panner.rolloffFactor = 1.05;
+      const initPt = CREEK_SPLINE[i === 0 ? 2 : i === 1 ? 4 : 5];
+      this.setPannerPosition(panner, initPt.x, initPt.y + 0.15, initPt.z, now);
 
-    const creekSrc2 = this.createLoopingNoiseSource(this.pinkBuffer!, 1.25);
-    this.creekFilter2 = ctx.createBiquadFilter();
-    this.creekFilter2.type = 'bandpass';
-    this.creekFilter2.frequency.value = 3200;
-    this.creekFilter2.Q.value = 1.9;
+      // Layer A: Mid-low rocky mountain brook rush
+      const rushSrc = this.createLoopingNoiseSource(this.pinkBuffer!, 0.92 + i * 0.16);
+      const rushFilter = ctx.createBiquadFilter();
+      rushFilter.type = 'bandpass';
+      rushFilter.frequency.value = 920 + i * 240;
+      rushFilter.Q.value = 1.25;
 
-    this.creekGain = ctx.createGain();
-    this.creekGain.gain.value = 0.001;
+      // Layer B: Bright sparkling alpine cascade & bubbling trickle
+      const sparkSrc = this.createLoopingNoiseSource(this.whiteBuffer!, 0.96 + i * 0.14);
+      const sparkleFilter = ctx.createBiquadFilter();
+      sparkleFilter.type = 'bandpass';
+      sparkleFilter.frequency.value = 2400 + i * 620;
+      sparkleFilter.Q.value = 2.1;
 
-    creekSrc1.connect(this.creekFilter1).connect(this.creekGain);
-    creekSrc2.connect(this.creekFilter2).connect(this.creekGain);
-    this.creekGain.connect(this.creekPanner);
-    this.creekPanner.connect(this.ambientGain!);
-    creekSrc1.start(now);
-    creekSrc2.start(now);
+      const gain = ctx.createGain();
+      gain.gain.value = 0.001;
+
+      rushSrc.connect(rushFilter).connect(gain);
+      sparkSrc.connect(sparkleFilter).connect(gain);
+      gain.connect(panner);
+      panner.connect(this.shelterWarmthFilter ?? this.ambientGain!);
+      rushSrc.start(now + i * 0.27);
+      sparkSrc.start(now + i * 0.31);
+
+      this.creekVoices.push({
+        panner,
+        gain,
+        rushFilter,
+        sparkleFilter,
+        burblePhase: i * 2.15,
+        offsetT: creekOffsets[i],
+      });
+    }
 
     // 5. Multi-layer Open-Air Rain (open hiss + distant pine-forest patter + crisp canopy droplets)
     const rainSrc = this.createLoopingNoiseSource(this.whiteBuffer!, 1.0);
@@ -1102,6 +1379,7 @@ export class AudioEngine implements IAudioEngine {
   }
 
   private updateLakeShoreWaves(
+    dt: number,
     frame: AudioFrameState,
     underwater: boolean,
     sheltered: boolean,
@@ -1141,7 +1419,7 @@ export class AudioEngine implements IAudioEngine {
 
       this.setPannerPosition(v.panner, sx, WORLD_CONFIG.LAKE_LEVEL + 0.04, sz, now);
 
-      v.lapPhase += (0.95 + i * 0.19) * (0.8 + frame.atmosphere.windSpeed * 0.55) * (1 / 60);
+      v.lapPhase += (0.95 + i * 0.19) * (0.8 + frame.atmosphere.windSpeed * 0.55) * dt;
       const lapWave = 0.58 + 0.42 * Math.sin(v.lapPhase + Math.sin(v.lapPhase * 0.41) * 0.7);
       // Inner shore voices (i=1,2) closest to player's feet carry slightly stronger intimate lap
       const voiceWeight = i === 1 || i === 2 ? 1.0 : 0.76;
@@ -1162,24 +1440,109 @@ export class AudioEngine implements IAudioEngine {
     }
   }
 
+  private sampleCreekPointByT(tRaw: number): { x: number; y: number; z: number } {
+    const t = clamp(tRaw, 0, 1);
+    const scaled = t * (CREEK_SPLINE.length - 1);
+    const idx = Math.min(CREEK_SPLINE.length - 2, Math.floor(scaled));
+    const f = scaled - idx;
+    const a = CREEK_SPLINE[idx];
+    const b = CREEK_SPLINE[idx + 1];
+    return {
+      x: a.x + (b.x - a.x) * f,
+      y: a.y + (b.y - a.y) * f,
+      z: a.z + (b.z - a.z) * f,
+    };
+  }
+
   private updateMountainCreekAudio(
     frame: AudioFrameState,
     underwater: boolean,
     sheltered: boolean,
     now: number
   ): void {
-    if (!this.creekPanner || !this.creekGain || !this.creekFilter1 || !this.creekFilter2) return;
-    const creekInfo = this.findNearestCreekPointAndDistance(frame.playerPos);
-    this.setPannerPosition(this.creekPanner, creekInfo.x, creekInfo.y, creekInfo.z, now);
+    if (this.creekVoices.length === 0 && !this.creekPanner) return;
+    const splineInfo = this.findNearestCreekPointAndDistance(frame.playerPos);
 
-    const creekDist = Math.min(Math.max(0, frame.creekDistance), creekInfo.dist);
-    const creekProx = 1 / (1 + Math.pow(creekDist / 14, 1.75));
-    const babble = 0.84 + 0.16 * Math.sin(this.simTime * 4.7 + Math.cos(this.simTime * 2.1) * 1.2);
-    const rapidBoost = 1.0 + creekInfo.rapid * 0.45;
-    const creekTarget = creekProx * babble * rapidBoost * (underwater ? 0.26 : sheltered ? 0.36 : 0.42);
-    this.creekGain.gain.setTargetAtTime(Math.max(0.0001, creekTarget), now, 0.2);
-    this.creekFilter1.frequency.setTargetAtTime(1150 + Math.sin(this.simTime * 2.9) * 320 + creekInfo.rapid * 450, now, 0.18);
-    this.creekFilter2.frequency.setTargetAtTime(3100 + Math.cos(this.simTime * 4.3) * 650 + creekInfo.rapid * 700, now, 0.18);
+    // Prefer exact terrain creek distance if available, OR the smaller of frame.creekDistance and true spline distance!
+    // That guarantees walking alongside the MIDDLE of the mountain creek ALWAYS sounds rich & rushing even if GameEngine passed endpoint-only creekDistance!
+    let effectiveDist = splineInfo.dist;
+    let baseX = splineInfo.x;
+    let baseY = splineInfo.y;
+    let baseZ = splineInfo.z;
+    let baseT = splineInfo.t;
+
+    if (this.creekSampler) {
+      const custom = this.creekSampler(frame.playerPos.x, frame.playerPos.z);
+      if (custom && Number.isFinite(custom.dist)) {
+        effectiveDist = Math.min(effectiveDist, Math.max(0, custom.dist));
+        if (custom.dist <= splineInfo.dist) {
+          baseX = custom.x;
+          baseY = custom.y;
+          baseZ = custom.z;
+        }
+      }
+    } else if (this.boundTerrain) {
+      const tExt = this.boundTerrain as {
+        getCreekDistance?: (x: number, z: number) => number;
+        getCreekPoint?: (t: number) => { x: number; y: number; z: number };
+      };
+      if (typeof tExt.getCreekDistance === 'function') {
+        const d = tExt.getCreekDistance(frame.playerPos.x, frame.playerPos.z);
+        if (Number.isFinite(d)) {
+          effectiveDist = Math.min(effectiveDist, Math.max(0, d));
+        }
+      }
+      void baseT;
+    }
+    if (Number.isFinite(frame.creekDistance) && frame.creekDistance >= 0) {
+      effectiveDist = Math.min(effectiveDist, frame.creekDistance);
+    }
+
+    // Crisp proximity curve: full rushing brook when within 0..6m, clearly audible up to ~42m!
+    const creekProx = 1 / (1 + Math.pow(effectiveDist / 13.5, 1.65));
+    const rapidBoost = 1.0 + splineInfo.rapid * 0.5;
+    const shelterScale = sheltered ? 0.34 : 1.0;
+    const uwScale = underwater ? 0.24 : 1.0;
+
+    if (this.creekVoices.length > 0) {
+      for (let i = 0; i < this.creekVoices.length; i++) {
+        const v = this.creekVoices[i];
+        v.burblePhase += (2.9 + i * 0.9) * (1 + splineInfo.rapid * 0.25) * (1 / 60);
+        const burble =
+          0.82 +
+          0.13 * Math.sin(v.burblePhase) +
+          0.08 * Math.sin(v.burblePhase * 2.37 + i * 1.7);
+        const vWeight = i === 1 ? 1.0 : 0.72;
+        const targetGain = Math.max(
+          0.0001,
+          creekProx * burble * rapidBoost * vWeight * (underwater ? 0.22 : 0.46) * shelterScale * uwScale
+        );
+        v.gain.gain.setTargetAtTime(targetGain, now, 0.18);
+
+        // Spread 3 stereo HRTF sources along the creek upstream/center/downstream for lush width!
+        const spreadT = clamp(baseT + v.offsetT, 0.04, 0.94);
+        const pt = i === 1 ? { x: baseX, y: baseY, z: baseZ } : this.sampleCreekPointByT(spreadT);
+        this.setPannerPosition(v.panner, pt.x, pt.y + 0.12, pt.z, now);
+
+        v.rushFilter.frequency.setTargetAtTime(
+          820 + Math.sin(this.simTime * 2.7 + i * 1.4) * 240 + splineInfo.rapid * 480,
+          now,
+          0.16
+        );
+        v.sparkleFilter.frequency.setTargetAtTime(
+          2450 + Math.cos(this.simTime * 4.1 + i * 2.0) * 620 + splineInfo.rapid * 780,
+          now,
+          0.16
+        );
+      }
+    } else if (this.creekPanner && this.creekGain && this.creekFilter1 && this.creekFilter2) {
+      this.setPannerPosition(this.creekPanner, baseX, baseY + 0.15, baseZ, now);
+      const babble = 0.84 + 0.16 * Math.sin(this.simTime * 4.7);
+      const creekTarget = creekProx * babble * rapidBoost * 0.44 * shelterScale * uwScale;
+      this.creekGain.gain.setTargetAtTime(Math.max(0.0001, creekTarget), now, 0.2);
+      this.creekFilter1.frequency.setTargetAtTime(1150 + Math.sin(this.simTime * 2.9) * 320 + splineInfo.rapid * 450, now, 0.18);
+      this.creekFilter2.frequency.setTargetAtTime(3100 + Math.cos(this.simTime * 4.3) * 650 + splineInfo.rapid * 700, now, 0.18);
+    }
   }
 
   private updateRainAndRoofAudio(
@@ -1187,17 +1550,18 @@ export class AudioEngine implements IAudioEngine {
     rain: number,
     underwater: boolean,
     sheltered: boolean,
-    now: number
+    now: number,
+    isSnowWeather = false
   ): void {
-    this.lastRainIntensity = clamp(rain, 0, 1);
+    this.lastRainIntensity = isSnowWeather ? 0 : clamp(rain, 0, 1);
     if (!this.rainOpenGain || !this.rainOpenFilter || !this.rainRoofGain || !this.rainRoofFilter) return;
 
-    if (rain > 0.02 && !underwater) {
+    if (!isSnowWeather && rain > 0.02 && !underwater) {
       const openTarget = rain * (sheltered ? 0.12 : 0.34);
       const forestTarget = rain * (sheltered ? 0.09 : 0.2);
       const dropletPulse = 0.72 + 0.28 * Math.sin(this.simTime * 5.3);
       const dropletTarget = rain * (sheltered ? 0.08 : 0.18) * dropletPulse;
-      const roofTarget = sheltered ? rain * 0.38 : 0.0001;
+      const roofTarget = sheltered ? rain * 0.42 : 0.0001;
 
       this.rainOpenGain.gain.setTargetAtTime(openTarget, now, 0.24);
       this.rainOpenFilter.frequency.setTargetAtTime(
@@ -1218,7 +1582,7 @@ export class AudioEngine implements IAudioEngine {
       // Occasional close-up spatial rain drips from pine boughs or shelter eaves!
       this.rainDripTimer -= dt;
       if (this.rainDripTimer <= 0) {
-        this.rainDripTimer = (sheltered ? 0.45 : 0.7) + Math.random() * (sheltered ? 1.1 : 1.6);
+        this.rainDripTimer = (sheltered ? 0.42 : 0.7) + Math.random() * (sheltered ? 1.05 : 1.6);
         this.playRainDrip(this.listenerPos, sheltered, rain);
       }
     } else {
@@ -1317,18 +1681,19 @@ export class AudioEngine implements IAudioEngine {
   private updateSpatialCampfires(
     dt: number,
     campfires: Array<{ x: number; y: number; z: number; lit: boolean; fuel: number }>,
+    rainIntensity: number,
     underwater: boolean,
     sheltered: boolean,
     now: number
   ): void {
-    // Auto-detect Frostspire Summit Beacon ignition for unforgettable musical swell!
+    // Auto-detect Frostspire Summit Beacon ignition (either brazier or placed campfire near summit)!
     const summitLit = campfires.some(
-      (c) => c.lit && c.fuel > 0.05 && Math.hypot(c.x - SUMMIT_BEACON_POS.x, c.z - SUMMIT_BEACON_POS.z) < 14.0
+      (c) => c.lit && c.fuel > 0.05 && Math.hypot(c.x - SUMMIT_BEACON_DEFAULT_POS.x, c.z - SUMMIT_BEACON_DEFAULT_POS.z) < 14.0
     );
     if (summitLit && !this.summitBeaconScorePlayed) {
       this.summitBeaconFlag = true;
       this.playSummitBeaconChord();
-    } else if (!summitLit && this.summitBeaconFlag) {
+    } else if (!summitLit && this.summitBeaconFlag && !this.summitBeaconScorePlayed) {
       this.summitBeaconFlag = false;
     }
 
@@ -1339,7 +1704,7 @@ export class AudioEngine implements IAudioEngine {
         idx,
         dist: Math.hypot(c.x - this.listenerPos.x, c.y - this.listenerPos.y, c.z - this.listenerPos.z),
       }))
-      .filter((c) => c.dist < 38)
+      .filter((c) => c.dist < 42)
       .sort((a, b) => a.dist - b.dist)
       .slice(0, this.MAX_CAMPFIRE_VOICES);
 
@@ -1387,16 +1752,18 @@ export class AudioEngine implements IAudioEngine {
       }
       if (!voice) continue;
 
-      const isSummit = Math.hypot(fire.x - SUMMIT_BEACON_POS.x, fire.z - SUMMIT_BEACON_POS.z) < 12;
+      const isSummit = Math.hypot(fire.x - SUMMIT_BEACON_DEFAULT_POS.x, fire.z - SUMMIT_BEACON_DEFAULT_POS.z) < 12;
       const scaleBoost = isSummit ? 1.55 : 1.0;
       const fireVol =
         clamp(fire.fuel * 1.15, 0.15, 1.1) *
         scaleBoost *
-        (underwater ? 0.35 : sheltered ? 0.82 : 1.0);
+        (underwater ? 0.35 : sheltered ? 0.85 : 1.0);
       const flicker = 0.88 + 0.12 * Math.sin(this.simTime * 11.4 + fire.x);
+      // Rain hitting hot firewood creates subtle sizzling steam hiss!
+      const rainSizzle = clamp(rainIntensity, 0, 1) * (isSummit ? 0 : 0.12);
       voice.master.gain.setTargetAtTime(fireVol * 0.42, now, 0.15);
       voice.rumbleGain.gain.setTargetAtTime((0.24 + 0.1 * flicker) * fire.fuel * scaleBoost, now, 0.12);
-      voice.hissGain.gain.setTargetAtTime(0.085 * flicker * fire.fuel, now, 0.1);
+      voice.hissGain.gain.setTargetAtTime((0.085 + rainSizzle) * flicker * fire.fuel, now, 0.1);
 
       voice.crackleTimer -= dt;
       if (voice.crackleTimer <= 0) {
@@ -1487,37 +1854,43 @@ export class AudioEngine implements IAudioEngine {
     underwater: boolean,
     sheltered: boolean
   ): void {
-    const atmo = frame.atmosphere;
+    const atmo = frame.atmosphere as AtmosphereState & {
+      lightningFlash?: boolean;
+      lightningDirX?: number;
+      lightningDirZ?: number;
+      lightningDistance?: number;
+      lightningEvent?: { dirX: number; dirZ: number; distance: number; timestamp: number } | null;
+    };
     const h = atmo.timeOfDay;
-    const calmWeather = atmo.rainIntensity < 0.35 && atmo.weather !== 'storm';
+    const calmWeather = atmo.rainIntensity < 0.35 && atmo.weather !== 'storm' && atmo.weather !== 'snow';
 
-    // 1. Daytime FM Birdsong
+    // 1. Daytime FM Birdsong (routed through wildlifeOcclusionFilter so shelter gently muffles exterior birds!)
     const isBirdHour = !atmo.isNight && h >= 5.2 && h <= 19.1 && calmWeather && !underwater;
     if (isBirdHour) {
       this.birdTimer -= dt;
       if (this.birdTimer <= 0) {
         const dawnBoost = h < 8.5 || h > 16.5 ? 0.55 : 1.0;
         this.birdTimer = (3.2 + Math.random() * 6.5) * dawnBoost;
-        this.playSpatialFmBirdsong(frame.playerPos, sheltered ? 0.42 : 0.85);
+        this.playSpatialFmBirdsong(frame.playerPos, sheltered ? 0.48 : 0.85);
       }
     } else {
       this.birdTimer = 1.8 + Math.random() * 3.0;
     }
 
     // 2. Night/Dusk Crickets & Alpine Katydids
-    const isCricketHour = (atmo.isNight || h >= 18.8 || h < 5.6) && atmo.rainIntensity < 0.45 && !underwater;
+    const isCricketHour = (atmo.isNight || h >= 18.8 || h < 5.6) && atmo.rainIntensity < 0.45 && atmo.weather !== 'snow' && !underwater;
     if (isCricketHour) {
       this.cricketTimer -= dt;
       if (this.cricketTimer <= 0) {
         this.cricketTimer = 1.4 + Math.random() * 2.8;
-        this.playSpatialCricketChirp(frame.playerPos, sheltered ? 0.38 : 0.72);
+        this.playSpatialCricketChirp(frame.playerPos, sheltered ? 0.42 : 0.72);
       }
     } else {
       this.cricketTimer = 2.0;
     }
 
     // 3. Distant Mountain Owl
-    const isOwlHour = (atmo.isNight || h >= 19.2 || h < 5.5) && atmo.rainIntensity < 0.5 && !underwater;
+    const isOwlHour = (atmo.isNight || h >= 19.2 || h < 5.5) && atmo.rainIntensity < 0.5 && atmo.weather !== 'snow' && !underwater;
     if (isOwlHour) {
       this.owlTimer -= dt;
       if (this.owlTimer <= 0) {
@@ -1526,40 +1899,51 @@ export class AudioEngine implements IAudioEngine {
       }
     }
 
-    // 4. Automatic Spatial Directional Delayed Thunder on Storm Lightning!
+    // 4. Synchronized Spatial Directional Delayed Thunder on Storm Lightning!
+    // Responds directly to SkyWeatherSystem's visual lightning flashes (lightningEvent OR lightningFlash OR notifyLightningFlash)!
     if (!underwater) {
-      const atmoLightning = atmo as unknown as {
-        lightningFlash?: boolean;
-        lightningDirX?: number;
-        lightningDirZ?: number;
-        lightningDistance?: number;
-      };
-      if (atmoLightning.lightningFlash && !this.wasLightningFlashing) {
+      // Path A: Explicit structured lightningEvent from SkyWeatherSystem (`lastLightningEvent`)
+      const evt = atmo.lightningEvent;
+      if (
+        evt &&
+        typeof evt.dirX === 'number' &&
+        typeof evt.dirZ === 'number' &&
+        typeof evt.timestamp === 'number' &&
+        evt.timestamp !== this.lastLightningEventTimestamp
+      ) {
+        this.lastLightningEventTimestamp = evt.timestamp;
+        this.notifyLightningFlash(evt.dirX, evt.dirZ, evt.distance || 240);
+      }
+
+      // Path B: Boolean rising-edge `lightningFlash` + dirX/dirZ/distance
+      if (atmo.lightningFlash && !this.wasLightningFlashing) {
         this.wasLightningFlashing = true;
-        const dx = atmoLightning.lightningDirX ?? Math.cos(this.simTime * 1.7);
-        const dz = atmoLightning.lightningDirZ ?? Math.sin(this.simTime * 1.7);
-        this.notifyLightningStrike(dx, dz, atmoLightning.lightningDistance);
-      } else if (!atmoLightning.lightningFlash) {
+        const dx = atmo.lightningDirX ?? Math.cos(this.simTime * 1.7);
+        const dz = atmo.lightningDirZ ?? Math.sin(this.simTime * 1.7);
+        this.notifyLightningFlash(dx, dz, atmo.lightningDistance ?? 230);
+      } else if (!atmo.lightningFlash) {
         this.wasLightningFlashing = false;
       }
 
+      // Path C: Only fall back to random distant storm thunder if NO synced visual flash has arrived recently!
       if (atmo.weather === 'storm') {
-        this.thunderTimer -= dt;
-        if (this.thunderTimer <= 0) {
-          this.thunderTimer = 6.5 + Math.random() * 11.5;
-          const ang = Math.random() * Math.PI * 2;
-          const dist = 130 + Math.random() * 340;
-          const dx = Math.cos(ang);
-          const dz = Math.sin(ang);
-          // Emit azimuth metadata on atmosphere so SkyWeatherSystem / VFX can even sync visual flash if listening!
-          atmoLightning.lightningDirX = dx;
-          atmoLightning.lightningDirZ = dz;
-          atmoLightning.lightningDistance = dist;
-          this.playSpatialThunder(dx, dz, dist, 0.65 + Math.random() * 0.45);
+        if (this.syncedLightningActiveTimer <= 0) {
+          this.thunderTimer -= dt;
+          if (this.thunderTimer <= 0) {
+            this.thunderTimer = 7.5 + Math.random() * 11.5;
+            const ang = Math.random() * Math.PI * 2;
+            const dist = 150 + Math.random() * 320;
+            const dx = Math.cos(ang);
+            const dz = Math.sin(ang);
+            atmo.lightningDirX = dx;
+            atmo.lightningDirZ = dz;
+            atmo.lightningDistance = dist;
+            this.playSpatialThunder(dx, dz, dist, 0.62 + Math.random() * 0.42);
+          }
         }
-      } else if (atmo.weather === 'rain' && Math.random() < dt * 0.028) {
+      } else if (atmo.weather === 'rain' && this.syncedLightningActiveTimer <= 0 && Math.random() < dt * 0.025) {
         const ang = Math.random() * Math.PI * 2;
-        this.playSpatialThunder(Math.cos(ang), Math.sin(ang), 310 + Math.random() * 220, 0.42);
+        this.playSpatialThunder(Math.cos(ang), Math.sin(ang), 310 + Math.random() * 220, 0.4);
       }
     }
   }
@@ -1579,7 +1963,7 @@ export class AudioEngine implements IAudioEngine {
     const ctx = this.ctx;
     const now = ctx.currentTime;
     const pos = this.randomSurroundPos(center, 9, 26, 5.5);
-    const out = this.createOneShotOutput(pos, 6, 42, 1.1, 0.42);
+    const out = this.createOneShotOutput(pos, 6, 42, 1.1, 0.42, this.wildlifeOcclusionFilter ?? this.ambientGain ?? undefined);
     if (!out) return;
 
     const notes = 2 + Math.floor(Math.random() * 3);
@@ -1640,7 +2024,7 @@ export class AudioEngine implements IAudioEngine {
     const ctx = this.ctx;
     const now = ctx.currentTime;
     const pos = this.randomSurroundPos(center, 4, 15, 0.2);
-    const out = this.createOneShotOutput(pos, 3, 24, 1.4, 0.18);
+    const out = this.createOneShotOutput(pos, 3, 24, 1.4, 0.18, this.wildlifeOcclusionFilter ?? this.ambientGain ?? undefined);
     if (!out) return;
 
     const freq = 4250 + Math.random() * 700;
@@ -1910,13 +2294,13 @@ export class AudioEngine implements IAudioEngine {
       if (this.summitBeaconAuraTimer <= 0) {
         this.summitBeaconAuraTimer = 11.0 + Math.random() * 6.0;
         const summitDist = Math.hypot(
-          frame.playerPos.x - SUMMIT_BEACON_POS.x,
-          frame.playerPos.z - SUMMIT_BEACON_POS.z
+          frame.playerPos.x - this.summitBeaconPos.x,
+          frame.playerPos.z - this.summitBeaconPos.z
         );
-        if (summitDist < 42) {
-          const fade = clamp(1 - summitDist / 45, 0.25, 1.0);
-          this.playAlpinePadChord(this.musicGain, CHORD_SUMMIT_SWELL_1.slice(2), this.ctx.currentTime + 0.1, 2.2, 4.5, 4.5, 0.1 * fade);
-          this.playPluckedAlpineNote(this.musicGain, 587.33, this.ctx.currentTime + 0.6, 3.8, 0.09 * fade, 0.9);
+        if (summitDist < 48) {
+          const fade = clamp(1 - summitDist / 50, 0.25, 1.0);
+          this.playAlpinePadChord(this.musicGain, CHORD_SUMMIT_DMAJ9.slice(2), this.ctx.currentTime + 0.1, 2.2, 4.5, 4.5, 0.11 * fade);
+          this.playPluckedAlpineNote(this.musicGain, 587.33, this.ctx.currentTime + 0.6, 3.8, 0.1 * fade, 0.9);
         }
       }
     }
@@ -2164,6 +2548,175 @@ export class AudioEngine implements IAudioEngine {
     }
   }
 
+  /**
+   * Deep resonant cast-bronze alpine bell synthesizer with authentic inharmonic partials
+   * (hum 0.5x, prime 1.0x, tierce 2.756x, quint 4.07x, nominal 5.404x) — for the 12s Summit Beacon Symphony & discovery chimes!
+   */
+  private playBronzeAlpineBell(
+    dest: AudioNode | OneShotOutput,
+    freq: number,
+    t0: number,
+    dur: number,
+    vol: number
+  ): void {
+    if (!this.ctx || this.ctx.state === 'closed') return;
+    const ctx = this.ctx;
+    const target = this.resolveDest(dest);
+    const safeDur = Math.max(0.8, dur);
+    const safeVol = Math.max(0.01, vol);
+
+    const partials: Array<{ ratio: number; amp: number; decayScale: number; type: OscillatorType }> = [
+      { ratio: 0.5, amp: 0.34, decayScale: 1.0, type: 'sine' },
+      { ratio: 1.0, amp: 0.56, decayScale: 0.92, type: 'triangle' },
+      { ratio: 2.0, amp: 0.28, decayScale: 0.72, type: 'sine' },
+      { ratio: 2.756, amp: 0.19, decayScale: 0.48, type: 'sine' }, // Classic bronze bell minor-third tierce
+      { ratio: 4.07, amp: 0.11, decayScale: 0.32, type: 'sine' }, // Resonant bell quint
+      { ratio: 5.404, amp: 0.06, decayScale: 0.2, type: 'sine' }, // Bell shimmer nominal
+    ];
+
+    const bellMaster = ctx.createGain();
+    bellMaster.gain.value = 1.0;
+    const bellLp = ctx.createBiquadFilter();
+    bellLp.type = 'lowpass';
+    bellLp.frequency.setValueAtTime(clamp(freq * 8.5, 1200, 6800), t0);
+    bellLp.frequency.exponentialRampToValueAtTime(Math.max(360, freq * 1.8), t0 + safeDur * 0.85);
+    bellLp.Q.value = 0.55;
+    bellMaster.connect(bellLp).connect(target);
+
+    if ('input' in dest) dest.remaining += 1;
+    let remainingPartials = partials.length;
+
+    for (const p of partials) {
+      const pFreq = freq * p.ratio;
+      if (pFreq > 14000) {
+        remainingPartials -= 1;
+        continue;
+      }
+      const pDur = Math.max(0.25, safeDur * p.decayScale);
+      const osc = ctx.createOscillator();
+      osc.type = p.type;
+      osc.frequency.setValueAtTime(pFreq * 1.003, t0);
+      osc.frequency.exponentialRampToValueAtTime(pFreq, t0 + 0.06);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t0);
+      env.gain.linearRampToValueAtTime(safeVol * p.amp, t0 + 0.014);
+      env.gain.exponentialRampToValueAtTime(0.0001, t0 + pDur);
+
+      osc.connect(env).connect(bellMaster);
+      this.trackOneShot(1);
+      osc.start(t0);
+      osc.stop(t0 + pDur + 0.02);
+      osc.onended = () => {
+        this.activeOneShots = Math.max(0, this.activeOneShots - 1);
+        try {
+          osc.disconnect();
+          env.disconnect();
+        } catch {
+          // ignore
+        }
+        remainingPartials -= 1;
+        if (remainingPartials <= 0) {
+          try {
+            bellMaster.disconnect();
+            bellLp.disconnect();
+          } catch {
+            // ignore
+          }
+          if ('input' in dest) this.finishOneShotVoice(dest);
+        }
+      };
+    }
+    if (remainingPartials <= 0) {
+      if ('input' in dest) this.finishOneShotVoice(dest);
+    }
+  }
+
+  /**
+   * Soaring warm alpine brass / French horn swell with resonant horn-bell filter sweep!
+   */
+  private playAlpineBrassSwell(
+    dest: AudioNode | OneShotOutput,
+    freqs: number[],
+    t0: number,
+    attack: number,
+    hold: number,
+    release: number,
+    vol: number
+  ): void {
+    if (!this.ctx || this.ctx.state === 'closed') return;
+    const ctx = this.ctx;
+    const target = this.resolveDest(dest);
+    const totalDur = attack + hold + release;
+    const voiceVol = vol / Math.sqrt(Math.max(1, freqs.length));
+
+    // French horn formant-like sweeping lowpass + warm peak
+    const hornFilter = ctx.createBiquadFilter();
+    hornFilter.type = 'lowpass';
+    hornFilter.frequency.setValueAtTime(190, t0);
+    hornFilter.frequency.exponentialRampToValueAtTime(1480, t0 + attack * 1.1);
+    hornFilter.frequency.exponentialRampToValueAtTime(320, t0 + totalDur);
+    hornFilter.Q.value = 1.35;
+
+    const hornEnv = ctx.createGain();
+    hornEnv.gain.setValueAtTime(0.0001, t0);
+    hornEnv.gain.linearRampToValueAtTime(vol, t0 + attack);
+    hornEnv.gain.setValueAtTime(vol * 0.9, t0 + attack + hold);
+    hornEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + totalDur);
+
+    hornFilter.connect(hornEnv).connect(target);
+
+    const oscs: OscillatorNode[] = [];
+    for (let i = 0; i < freqs.length; i++) {
+      const f = freqs[i];
+      const oSaw = ctx.createOscillator();
+      oSaw.type = 'sawtooth';
+      oSaw.frequency.setValueAtTime(f * 0.998, t0);
+      const gSaw = ctx.createGain();
+      gSaw.gain.value = voiceVol * 0.34;
+      oSaw.connect(gSaw).connect(hornFilter);
+
+      const oTri = ctx.createOscillator();
+      oTri.type = 'triangle';
+      oTri.frequency.setValueAtTime(f * 1.002, t0);
+      const gTri = ctx.createGain();
+      gTri.gain.value = voiceVol * 0.72;
+      oTri.connect(gTri).connect(hornFilter);
+
+      oscs.push(oSaw, oTri);
+      this.trackOneShot(2);
+      oSaw.start(t0);
+      oTri.start(t0);
+      oSaw.stop(t0 + totalDur + 0.04);
+      oTri.stop(t0 + totalDur + 0.04);
+    }
+
+    if (oscs.length > 0) {
+      if ('input' in dest) dest.remaining += 1;
+      let done = 0;
+      for (const o of oscs) {
+        o.onended = () => {
+          this.activeOneShots = Math.max(0, this.activeOneShots - 1);
+          try {
+            o.disconnect();
+          } catch {
+            // ignore
+          }
+          done += 1;
+          if (done === oscs.length) {
+            try {
+              hornFilter.disconnect();
+              hornEnv.disconnect();
+            } catch {
+              // ignore
+            }
+            if ('input' in dest) this.finishOneShotVoice(dest);
+          }
+        };
+      }
+    }
+  }
+
   // ============================================================================
   // All 24 ActionSoundId Procedural Effects (Rich Layered Foley, Leak-Free!)
   // ============================================================================
@@ -2354,13 +2907,10 @@ export class AudioEngine implements IAudioEngine {
         break;
       }
       case 'discovery': {
-        // Serene, breathtaking Firewatch-style alpine harmonic chord + plucked harp shimmer!
-        const chord = [293.66, 440.0, 587.33, 659.25, 739.99];
-        chord.forEach((freq, i) => {
-          const t0 = now + i * 0.115;
-          this.playPluckedAlpineNote(out, freq, t0, 2.8 - i * 0.16, (0.22 - i * 0.025) * volume, 0.85);
-        });
-        this.releaseOneShotWhenDone(out);
+        // Delegate cleanly to warm chiming alpine harmonic triad playDiscoveryChord(pos)!
+        out.remaining -= 1; // release unused shell before delegating
+        this.finishOneShotVoice(out);
+        this.playDiscoveryChord(spatial);
         break;
       }
       case 'ui_click': {
@@ -2393,9 +2943,11 @@ export class AudioEngine implements IAudioEngine {
     refDist: number,
     maxDist: number,
     rolloff: number,
-    reverbAmount = 0.14
+    reverbAmount = 0.14,
+    customDest?: AudioNode
   ): OneShotOutput | null {
-    if (!this.ctx || !this.sfxGain) return null;
+    const destNode = customDest ?? this.sfxGain;
+    if (!this.ctx || !destNode) return null;
     const ctx = this.ctx;
     const input = ctx.createGain();
     input.gain.value = 1.0;
@@ -2405,14 +2957,14 @@ export class AudioEngine implements IAudioEngine {
     if (pos) {
       panner = this.createSpatialPanner(pos, refDist, maxDist, rolloff);
       input.connect(panner);
-      panner.connect(this.sfxGain);
+      panner.connect(destNode);
       if (this.reverbSend && reverbAmount > 0.01) {
         rGain = ctx.createGain();
         rGain.gain.value = reverbAmount;
         panner.connect(rGain).connect(this.reverbSend);
       }
     } else {
-      input.connect(this.sfxGain);
+      input.connect(destNode);
       if (this.reverbSend && reverbAmount > 0.01) {
         rGain = ctx.createGain();
         rGain.gain.value = reverbAmount;
@@ -2577,7 +3129,14 @@ export class AudioEngine implements IAudioEngine {
     src.start(t0, offset, dur + 0.02);
   }
 
-  private findNearestCreekPointAndDistance(pos: Vec3): { x: number; y: number; z: number; dist: number; rapid: number } {
+  private findNearestCreekPointAndDistance(pos: Vec3): {
+    x: number;
+    y: number;
+    z: number;
+    dist: number;
+    rapid: number;
+    t: number;
+  } {
     let bestDistSq = Infinity;
     let bestX: number = WORLD_CONFIG.CREEK_END.x;
     let bestY = 0.2;
@@ -2607,6 +3166,6 @@ export class AudioEngine implements IAudioEngine {
 
     // Cascade rapids near t ~0.33 and t ~0.58
     const rapid = Math.exp(-Math.pow((bestT - 0.33) / 0.12, 2)) + Math.exp(-Math.pow((bestT - 0.58) / 0.12, 2));
-    return { x: bestX, y: bestY, z: bestZ, dist: Math.sqrt(bestDistSq), rapid: clamp(rapid, 0, 1) };
+    return { x: bestX, y: bestY, z: bestZ, dist: Math.sqrt(bestDistSq), rapid: clamp(rapid, 0, 1), t: bestT };
   }
 }

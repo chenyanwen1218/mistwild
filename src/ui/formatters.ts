@@ -11,21 +11,33 @@ import type {
   WeatherType,
 } from '../types/game';
 
-export const WEATHER_LABELS: Record<WeatherType, string> = {
+export type ExtendedWeather = WeatherType | 'snow';
+
+export const WEATHER_LABELS: Record<ExtendedWeather, string> = {
   clear: '晴朗',
   misty: '晨雾',
   overcast: '阴云',
   rain: '山雨',
   storm: '雷暴',
+  snow: '飘雪',
 };
 
-export const WEATHER_EN: Record<WeatherType, string> = {
+export const WEATHER_EN: Record<ExtendedWeather, string> = {
   clear: 'CLEAR',
   misty: 'MIST',
   overcast: 'OVERCAST',
   rain: 'RAIN',
   storm: 'STORM',
+  snow: 'SNOW',
 };
+
+export function getWeatherLabel(weather: WeatherType | string): string {
+  return WEATHER_LABELS[weather as ExtendedWeather] ?? '晴朗';
+}
+
+export function getWeatherEn(weather: WeatherType | string): string {
+  return WEATHER_EN[weather as ExtendedWeather] ?? 'CLEAR';
+}
 
 export const QUALITY_LABELS: Record<QualityPreset, { zh: string; en: string }> = {
   balanced: { zh: '均衡', en: 'BALANCED' },
@@ -68,7 +80,7 @@ export const EXTRA_ITEM_NAMES: Record<string, string> = {
   berry: '高山越橘',
   mushroom: '松茸菌菇',
   herb: '雾岭草药',
-  raw_meat: '生鹿肉',
+  raw_meat: '生兽肉',
   cooked_meat: '炙烤兽肉',
   raw_fish: '鲜湖鱼',
   cooked_fish: '炙烤湖鱼',
@@ -76,31 +88,101 @@ export const EXTRA_ITEM_NAMES: Record<string, string> = {
   bow: '反曲猎弓',
   arrow: '燧石箭矢',
   torch: '松脂火把',
-  canteen: '旅行水壶',
+  canteen: '皮质水壶',
   boiled_water: '煮沸净水',
   deer_hide: '柔韧鹿皮',
   deer_cloak: '鹿皮披肩',
   alpine_poncho: '防雨斗篷',
   fur_wrap: '皮草护腕',
-  warm_cloak: '保暖斗篷',
-  wool_cloak: '羊毛斗篷',
-  rain_poncho: '油布雨披',
 };
 
-export const CLOTHING_ITEM_META: Record<
-  string,
-  { name: string; short: string; warmthBonus: number; rainProof?: boolean }
-> = {
-  deer_cloak: { name: '鹿皮披肩', short: '鹿皮披肩', warmthBonus: 14, rainProof: false },
-  warm_cloak: { name: '保暖斗篷', short: '保暖斗篷', warmthBonus: 14, rainProof: false },
-  wool_cloak: { name: '羊毛斗篷', short: '羊毛斗篷', warmthBonus: 12, rainProof: false },
-  alpine_poncho: { name: '防雨斗篷', short: '防雨斗篷', warmthBonus: 8, rainProof: true },
-  rain_poncho: { name: '油布雨披', short: '油布雨披', warmthBonus: 6, rainProof: true },
-  fur_wrap: { name: '皮草护腕', short: '皮草护腕', warmthBonus: 7, rainProof: false },
+export type ClothingSlotKey = 'deer_cloak' | 'alpine_poncho' | 'fur_wrap';
+
+export interface ClothingItemMeta {
+  id: ClothingSlotKey;
+  slotKey: ClothingSlotKey;
+  slotName: string;
+  name: string;
+  short: string;
+  /** Exact ambient warmth retention in °C matching catalog.ts (NO exaggerated +14° lies!) */
+  warmthRetentionC: number;
+  /** Backwards-compatible numeric warmth field (exact °C value) */
+  warmthBonus: number;
+  /** Exact rain protection % matching catalog.ts (0..100) */
+  rainProtectionPct: number;
+  /** Exact wind chill resistance % matching catalog.ts (0..100) */
+  windResistPct: number;
+  rainProof: boolean;
+  /** Concise truthful badge e.g. "+4.8°C 保暖", "68% 防雨", "+3.0°C 抗风寒" */
+  bonusText: string;
+  shortBonus: string;
+  statDesc: string;
+}
+
+/**
+ * Truthful clothing bonus metadata aligned 1:1 with src/survival/catalog.ts CLOTHING_BONUSES:
+ * - deer_cloak:    +4.8°C 保暖 (25% 防雨, 42% 抗风寒)
+ * - alpine_poncho: 68% 防雨 (+2.2°C 保暖, 35% 抗风寒)
+ * - fur_wrap:      +3.0°C 抗风寒 (15% 防雨, 减缓失温)
+ */
+export const CLOTHING_SLOTS_ORDER: readonly ClothingSlotKey[] = ['deer_cloak', 'alpine_poncho', 'fur_wrap'] as const;
+
+export const CLOTHING_ITEM_META: Record<string, ClothingItemMeta> = {
+  deer_cloak: {
+    id: 'deer_cloak',
+    slotKey: 'deer_cloak',
+    slotName: '披肩护甲',
+    name: '鹿皮披肩',
+    short: '鹿皮披肩',
+    warmthRetentionC: 4.8,
+    warmthBonus: 4.8,
+    rainProtectionPct: 25,
+    windResistPct: 42,
+    rainProof: false,
+    bonusText: '+4.8°C 保暖',
+    shortBonus: '+4.8°C',
+    statDesc: '+4.8°C 保暖 · 抗风寒 42%',
+  },
+  alpine_poncho: {
+    id: 'alpine_poncho',
+    slotKey: 'alpine_poncho',
+    slotName: '防雨油布',
+    name: '防雨斗篷',
+    short: '防雨斗篷',
+    warmthRetentionC: 2.2,
+    warmthBonus: 2.2,
+    rainProtectionPct: 68,
+    windResistPct: 35,
+    rainProof: true,
+    bonusText: '68% 防雨',
+    shortBonus: '68% 防雨',
+    statDesc: '68% 防雨隔湿 · +2.2°C 保暖',
+  },
+  fur_wrap: {
+    id: 'fur_wrap',
+    slotKey: 'fur_wrap',
+    slotName: '护腕皮草',
+    name: '皮草护腕',
+    short: '皮草护腕',
+    warmthRetentionC: 3.0,
+    warmthBonus: 3.0,
+    rainProtectionPct: 15,
+    windResistPct: 32,
+    rainProof: false,
+    bonusText: '+3.0°C 抗风寒',
+    shortBonus: '+3.0°C',
+    statDesc: '+3.0°C 抗风寒 · 减缓失温',
+  },
 };
 
 export function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+export function formatTempDelta(deltaC: number): string {
+  const rounded = Math.round(deltaC * 10) / 10;
+  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  return `+${text}°C`;
 }
 
 export function formatTimeOfDay(hours: number): string {
@@ -121,10 +203,12 @@ export function formatTemperature(tempC: number): string {
 }
 
 export function formatWeatherTimePoetry(atmo: AtmosphereState): string {
-  if (atmo.weather === 'storm') return '雷暴交加';
-  if (atmo.weather === 'rain') return atmo.isNight ? '雨夜篝火' : '山雨淅沥';
-  if (atmo.weather === 'misty') return atmo.isNight ? '夜雾弥漫' : '清晨薄雾';
-  if (atmo.weather === 'overcast') return '阴云低垂';
+  const w = atmo.weather as ExtendedWeather;
+  if (w === 'snow') return atmo.isNight ? '星夜飞雪' : '高山飘雪';
+  if (w === 'storm') return '雷暴交加';
+  if (w === 'rain') return atmo.isNight ? '雨夜篝火' : '山雨淅沥';
+  if (w === 'misty') return atmo.isNight ? '夜雾弥漫' : '清晨薄雾';
+  if (w === 'overcast') return '阴云低垂';
   const h = atmo.timeOfDay;
   if (h >= 4.8 && h < 7.8) return '破晓微光';
   if (h >= 7.8 && h < 11.2) return '晴朗清晨';
@@ -188,31 +272,54 @@ export function formatDistance(meters: number): string {
 
 export interface CanteenReadout {
   owned: boolean;
+  /** Safe/boiled charges currently inside crafted canteen (null if canteen unmade) */
   charges: number | null;
+  /** Unboiled raw water charges currently inside crafted canteen (0..3) */
+  rawCharges: number;
   maxCharges: number;
   boiledCount: number;
+  /** Explicit canteen ownership/state label, e.g. "水壶：未制作" or "水壶：已空" */
+  statusLabel: string;
+  /** Explicit boiled water count label, e.g. "煮沸净水 ×1" */
+  waterLabel: string;
+  /** Full unambiguous combined label for backpack canteen slot */
   label: string;
+  /** Concise unambiguous label for HUD slot 5 (zero clipping!) */
   shortLabel: string;
   isEmpty: boolean;
+  hasRawWater: boolean;
 }
 
 export function extractCanteenReadout(snapshot: GameSnapshot): CanteenReadout {
   const inv = snapshot.inventory as GameSnapshot['inventory'] & {
     canteenCharges?: number;
+    canteenRawCharges?: number;
     maxCanteenCharges?: number;
   };
   const snapExt = snapshot as GameSnapshot & {
     canteenCharges?: number;
+    canteenRawCharges?: number;
     maxCanteenCharges?: number;
   };
   const vitalsExt = snapshot.vitals as SurvivalVitals & {
     canteenCharges?: number;
+    canteenRawCharges?: number;
     maxCanteenCharges?: number;
   };
 
   const owned = (inv?.items?.canteen || 0) > 0;
-  const boiledCount = inv?.items?.boiled_water || 0;
-  const rawCharges =
+  const boiledCount = Math.max(0, Math.round(inv?.items?.boiled_water || 0));
+  const rawChargesRaw =
+    typeof snapExt.canteenRawCharges === 'number'
+      ? snapExt.canteenRawCharges
+      : typeof inv?.canteenRawCharges === 'number'
+      ? inv.canteenRawCharges
+      : typeof vitalsExt?.canteenRawCharges === 'number'
+      ? vitalsExt.canteenRawCharges
+      : 0;
+  const rawCharges = owned ? Math.max(0, Math.round(rawChargesRaw)) : 0;
+
+  const safeChargesRaw =
     typeof snapExt.canteenCharges === 'number'
       ? snapExt.canteenCharges
       : typeof inv?.canteenCharges === 'number'
@@ -220,68 +327,156 @@ export function extractCanteenReadout(snapshot: GameSnapshot): CanteenReadout {
       : typeof vitalsExt?.canteenCharges === 'number'
       ? vitalsExt.canteenCharges
       : null;
+
   const maxCharges = Math.max(
     1,
     Math.round(snapExt.maxCanteenCharges ?? inv?.maxCanteenCharges ?? vitalsExt?.maxCanteenCharges ?? 3)
   );
 
-  const charges = owned && rawCharges !== null ? clamp(Math.round(rawCharges), 0, maxCharges) : null;
+  const charges =
+    owned && safeChargesRaw !== null
+      ? clamp(Math.round(safeChargesRaw), 0, maxCharges)
+      : null;
+  const hasRawWater = owned && rawCharges > 0;
 
   if (!owned) {
+    const waterLabel = boiledCount > 0 ? `煮沸净水 ×${boiledCount}` : '暂无煮沸净水';
+    const statusLabel = '水壶：未制作';
     return {
       owned: false,
       charges: null,
+      rawCharges: 0,
       maxCharges,
       boiledCount,
-      label: boiledCount > 0 ? `未制水壶 · 净水×${boiledCount}` : '未制作水壶',
-      shortLabel: boiledCount > 0 ? `净水×${boiledCount}` : '未制作',
+      statusLabel,
+      waterLabel,
+      label: boiledCount > 0 ? `${waterLabel} · ${statusLabel}` : statusLabel,
+      shortLabel: boiledCount > 0 ? `未制壶·净水${boiledCount}` : '水壶未制作',
       isEmpty: boiledCount === 0,
+      hasRawWater: false,
+    };
+  }
+
+  if (hasRawWater) {
+    const safePart = charges !== null && charges > 0 ? `洁净 ${charges}/${maxCharges} · ` : '';
+    const waterLabel = `生水 ×${rawCharges}/${maxCharges}`;
+    const statusLabel = charges !== null && charges > 0 ? `洁净 ${charges}/${maxCharges}` : '需营火煮沸';
+    const label =
+      charges !== null && charges > 0
+        ? `${safePart}未煮沸生水 ${rawCharges}/${maxCharges}`
+        : `壶内生湖水 ×${rawCharges}/${maxCharges} · 营火煮沸更安全`;
+    const shortLabel =
+      charges !== null && charges > 0
+        ? `净${charges}·生${rawCharges}`
+        : `生水 ${rawCharges}/${maxCharges}`;
+    return {
+      owned: true,
+      charges,
+      rawCharges,
+      maxCharges,
+      boiledCount,
+      statusLabel,
+      waterLabel,
+      label,
+      shortLabel,
+      isEmpty: false,
+      hasRawWater: true,
     };
   }
 
   if (charges !== null) {
     const isEmpty = charges <= 0 && boiledCount <= 0;
+    const statusLabel = charges > 0 ? `水壶水量 ${charges}/${maxCharges}` : '水壶：已空';
+    const waterLabel =
+      boiledCount > 0
+        ? `煮沸净水 ×${boiledCount}`
+        : charges > 0
+        ? `洁净饮水 ×${charges}`
+        : '湖畔/山溪按 [E] 装满';
     const shortLabel =
-      boiledCount > 0 ? `水量 ${charges}/${maxCharges} · 净水×${boiledCount}` : `水量 ${charges}/${maxCharges}`;
+      boiledCount > 0
+        ? charges > 0
+          ? `${charges}/${maxCharges}·净${boiledCount}`
+          : `空壶·净${boiledCount}`
+        : charges > 0
+        ? `水量 ${charges}/${maxCharges}`
+        : '水壶已空';
     return {
       owned: true,
       charges,
+      rawCharges: 0,
       maxCharges,
       boiledCount,
+      statusLabel,
+      waterLabel,
       label:
         charges > 0
           ? boiledCount > 0
-            ? `水量 ${charges}/${maxCharges} · 净水×${boiledCount}`
-            : `储水 ${charges}/${maxCharges} 份`
+            ? `水量 ${charges}/${maxCharges} · 煮沸净水 ×${boiledCount}`
+            : `水壶水量 ${charges}/${maxCharges} · 洁净可饮`
           : boiledCount > 0
-          ? `壶已空 · 净水×${boiledCount}`
-          : '水壶已空 · 需至湖畔装水',
+          ? `水壶：已空 · 煮沸净水 ×${boiledCount}`
+          : '水壶：已空 · 湖畔/山溪按 [E] 装满',
       shortLabel,
-      isEmpty: charges <= 0,
+      isEmpty,
+      hasRawWater: false,
     };
   }
 
   return {
     owned: true,
     charges: null,
+    rawCharges: 0,
     maxCharges,
     boiledCount,
-    label: boiledCount > 0 ? `水壶就绪 · 净水×${boiledCount}` : '水壶就绪 · 可湖畔饮水',
-    shortLabel: boiledCount > 0 ? `净水×${boiledCount}` : '已备水',
+    statusLabel: '水壶：已备',
+    waterLabel: boiledCount > 0 ? `煮沸净水 ×${boiledCount}` : '可湖畔补水',
+    label: boiledCount > 0 ? `水壶：已备 · 煮沸净水 ×${boiledCount}` : '水壶：已备 · 可湖畔/山溪装满',
+    shortLabel: boiledCount > 0 ? `净水×${boiledCount}` : '水壶就绪',
     isEmpty: false,
+    hasRawWater: false,
   };
 }
 
 export interface WarmthGearBadge {
   id: string;
+  slotKey?: ClothingSlotKey;
   name: string;
+  slotName: string;
+  /** Exact °C ambient warmth retention */
+  warmthRetentionC: number;
+  /** Backwards-compatible numeric value (exact °C) */
   warmthBonus: number;
+  rainProtectionPct: number;
+  windResistPct: number;
   rainProof: boolean;
+  /** Truthful bonus text matching catalog.ts, e.g. "+4.8°C 保暖" / "68% 防雨" / "+3.0°C 抗风寒" */
+  bonusText: string;
+  shortBonus: string;
+  statDesc: string;
+  equipped: boolean;
+}
+
+export interface ClothingSlotView extends WarmthGearBadge {
+  slotKey: ClothingSlotKey;
+  slotName: string;
+  equipped: boolean;
 }
 
 export interface ClothingReadout {
   items: WarmthGearBadge[];
+  /** Always contains all 3 canonical alpine clothing slots in display order */
+  slots: ClothingSlotView[];
+  /** Exact total °C ambient warmth retention (e.g. 0, 4.8, 3.0, 2.2, 7.8, 10.0) */
+  totalWarmthC: number;
+  /** Backwards-compatible numeric total warmth bonus (exact °C) */
   totalWarmthBonus: number;
+  /** Truthful formatted total warmth string, e.g. "+4.8°C" or "" if none */
+  totalWarmthLabel: string;
+  /** Max rain protection % across worn gear (0..100) */
+  rainProtectionPct: number;
+  /** Combined wind chill resistance % across worn gear (0..100) */
+  windResistPct: number;
   rainProtection: boolean;
   summaryText: string;
 }
@@ -298,41 +493,31 @@ export function isClothingItem(id: string, def?: ItemDefinition): boolean {
 
 export function extractClothingReadout(snapshot: GameSnapshot): ClothingReadout {
   const snapExt = snapshot as GameSnapshot & {
-    clothing?: string[] | Record<string, boolean> | { cloak?: boolean; poncho?: boolean; gloves?: boolean; warmthBonus?: number; rainProtection?: boolean };
+    clothing?: string[] | Record<string, boolean> | { deer_cloak?: boolean; alpine_poncho?: boolean; fur_wrap?: boolean; warmthRetentionC?: number; warmthBonus?: number; rainProtection?: number | boolean };
     equippedClothing?: string[] | Record<string, boolean>;
     warmthGear?: string[];
     clothingWarmthBonus?: number;
-    rainProtection?: boolean;
+    rainProtection?: number | boolean;
   };
   const vitalsExt = snapshot.vitals as SurvivalVitals & {
     clothingWarmthBonus?: number;
     warmthBonus?: number;
-    rainProtection?: boolean;
-    equippedClothing?: string[];
+    rainProtection?: number | boolean;
+    equippedClothing?: string[] | Record<string, boolean>;
   };
 
-  const ownedIds = new Set<string>();
+  const equippedIds = new Set<string>();
 
-  // 1. Inspect inventory items for crafted/owned warmth gear
-  const itemsMap = snapshot.inventory?.items as Record<string, number> | undefined;
-  if (itemsMap) {
-    for (const [id, count] of Object.entries(itemsMap)) {
-      if (count > 0 && (CLOTHING_ITEM_META[id] || isClothingItem(id))) {
-        ownedIds.add(id);
-      }
-    }
-  }
-
-  // 2. Inspect explicit snapshot clothing arrays / maps if supplied by SurvivalSystem
+  // 1. Inspect explicit snapshot clothing map/arrays first (SurvivalSystem authoritative state)
   const collectList = (src: unknown) => {
     if (!src) return;
     if (Array.isArray(src)) {
       for (const item of src) {
-        if (typeof item === 'string' && item) ownedIds.add(item);
+        if (typeof item === 'string' && item) equippedIds.add(item);
       }
     } else if (typeof src === 'object') {
       for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-        if (v === true) ownedIds.add(k);
+        if (v === true && CLOTHING_ITEM_META[k]) equippedIds.add(k);
       }
     }
   };
@@ -341,42 +526,86 @@ export function extractClothingReadout(snapshot: GameSnapshot): ClothingReadout 
   collectList(snapExt.warmthGear);
   collectList(vitalsExt.equippedClothing);
 
-  const badges: WarmthGearBadge[] = [];
-  let totalWarmthBonus = 0;
-  let rainProtection = Boolean(snapExt.rainProtection || vitalsExt.rainProtection);
-
-  for (const id of ownedIds) {
-    const meta = CLOTHING_ITEM_META[id];
-    const def = snapshot.itemDefs?.[id as ItemId];
-    const name = meta?.name || def?.name || EXTRA_ITEM_NAMES[id] || id;
-    const warmthBonus = meta?.warmthBonus ?? (id.includes('cloak') ? 14 : id.includes('poncho') ? 8 : 6);
-    const isRain = Boolean(meta?.rainProof || id.includes('poncho'));
-    if (isRain) rainProtection = true;
-    totalWarmthBonus += warmthBonus;
-    badges.push({ id, name, warmthBonus, rainProof: isRain });
-  }
-
-  const explicitBonus = snapExt.clothingWarmthBonus ?? vitalsExt.clothingWarmthBonus ?? vitalsExt.warmthBonus;
-  if (typeof explicitBonus === 'number' && explicitBonus > totalWarmthBonus) {
-    totalWarmthBonus = Math.round(explicitBonus);
-  }
-
-  if (typeof snapExt.clothing === 'object' && snapExt.clothing && !Array.isArray(snapExt.clothing)) {
-    const cObj = snapExt.clothing as { warmthBonus?: number; rainProtection?: boolean };
-    if (typeof cObj.warmthBonus === 'number' && cObj.warmthBonus > totalWarmthBonus) {
-      totalWarmthBonus = Math.round(cObj.warmthBonus);
+  // 2. Also check inventory counts in case caller didn't populate snapshot.clothing map
+  const itemsMap = snapshot.inventory?.items as Record<string, number> | undefined;
+  if (itemsMap) {
+    for (const [id, count] of Object.entries(itemsMap)) {
+      if (count > 0 && CLOTHING_ITEM_META[id]) {
+        equippedIds.add(id);
+      }
     }
-    if (cObj.rainProtection) rainProtection = true;
   }
 
+  const slots: ClothingSlotView[] = CLOTHING_SLOTS_ORDER.map((slotKey) => {
+    const meta = CLOTHING_ITEM_META[slotKey];
+    const def = snapshot.itemDefs?.[slotKey as ItemId];
+    const equipped = equippedIds.has(slotKey);
+    return {
+      id: slotKey,
+      slotKey,
+      slotName: meta.slotName,
+      name: def?.name || meta.name,
+      warmthRetentionC: meta.warmthRetentionC,
+      warmthBonus: meta.warmthBonus,
+      rainProtectionPct: meta.rainProtectionPct,
+      windResistPct: meta.windResistPct,
+      rainProof: meta.rainProof,
+      bonusText: meta.bonusText,
+      shortBonus: meta.shortBonus,
+      statDesc: meta.statDesc,
+      equipped,
+    };
+  });
+
+  const badges: WarmthGearBadge[] = [];
+  let totalWarmthC = 0;
+  let rainProtectionPct = 0;
+  let windResistPct = 0;
+
+  for (const s of slots) {
+    if (!s.equipped) continue;
+    totalWarmthC += s.warmthRetentionC;
+    rainProtectionPct = Math.max(rainProtectionPct, s.rainProtectionPct);
+    windResistPct = Math.min(80, windResistPct + Math.round(s.windResistPct * 0.5) + (s.slotKey === 'deer_cloak' ? 21 : 0));
+    badges.push(s);
+  }
+
+  // Check explicit numeric values if supplied by SurvivalSystem
+  const explicitWarmth = snapExt.clothingWarmthBonus ?? vitalsExt.clothingWarmthBonus;
+  if (typeof explicitWarmth === 'number' && explicitWarmth >= 0 && explicitWarmth <= 16 && explicitWarmth > totalWarmthC) {
+    totalWarmthC = Math.round(explicitWarmth * 10) / 10;
+  }
+  if (typeof snapExt.rainProtection === 'number') {
+    rainProtectionPct = Math.max(rainProtectionPct, Math.round(snapExt.rainProtection * 100));
+  } else if (typeof snapExt.clothing === 'object' && snapExt.clothing && !Array.isArray(snapExt.clothing)) {
+    const cObj = snapExt.clothing as { warmthRetentionC?: number; warmthBonus?: number; rainProtection?: number | boolean };
+    const cw = cObj.warmthRetentionC ?? cObj.warmthBonus;
+    if (typeof cw === 'number' && cw >= 0 && cw <= 16 && cw > totalWarmthC) {
+      totalWarmthC = Math.round(cw * 10) / 10;
+    }
+    if (typeof cObj.rainProtection === 'number') {
+      rainProtectionPct = Math.max(rainProtectionPct, Math.round(cObj.rainProtection * 100));
+    } else if (cObj.rainProtection === true && rainProtectionPct < 68) {
+      rainProtectionPct = 68;
+    }
+  }
+
+  totalWarmthC = Math.round(totalWarmthC * 10) / 10;
+  const rainProtection = rainProtectionPct >= 50;
+  const totalWarmthLabel = totalWarmthC > 0 ? formatTempDelta(totalWarmthC) : '';
   const summaryText =
     badges.length > 0
-      ? badges.map((b) => b.name).join(' · ')
-      : '单层秋装 · 可缝制御寒衣物';
+      ? badges.map((b) => `${b.name}（${b.bonusText}）`).join(' · ')
+      : '单层秋装 · 可缝制御寒与防雨衣物';
 
   return {
     items: badges,
-    totalWarmthBonus,
+    slots,
+    totalWarmthC,
+    totalWarmthBonus: totalWarmthC,
+    totalWarmthLabel,
+    rainProtectionPct,
+    windResistPct,
     rainProtection,
     summaryText,
   };
@@ -412,29 +641,36 @@ export function getVitalStatusChips(
     const rainProof = Boolean(extra?.clothing?.rainProtection);
     chips.push({
       id: 'wet',
-      label: rainProof ? '雨披隔湿' : '衣物潮湿',
+      label: rainProof ? '斗篷隔湿' : '衣物潮湿',
       tone: rainProof ? 'info' : 'frost',
     });
   }
   if (vitals.exhausted) {
     chips.push({ id: 'exhausted', label: '体力透支', tone: 'warn' });
   }
-  if (extra?.canteen?.owned && extra.canteen.charges !== null) {
-    if (extra.canteen.charges <= 0 && extra.canteen.boiledCount <= 0) {
-      chips.push({ id: 'canteen_empty', label: '水壶空 · 湖畔补水', tone: 'warn' });
-    } else {
-      chips.push({
-        id: 'canteen_water',
-        label: `水量 ${extra.canteen.charges}/${extra.canteen.maxCharges}`,
-        tone: 'info',
-      });
+  if (extra?.canteen) {
+    const c = extra.canteen;
+    if (!c.owned && c.boiledCount > 0) {
+      chips.push({ id: 'canteen_unmade', label: `水壶未制 · 煮沸净水×${c.boiledCount}`, tone: 'info' });
+    } else if (c.hasRawWater) {
+      chips.push({ id: 'canteen_raw', label: `壶内生水×${c.rawCharges} · 宜煮沸`, tone: 'warn' });
+    } else if (c.owned && c.charges !== null) {
+      if (c.charges <= 0 && c.boiledCount <= 0) {
+        chips.push({ id: 'canteen_empty', label: '水壶空 · 湖畔补水', tone: 'warn' });
+      } else {
+        chips.push({
+          id: 'canteen_water',
+          label: `水量 ${c.charges}/${c.maxCharges}`,
+          tone: 'info',
+        });
+      }
     }
   }
   if (extra?.clothing && extra.clothing.items.length > 0) {
     for (const gear of extra.clothing.items) {
       chips.push({
         id: `gear_${gear.id}`,
-        label: gear.name,
+        label: `${gear.name} ${gear.shortBonus}`,
         tone: gear.rainProof ? 'info' : 'warm',
       });
     }

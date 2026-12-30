@@ -183,3 +183,104 @@ export function catmullRom1D(p0: number, p1: number, p2: number, p3: number, t: 
       (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
   );
 }
+
+export interface CalibratedSolarState {
+  elevation: number; // radians above horizon
+  azimuth: number;   // radians (0 = North -Z, PI/2 = East +X, PI = South +Z, 3PI/2 = West -X)
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+  isDaylight: boolean;
+}
+
+interface SolarKeyframe {
+  hour: number;
+  compassDeg: number; // 0 = North (-Z), 90 = East (+X), 180 = South (+Z), 270 = West (-X)
+  elevRad: number;
+}
+
+/**
+ * Calibrated Alpine summer solar arc:
+ * - Morning (07:27): Rises from East-Southeast (+X, +Z) so warm golden cross-light sweeps across
+ *   Spawn Overlook & Mirrorwater Tarn from the right/side — NEVER shining from North (-Z) into spawn lens!
+ * - Noon (12:30): High crisp Alpine sun in South.
+ * - Late Afternoon (16:57, Frostspire Summit): West-Northwest raking sculpted alpine relief.
+ * - Golden Hour (17:15-18:15): Low (7-10 deg, ~0.15 rad) in West-Northwest (-X, -Z), visible ahead-left
+ *   across Mirrorwater Tarn, casting Alpenglow on Dolomites peaks & liquid gold across the lake!
+ * - Night (19:45-05:15): Below horizon for deep starry alpine sky.
+ */
+const SOLAR_KEYFRAMES: ReadonlyArray<SolarKeyframe> = [
+  { hour: 0.0, compassDeg: 25.0, elevRad: -0.34 },
+  { hour: 4.8, compassDeg: 102.0, elevRad: -0.20 },
+  { hour: 5.6, compassDeg: 112.0, elevRad: 0.02 },
+  { hour: 6.3, compassDeg: 115.0, elevRad: 0.14 },
+  { hour: 7.45, compassDeg: 114.0, elevRad: 0.35 },
+  { hour: 9.5, compassDeg: 142.0, elevRad: 0.66 },
+  { hour: 12.5, compassDeg: 195.0, elevRad: 1.00 },
+  { hour: 15.0, compassDeg: 268.0, elevRad: 0.58 },
+  { hour: 16.2, compassDeg: 298.0, elevRad: 0.30 },
+  { hour: 16.95, compassDeg: 322.0, elevRad: 0.21 },
+  { hour: 17.45, compassDeg: 344.0, elevRad: 0.155 },
+  { hour: 18.15, compassDeg: 352.0, elevRad: 0.112 },
+  { hour: 18.9, compassDeg: 357.0, elevRad: -0.06 },
+  { hour: 19.6, compassDeg: 358.0, elevRad: -0.18 },
+  { hour: 22.0, compassDeg: 15.0, elevRad: -0.32 },
+  { hour: 24.0, compassDeg: 25.0, elevRad: -0.34 },
+];
+
+export function computeCalibratedSolarState(hours: number): CalibratedSolarState {
+  const h = ((hours % 24) + 24) % 24;
+
+  let k0 = SOLAR_KEYFRAMES[0];
+  let k1 = SOLAR_KEYFRAMES[SOLAR_KEYFRAMES.length - 1];
+  for (let i = 0; i < SOLAR_KEYFRAMES.length - 1; i++) {
+    if (h >= SOLAR_KEYFRAMES[i].hour && h <= SOLAR_KEYFRAMES[i + 1].hour) {
+      k0 = SOLAR_KEYFRAMES[i];
+      k1 = SOLAR_KEYFRAMES[i + 1];
+      break;
+    }
+  }
+
+  const span = Math.max(k1.hour - k0.hour, 1e-5);
+  const t = smootherstep(0, 1, clamp((h - k0.hour) / span, 0, 1));
+  const compassDeg = lerp(k0.compassDeg, k1.compassDeg, t);
+  const elevation = lerp(k0.elevRad, k1.elevRad, t);
+
+  const compassRad = (compassDeg * Math.PI) / 180;
+  // Map compass azimuth (0 = North -Z, 90 = East +X) to Three.js sunAzimuth (sin=East, -cos=North)
+  const azimuth = compassRad;
+  const cosE = Math.cos(elevation);
+  const dirX = cosE * Math.sin(azimuth);
+  const dirY = Math.sin(elevation);
+  const dirZ = -cosE * Math.cos(azimuth);
+  const invLen = 1 / Math.max(Math.hypot(dirX, dirY, dirZ), 1e-6);
+
+  return {
+    elevation,
+    azimuth,
+    dirX: dirX * invLen,
+    dirY: dirY * invLen,
+    dirZ: dirZ * invLen,
+    isDaylight: elevation > -0.05,
+  };
+}
+
+/**
+ * Calibrated luminous Alpine full/gibbous Moon direction anchored in the North-Northeast sky
+ * directly above the snow-capped Dolomites peaks in `08_night_campfire_lake.jpg`!
+ * Shared by SkyWeatherSystem (sky dome + moonlight) and WaterSystem (silver lunar lake reflection)
+ * so the visible moon in the sky and its shimmering reflection on Mirrorwater Tarn align 100%!
+ */
+export function computeCalibratedMoonDirection(hours: number): { x: number; y: number; z: number } {
+  const h = ((hours % 24) + 24) % 24;
+  // Gentle natural overnight drift centered around 22:00 so moon sits right above the NNE snow peaks
+  const rel = h >= 16 ? h - 22.0 : h + 2.0;
+  const driftX = Math.sin(rel * 0.22) * 0.055;
+  const driftY = Math.sin(rel * 0.16) * 0.022;
+
+  const mx = 0.255 + driftX;
+  const my = 0.305 + driftY;
+  const mz = -0.918;
+  const invLen = 1 / Math.max(Math.hypot(mx, my, mz), 1e-6);
+  return { x: mx * invLen, y: my * invLen, z: mz * invLen };
+}

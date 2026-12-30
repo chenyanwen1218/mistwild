@@ -7,9 +7,15 @@
 :root {
   --mw-bg-deep: #0b120f;
   --mw-bg-pine: #0e1512;
+  --mw-leather-deep: #15100c;
+  --mw-leather-mid: #241b14;
+  --mw-leather-warm: #34251a;
+  --mw-leather-rim: rgba(212, 168, 112, 0.34);
+  --mw-leather-stitch: rgba(222, 180, 124, 0.32);
+  --mw-parchment-warm: #efe0c4;
   --mw-surface-hud: linear-gradient(180deg, rgba(16, 25, 20, 0.91) 0%, rgba(10, 16, 13, 0.95) 100%);
   --mw-surface-hud-soft: linear-gradient(180deg, rgba(14, 22, 18, 0.84) 0%, rgba(9, 15, 12, 0.91) 100%);
-  --mw-surface-modal: linear-gradient(165deg, #15201b 0%, #0c1410 100%);
+  --mw-surface-modal: linear-gradient(165deg, #221a13 0%, #15100c 56%, #100c09 100%);
   --mw-border: rgba(230, 214, 186, 0.17);
   --mw-border-strong: rgba(230, 214, 186, 0.32);
   --mw-border-amber: rgba(232, 168, 85, 0.58);
@@ -200,6 +206,24 @@ body {
   animation: mwHitFlash 0.56s ease-out;
 }
 
+.mw-vignette-summit {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at 50% 8%,
+    rgba(252, 198, 108, 0.34) 0%,
+    rgba(242, 154, 62, 0.14) 38%,
+    rgba(0, 0, 0, 0) 72%
+  );
+  will-change: opacity;
+}
+
+.mw-vignette-summit.glow {
+  animation: mwSummitEdgeGlow 3.1s ease-out;
+}
+
 .mw-shutter-flash {
   position: absolute;
   inset: 0;
@@ -288,12 +312,18 @@ kbd {
 .mw-col-ico svg,
 .mw-placement-ico svg,
 .mw-gear-tile-ico svg,
-.mw-summit-flame svg,
+.mw-cloth-slot-ico svg,
+.mw-summit-crest svg,
 .mw-notes-title svg,
 .mw-lm-badge svg,
-.mw-recipe-owned svg {
+.mw-recipe-owned svg,
+.mw-cta-save-ico svg {
   width: 100%;
   height: 100%;
+}
+
+.mw-svg-illust {
+  filter: drop-shadow(0 1px 2.5px rgba(0, 0, 0, 0.52)) saturate(1.08);
 }
 
 .mw-title-telem-ico.is-night,
@@ -761,12 +791,19 @@ kbd {
   text-shadow: 0 2px 10px rgba(0, 0, 0, 0.6);
 }
 
+.mw-title-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 364px;
+}
+
 .mw-cta-start {
   display: flex;
   align-items: center;
   gap: 14px;
   width: 100%;
-  max-width: 364px;
   padding: 13px 18px;
   border-radius: var(--mw-radius);
   border: 1px solid rgba(246, 200, 126, 0.72);
@@ -781,6 +818,55 @@ kbd {
   transform: translateY(-2px);
   filter: brightness(1.06);
   box-shadow: 0 14px 38px rgba(232, 168, 85, 0.48), inset 0 1px 0 rgba(255, 248, 234, 0.72);
+}
+
+.mw-cta-continue {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 16px;
+  border-radius: var(--mw-radius);
+  border: 1px solid rgba(232, 184, 114, 0.62);
+  background: linear-gradient(135deg, rgba(58, 41, 27, 0.94) 0%, rgba(26, 20, 14, 0.96) 100%);
+  color: #f8efdf;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 232, 196, 0.18);
+  transition: transform 0.2s var(--mw-ease), border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.mw-cta-continue::before {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 7px;
+  border: 1px dashed rgba(232, 184, 114, 0.3);
+  pointer-events: none;
+}
+
+.mw-cta-continue:hover {
+  transform: translateY(-2px);
+  border-color: rgba(248, 208, 138, 0.92);
+  background: linear-gradient(135deg, rgba(76, 52, 31, 0.96) 0%, rgba(34, 25, 17, 0.98) 100%);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5), 0 0 22px rgba(232, 168, 85, 0.24);
+}
+
+.mw-cta-save-ico {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.mw-cta-continue .mw-cta-text strong {
+  font-family: var(--mw-font-serif);
+  font-size: 14.5px;
+  color: #fbeed5;
+}
+
+.mw-cta-continue .mw-cta-text small {
+  color: var(--mw-amber-bright);
+  letter-spacing: 0.14em;
 }
 
 .mw-cta-flame {
@@ -1223,8 +1309,8 @@ kbd {
 
 .mw-minimap-canvas-frame {
   position: relative;
-  width: clamp(114px, 10vw, 144px);
-  height: clamp(114px, 10vw, 144px);
+  width: clamp(124px, 10.6vw, 154px);
+  height: clamp(124px, 10.6vw, 154px);
 }
 
 .mw-minimap-canvas {
@@ -1252,10 +1338,17 @@ kbd {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
   margin-top: 5px;
   padding: 0 2px;
   font-size: 10.5px;
   color: var(--mw-text-soft);
+}
+
+.mw-minimap-scale {
+  font-family: var(--mw-font-mono);
+  font-size: 9.5px;
+  color: rgba(220, 190, 144, 0.82);
 }
 
 .mw-minimap-expand {
@@ -1501,32 +1594,66 @@ kbd {
   100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
 }
 
-/* Epic Frostspire Summit Victory Banner (Non-Blocking Golden Triumph) */
+/* Epic Full-Width Golden-Bordered Frostspire Summit Victory Banner (Non-Blocking Legend Moment) */
 .mw-summit-banner {
   position: absolute;
-  top: clamp(134px, 18.5vh, 168px);
+  top: clamp(128px, 18.5vh, 168px);
   left: 50%;
   transform: translateX(-50%);
-  width: min(520px, 88vw);
-  padding: 18px 28px 20px;
-  border-radius: 13px;
-  background: linear-gradient(180deg, rgba(28, 21, 13, 0.95) 0%, rgba(13, 16, 13, 0.97) 100%);
-  border: 1px solid rgba(246, 192, 108, 0.82);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.62), 0 0 42px rgba(240, 154, 60, 0.34), inset 0 1px 0 rgba(255, 244, 214, 0.34);
-  text-align: center;
-  overflow: hidden;
+  width: min(680px, 91vw);
   pointer-events: none;
   opacity: 0;
 }
 
 .mw-summit-banner.active {
-  animation: mwSummitIn 0.72s var(--mw-ease) forwards;
+  animation: mwSummitIn 0.82s var(--mw-ease) forwards;
+}
+
+.mw-summit-horizon-beam {
+  position: absolute;
+  top: -26px;
+  left: -12vw;
+  right: -12vw;
+  height: 120px;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(255, 214, 134, 0.44) 0%,
+    rgba(244, 162, 66, 0.18) 45%,
+    transparent 74%
+  );
+  animation: mwSummitBeam 3.6s ease-in-out infinite;
+}
+
+.mw-summit-card {
+  position: relative;
+  padding: 20px 34px 18px;
+  border-radius: 15px;
+  background: linear-gradient(180deg, rgba(44, 30, 15, 0.96) 0%, rgba(18, 14, 10, 0.97) 58%, rgba(11, 13, 11, 0.98) 100%);
+  border: 1.5px solid rgba(252, 204, 118, 0.92);
+  box-shadow:
+    0 24px 58px rgba(0, 0, 0, 0.68),
+    0 0 54px rgba(242, 162, 62, 0.42),
+    inset 0 1px 0 rgba(255, 244, 214, 0.44);
+  text-align: center;
+  overflow: hidden;
+}
+
+.mw-summit-card::after {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  border-radius: 11px;
+  border: 1px solid rgba(250, 202, 122, 0.34);
+  pointer-events: none;
 }
 
 .mw-summit-glow {
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse at 50% 0%, rgba(248, 178, 76, 0.28) 0%, transparent 68%);
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(252, 192, 92, 0.34) 0%, transparent 66%),
+    linear-gradient(90deg, transparent 12%, rgba(255, 224, 156, 0.1) 50%, transparent 88%);
   pointer-events: none;
 }
 
@@ -1535,56 +1662,105 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 14px;
 }
 
-.mw-summit-flame {
-  width: 30px;
-  height: 30px;
-  filter: drop-shadow(0 0 12px rgba(248, 178, 76, 0.8));
+.mw-summit-crest {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 0 14px rgba(248, 178, 76, 0.88));
 }
 
 .mw-summit-ornament .mw-orn-line {
-  width: 86px;
-  background: linear-gradient(90deg, transparent, rgba(246, 192, 108, 0.9));
+  width: 118px;
+  height: 1.5px;
+  background: linear-gradient(90deg, transparent, rgba(252, 204, 118, 0.96));
 }
 
 .mw-summit-ornament .mw-orn-line:last-child {
-  background: linear-gradient(90deg, rgba(246, 192, 108, 0.9), transparent);
+  background: linear-gradient(90deg, rgba(252, 204, 118, 0.96), transparent);
 }
 
 .mw-summit-kicker {
   position: relative;
   margin-top: 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.24em;
-  color: var(--mw-amber-bright);
+  letter-spacing: 0.26em;
+  color: #f8cc82;
 }
 
 .mw-summit-title {
   position: relative;
   margin: 6px 0 7px;
   font-family: var(--mw-font-serif);
-  font-size: clamp(24px, 2.8vw, 32px);
+  font-size: clamp(26px, 3.2vw, 36px);
   font-weight: 700;
-  letter-spacing: 0.14em;
-  color: #fff6e2;
-  text-shadow: 0 2px 14px rgba(248, 168, 72, 0.45);
+  letter-spacing: 0.16em;
+  background: linear-gradient(180deg, #fffaf0 0%, #fce1a8 58%, #eab05a 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 14px rgba(248, 168, 72, 0.52));
 }
 
 .mw-summit-sub {
   position: relative;
   margin: 0;
   font-family: var(--mw-font-serif);
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: #f0e2c8;
+  font-size: 14.5px;
+  line-height: 1.62;
+  color: #f3e6cc;
+  letter-spacing: 0.04em;
+}
+
+.mw-summit-photo-cue {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 5px 18px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, rgba(72, 48, 22, 0.82), rgba(36, 25, 13, 0.92));
+  border: 1px solid rgba(248, 198, 116, 0.68);
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff2d4;
+  letter-spacing: 0.08em;
+}
+
+.mw-summit-photo-cue kbd {
+  height: 19px;
+  min-width: 20px;
+  margin: 0 2px;
+  background: rgba(248, 184, 92, 0.3);
+  border-color: rgba(255, 214, 142, 0.82);
+  color: #fff6e4;
+}
+
+.mw-summit-legend-dot {
+  font-size: 8px;
+  color: var(--mw-amber-bright);
+  opacity: 0.85;
 }
 
 @keyframes mwSummitIn {
-  0% { opacity: 0; transform: translate(-50%, -16px) scale(0.95); }
+  0% { opacity: 0; transform: translate(-50%, -18px) scale(0.94); }
   100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+@keyframes mwSummitBeam {
+  0%, 100% { opacity: 0.72; transform: scaleX(0.98); }
+  50% { opacity: 1; transform: scaleX(1.03); }
+}
+
+@keyframes mwSummitEdgeGlow {
+  0% { opacity: 0; }
+  22% { opacity: 1; }
+  100% { opacity: 0; }
 }
 
 /* Bottom-Left: Crisp Matte Survival Vitals + Canteen & Clothing Status */
@@ -1819,10 +1995,10 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 10px 14px;
+  padding: 10px 15px;
   border-radius: 10px;
-  background: var(--mw-surface-hud);
-  border: 1px solid rgba(140, 168, 108, 0.64);
+  background: linear-gradient(180deg, rgba(34, 27, 20, 0.95) 0%, rgba(16, 13, 10, 0.97) 100%);
+  border: 1px solid rgba(186, 154, 102, 0.64);
   box-shadow: var(--mw-shadow);
 }
 
@@ -1868,8 +2044,8 @@ kbd {
 
 .mw-placement-hints {
   display: flex;
-  gap: 12px;
-  margin-top: 3px;
+  gap: 11px;
+  margin-top: 4px;
   font-size: 11.5px;
   color: var(--mw-text-soft);
 }
@@ -1878,6 +2054,13 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+}
+
+.mw-placement-hints span:nth-child(2) kbd {
+  background: rgba(232, 168, 85, 0.26);
+  border-color: rgba(246, 198, 126, 0.72);
+  color: #ffe1aa;
 }
 
 .mw-placement-cancel {
@@ -1964,8 +2147,9 @@ kbd {
 
 .mw-tool-slot {
   position: relative;
-  width: 66px;
-  padding: 7px 5px 6px;
+  width: 72px;
+  min-width: 72px;
+  padding: 7px 4px 6px;
   border-radius: 9px;
   border: 1px solid rgba(230, 214, 186, 0.22);
   background: var(--mw-surface-hud);
@@ -2021,12 +2205,18 @@ kbd {
 .mw-tool-sub {
   font-family: var(--mw-font-mono);
   font-size: 9.5px;
-  line-height: 1.1;
+  line-height: 1.15;
+  white-space: nowrap;
+  max-width: 100%;
   color: var(--mw-text-muted);
 }
 
 .mw-tool-sub.canteen-empty {
   color: #f0a298;
+}
+
+.mw-tool-sub.canteen-raw {
+  color: #f2b574;
 }
 
 .mw-tool-slot.active .mw-tool-sub {
@@ -2095,7 +2285,9 @@ kbd {
 }
 
 /* ==========================================================================
-   4 & 5 & 6. EXPEDITION JOURNAL MODALS (CRAFTING, MAP, PAUSED — ZERO BLUR!)
+   4 & 5 & 6. EXPEDITION JOURNAL MODALS (BOUND LEATHER & AGED PARCHMENT — ZERO CSS BLUR!)
+   PostProcessPipeline renders real GPU 3D Bokeh Blur behind modals, so the scrim
+   stays warm & translucent enough to let the soft blurred alpine wilderness breathe!
    ========================================================================== */
 
 .mw-modal-overlay {
@@ -2105,25 +2297,41 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 14px 18px;
+  padding: 10px 18px;
   background: radial-gradient(
     ellipse at center,
-    rgba(8, 13, 11, 0.78) 0%,
-    rgba(4, 8, 6, 0.89) 100%
+    rgba(10, 13, 11, 0.44) 0%,
+    rgba(5, 8, 6, 0.68) 100%
   );
 }
 
 .mw-journal-modal {
+  position: relative;
   width: 100%;
-  max-width: 1060px;
-  max-height: min(690px, 92vh);
+  max-width: 1080px;
+  max-height: min(742px, 95vh);
   display: flex;
   flex-direction: column;
-  border-radius: var(--mw-radius-lg);
-  background: var(--mw-surface-modal);
-  border: 1px solid rgba(230, 214, 186, 0.26);
-  box-shadow: var(--mw-shadow);
+  border-radius: 15px;
+  background:
+    radial-gradient(circle at 20% 0%, rgba(146, 98, 56, 0.16), transparent 52%),
+    linear-gradient(165deg, #241b14 0%, #17110c 55%, #100c09 100%);
+  border: 1px solid rgba(212, 168, 112, 0.4);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.68),
+    0 0 0 1px rgba(72, 50, 32, 0.45),
+    inset 0 1px 0 rgba(255, 236, 206, 0.16);
   overflow: hidden;
+}
+
+/* Authentic dashed saddle-stitch leather trim inset inside every field-journal modal */
+.mw-leather-stitch-frame {
+  position: absolute;
+  inset: 5px;
+  border-radius: 11px;
+  border: 1px dashed rgba(218, 174, 118, 0.28);
+  pointer-events: none;
+  z-index: 3;
 }
 
 .mw-modal-header {
@@ -2131,32 +2339,35 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 13px 22px;
-  border-bottom: 1px solid var(--mw-border);
-  background: linear-gradient(180deg, rgba(232, 168, 85, 0.06) 0%, rgba(232, 168, 85, 0.01) 100%);
+  padding: 11px 22px;
+  border-bottom: 1px solid rgba(198, 154, 102, 0.36);
+  background: linear-gradient(180deg, rgba(116, 76, 42, 0.48) 0%, rgba(54, 36, 22, 0.72) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 206, 0.14), 0 3px 12px rgba(0, 0, 0, 0.35);
   flex-shrink: 0;
+  z-index: 4;
 }
 
 .mw-modal-title-group {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .mw-modal-kicker {
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.22em;
-  color: var(--mw-amber);
+  color: #f4ca84;
 }
 
 .mw-modal-header h2 {
   margin: 0;
   font-family: var(--mw-font-serif);
-  font-size: 20px;
+  font-size: 19.5px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  color: var(--mw-text);
+  color: #fbf3e5;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
 }
 
 .mw-btn-close kbd {
@@ -2170,9 +2381,9 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 22px;
-  border-top: 1px solid var(--mw-border);
-  background: rgba(8, 13, 10, 0.72);
+  padding: 11px 22px;
+  border-top: 1px solid rgba(198, 154, 102, 0.28);
+  background: linear-gradient(180deg, rgba(20, 15, 11, 0.92), rgba(11, 8, 6, 0.96));
   flex-shrink: 0;
 }
 
@@ -2183,18 +2394,80 @@ kbd {
   flex-wrap: wrap;
 }
 
-/* --- 4. CRAFTING & BACKPACK (FULL DESCRIPTIONS + CANTEEN & CLOTHING STATUS) --- */
+/* Shared scroll-fade wrapper — prevents ugly hard bottom clipping on lists! */
+.mw-scroll-fade-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mw-scroll-fade-bottom {
+  position: absolute;
+  left: 0;
+  right: 8px;
+  bottom: 0;
+  height: 36px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 3px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+  z-index: 5;
+}
+
+.mw-scroll-fade-bottom.visible {
+  opacity: 1;
+}
+
+.mw-backpack-scroll-wrap .mw-scroll-fade-bottom {
+  background: linear-gradient(180deg, rgba(22, 17, 12, 0) 0%, rgba(22, 17, 12, 0.92) 82%, rgba(20, 15, 11, 0.98) 100%);
+}
+
+.mw-recipes-scroll-wrap .mw-scroll-fade-bottom {
+  background: linear-gradient(180deg, rgba(28, 21, 15, 0) 0%, rgba(26, 19, 13, 0.94) 76%, rgba(22, 16, 11, 1) 100%);
+}
+
+.mw-landmarks-scroll-wrap .mw-scroll-fade-bottom {
+  background: linear-gradient(180deg, rgba(18, 14, 11, 0) 0%, rgba(16, 12, 9, 0.92) 82%, rgba(14, 10, 8, 0.98) 100%);
+}
+
+.mw-scroll-cue {
+  padding: 1.5px 10px;
+  border-radius: 99px;
+  background: rgba(22, 16, 11, 0.94);
+  border: 1px solid rgba(232, 180, 108, 0.48);
+  font-size: 10px;
+  font-weight: 600;
+  color: #f4cf92;
+  letter-spacing: 0.04em;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+
+/* --- 4. CRAFTING & BACKPACK (EXPEDITION LEATHER SATCHEL & AGED FIELD-JOURNAL PARCHMENT) --- */
+
+.mw-crafting-modal {
+  max-width: 1120px;
+  height: min(686px, 93vh);
+  max-height: min(746px, 95vh);
+}
 
 .mw-fire-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 13px;
+  padding: 5px 14px;
   border-radius: 99px;
   font-size: 12.5px;
-  border: 1px solid var(--mw-border);
-  background: rgba(14, 22, 18, 0.92);
-  color: var(--mw-text-muted);
+  font-weight: 600;
+  border: 1px solid rgba(212, 174, 128, 0.32);
+  background: linear-gradient(180deg, rgba(34, 25, 18, 0.94), rgba(18, 14, 10, 0.96));
+  color: var(--mw-text-soft);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 206, 0.1);
 }
 
 .mw-fire-status-pill svg {
@@ -2203,22 +2476,22 @@ kbd {
 }
 
 .mw-fire-status-pill.ready {
-  border-color: rgba(232, 168, 85, 0.64);
-  background: linear-gradient(180deg, rgba(72, 48, 20, 0.82), rgba(42, 28, 14, 0.92));
-  color: var(--mw-amber-bright);
-  box-shadow: 0 0 18px rgba(232, 168, 85, 0.2);
+  border-color: rgba(242, 184, 102, 0.78);
+  background: linear-gradient(180deg, rgba(108, 68, 28, 0.88), rgba(56, 36, 16, 0.94));
+  color: #ffe4b0;
+  box-shadow: 0 0 20px rgba(232, 168, 85, 0.3), inset 0 1px 0 rgba(255, 242, 214, 0.26);
 }
 
 .mw-fire-status-pill.unlit {
-  border-color: rgba(205, 138, 92, 0.5);
-  color: #e2b38c;
+  border-color: rgba(212, 146, 102, 0.52);
+  color: #e6ba94;
 }
 
 .mw-crafting-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1fr 1.28fr;
+  grid-template-columns: 1.04fr 1.24fr;
   overflow: hidden;
 }
 
@@ -2226,25 +2499,37 @@ kbd {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 18px;
+  padding: 12px 18px 0;
   overflow: hidden;
 }
 
+/* Left page: Stitched Saddle-Leather Expedition Satchel */
 .mw-backpack-col {
-  border-right: 1px solid var(--mw-border);
+  border-right: 2px dashed rgba(194, 152, 104, 0.28);
+  background:
+    radial-gradient(circle at 15% 0%, rgba(122, 82, 48, 0.16), transparent 55%),
+    linear-gradient(175deg, #1f1711 0%, #150f0b 100%);
+  box-shadow: inset -6px 0 16px rgba(0, 0, 0, 0.25);
+}
+
+/* Right page: Aged Field-Journal Parchment & Birchwood Craft Bench */
+.mw-recipes-col {
+  background:
+    radial-gradient(circle at 85% 0%, rgba(186, 136, 82, 0.16), transparent 58%),
+    linear-gradient(180deg, #281f16 0%, #1d160f 46%, #16100b 100%);
 }
 
 .mw-col-heading {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 9px;
   flex-shrink: 0;
 }
 
 .mw-col-ico {
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   color: var(--mw-amber);
 }
 
@@ -2255,19 +2540,26 @@ kbd {
   font-size: 16px;
   font-weight: 700;
   letter-spacing: 0.06em;
+  color: #f8efe0;
 }
 
 .mw-col-sub {
   margin-left: auto;
   font-size: 11.5px;
-  color: var(--mw-text-muted);
+  color: #c2b29c;
+  white-space: nowrap;
+}
+
+.mw-scroll-inline-hint {
+  color: #f4ca84;
+  font-weight: 600;
 }
 
 .mw-backpack-vitals {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 6px;
-  margin-bottom: 8px;
+  margin-bottom: 9px;
   flex-shrink: 0;
 }
 
@@ -2278,59 +2570,64 @@ kbd {
   gap: 4px;
   padding: 5px 6px;
   border-radius: 7px;
-  background: rgba(240, 232, 218, 0.05);
-  border: 1px solid rgba(230, 214, 186, 0.14);
+  background: linear-gradient(180deg, rgba(78, 58, 42, 0.42), rgba(38, 28, 20, 0.62));
+  border: 1px solid rgba(212, 178, 136, 0.22);
   font-size: 11.5px;
-  color: var(--mw-text-soft);
+  color: #dfd3c2;
 }
 
 .mw-mini-vital svg { width: 14px; height: 14px; }
-.mw-mini-vital b { font-family: var(--mw-font-mono); color: var(--mw-text); }
+.mw-mini-vital b { font-family: var(--mw-font-mono); color: #fff8ec; }
 .mw-mini-vital.health svg { color: var(--mw-crimson); }
 .mw-mini-vital.warm svg { color: var(--mw-amber); }
 .mw-mini-vital.frost svg { color: var(--mw-frost-bright); }
 .mw-mini-vital.hunger svg { color: var(--mw-sage); }
 .mw-mini-vital.thirst svg { color: var(--mw-water); }
 
-/* Dedicated Canteen Water & Crafted Warmth Clothing Status Strip */
+/* Canteen Pouch + Dedicated 3-Slot Worn Clothing / Warmth Gear Rack */
 .mw-backpack-gear {
-  display: grid;
-  grid-template-columns: 1fr 1.12fr;
-  gap: 8px;
-  margin-bottom: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 10px;
   flex-shrink: 0;
 }
 
 .mw-gear-tile {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: rgba(10, 16, 13, 0.78);
-  border: 1px solid rgba(230, 214, 186, 0.16);
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: linear-gradient(145deg, rgba(54, 41, 31, 0.56) 0%, rgba(28, 21, 15, 0.78) 100%);
+  border: 1px solid rgba(210, 174, 130, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 238, 212, 0.08);
   min-width: 0;
 }
 
 .mw-gear-tile.canteen.owned {
-  border-color: rgba(99, 169, 190, 0.44);
-  background: linear-gradient(135deg, rgba(22, 42, 48, 0.72), rgba(11, 18, 15, 0.85));
+  border-color: rgba(114, 184, 204, 0.52);
+  background: linear-gradient(135deg, rgba(30, 54, 62, 0.72), rgba(22, 18, 14, 0.86));
 }
 
 .mw-gear-tile.canteen.empty {
-  border-color: rgba(212, 95, 84, 0.46);
-  background: linear-gradient(135deg, rgba(48, 22, 20, 0.72), rgba(14, 16, 13, 0.86));
+  border-color: rgba(212, 112, 92, 0.52);
+  background: linear-gradient(135deg, rgba(62, 30, 24, 0.72), rgba(24, 18, 13, 0.88));
 }
 
-.mw-gear-tile.clothing.equipped {
-  border-color: rgba(232, 168, 85, 0.46);
-  background: linear-gradient(135deg, rgba(54, 38, 20, 0.72), rgba(12, 18, 15, 0.86));
+.mw-gear-tile.canteen.has-raw {
+  border-color: rgba(232, 152, 78, 0.66);
+  background: linear-gradient(135deg, rgba(74, 46, 24, 0.76), rgba(24, 18, 13, 0.88));
 }
 
 .mw-gear-tile-ico {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
+  padding: 2px;
+  border-radius: 7px;
+  background: radial-gradient(circle at 30% 25%, rgba(248, 204, 134, 0.22), rgba(22, 16, 11, 0.92) 76%);
+  border: 1px solid rgba(214, 178, 132, 0.26);
 }
 
 .mw-gear-tile-body {
@@ -2342,21 +2639,221 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
+  gap: 6px;
 }
 
 .mw-gear-tile-title {
-  font-size: 11.5px;
+  font-family: var(--mw-font-serif);
+  font-size: 12.5px;
   font-weight: 700;
-  color: var(--mw-text);
+  color: #f7ecda;
 }
 
 .mw-gear-tile-sub {
-  margin-top: 2px;
-  font-size: 11px;
+  margin-top: 1px;
+  font-size: 11.5px;
   line-height: 1.35;
-  color: var(--mw-text-soft);
-  white-space: normal;
+  color: #dfd2bf;
+}
+
+.mw-canteen-lines {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.mw-canteen-boiled {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(92, 174, 198, 0.24);
+  border: 1px solid rgba(126, 198, 220, 0.56);
+  font-size: 11px;
+  font-weight: 700;
+  color: #d6f2fb;
+}
+
+.mw-canteen-state {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(220, 178, 122, 0.14);
+  border: 1px solid rgba(212, 174, 124, 0.34);
+  font-size: 11px;
+  color: #e2ccb0;
+}
+
+.mw-canteen-raw-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffcf96;
+}
+
+.mw-canteen-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mw-canteen-pips i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(158, 197, 214, 0.16);
+  border: 1px solid rgba(158, 197, 214, 0.42);
+}
+
+.mw-canteen-pips i.filled {
+  background: #78c6de;
+  border-color: #c6eefa;
+  box-shadow: 0 0 7px rgba(120, 198, 222, 0.78);
+}
+
+.mw-canteen-pips i.raw {
+  background: #e39248;
+  border-color: #ffd19c;
+  box-shadow: 0 0 6px rgba(227, 146, 72, 0.65);
+}
+
+/* Visible 3-Slot Worn Clothing / Warmth Gear Rack */
+.mw-clothing-rack {
+  padding: 8px 10px 9px;
+  border-radius: 9px;
+  background:
+    linear-gradient(165deg, rgba(56, 41, 28, 0.62) 0%, rgba(26, 19, 13, 0.84) 100%);
+  border: 1px solid rgba(214, 172, 120, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 206, 0.09);
+}
+
+.mw-clothing-rack-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.mw-clothing-rack-title {
+  font-family: var(--mw-font-serif);
+  font-size: 12px;
+  font-weight: 700;
+  color: #f3e6d2;
+  letter-spacing: 0.04em;
+}
+
+.mw-clothing-summary-badge {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(232, 168, 85, 0.18);
+  border: 1px solid rgba(232, 168, 85, 0.42);
+  font-family: var(--mw-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f8d194;
+}
+
+.mw-clothing-slots {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.mw-cloth-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 3px;
+  padding: 6px 5px 5px;
+  border-radius: 8px;
+  min-width: 0;
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.16s ease;
+}
+
+.mw-cloth-slot.worn {
+  background: linear-gradient(155deg, rgba(134, 86, 44, 0.56) 0%, rgba(56, 37, 22, 0.82) 100%);
+  border: 1px solid rgba(242, 186, 108, 0.72);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 238, 206, 0.26);
+}
+
+.mw-cloth-slot.worn.rain {
+  background: linear-gradient(155deg, rgba(58, 96, 82, 0.56) 0%, rgba(26, 36, 30, 0.84) 100%);
+  border-color: rgba(134, 198, 216, 0.72);
+}
+
+.mw-cloth-slot.empty {
+  background: rgba(15, 11, 8, 0.66);
+  border: 1px dashed rgba(206, 174, 132, 0.28);
+}
+
+.mw-cloth-slot-ico {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.mw-cloth-slot.empty .mw-cloth-slot-ico {
+  opacity: 0.44;
+  color: #cbb79e;
+}
+
+.mw-cloth-slot-info {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mw-cloth-slot-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #f4ead8;
+  white-space: nowrap;
+}
+
+.mw-cloth-slot.empty .mw-cloth-slot-name {
+  color: #b7a590;
+  font-weight: 500;
+}
+
+.mw-cloth-slot-bonus {
+  font-size: 10px;
+  line-height: 1.25;
+  color: #f6c984;
+  white-space: nowrap;
+}
+
+.mw-cloth-slot.worn.rain .mw-cloth-slot-bonus {
+  color: #bce8f4;
+}
+
+.mw-cloth-slot.empty .mw-cloth-slot-bonus {
+  color: #9c8a76;
+}
+
+.mw-cloth-slot-state {
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.mw-cloth-slot.worn .mw-cloth-slot-state {
+  background: rgba(240, 174, 88, 0.28);
+  color: #ffe3ae;
+}
+
+.mw-cloth-slot.worn.rain .mw-cloth-slot-state {
+  background: rgba(112, 184, 206, 0.26);
+  color: #d4f3fc;
+}
+
+.mw-cloth-slot.empty .mw-cloth-slot-state {
+  background: rgba(210, 186, 154, 0.09);
+  color: #9e8d7a;
 }
 
 .mw-gear-bonus {
@@ -2370,111 +2867,60 @@ kbd {
   color: var(--mw-amber-bright);
 }
 
-.mw-canteen-pips {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-
-.mw-canteen-pips i {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: rgba(158, 197, 214, 0.18);
-  border: 1px solid rgba(158, 197, 214, 0.42);
-}
-
-.mw-canteen-pips i.filled {
-  background: #76c2d8;
-  border-color: #b8e6f2;
-  box-shadow: 0 0 6px rgba(118, 194, 216, 0.7);
-}
-
-.mw-gear-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
-}
-
-.mw-gear-chip {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  line-height: 1.35;
-}
-
-.mw-gear-chip.warm {
-  background: rgba(232, 168, 85, 0.18);
-  border: 1px solid rgba(232, 168, 85, 0.4);
-  color: var(--mw-amber-bright);
-}
-
-.mw-gear-chip.rain {
-  background: rgba(99, 169, 190, 0.18);
-  border: 1px solid rgba(99, 169, 190, 0.45);
-  color: #bfe7f2;
-}
-
-.mw-gear-chip b {
-  font-family: var(--mw-font-mono);
-  font-size: 10px;
-}
-
-.mw-gear-empty-hint {
-  display: block;
-  margin-top: 2px;
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--mw-text-muted);
-}
-
 .mw-backpack-list {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding-right: 6px;
+  padding-right: 8px;
+  padding-bottom: 28px;
 }
 
+/* Tactile Stitched-Canvas & Weathered-Leather Satchel Item Cards */
 .mw-item-card {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 8px 11px;
   border-radius: 9px;
-  background: rgba(240, 232, 218, 0.04);
-  border: 1px solid rgba(230, 214, 186, 0.14);
+  background: linear-gradient(135deg, rgba(72, 54, 40, 0.42) 0%, rgba(34, 25, 18, 0.66) 100%);
+  border: 1px solid rgba(210, 174, 130, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255, 238, 212, 0.06);
   transition: border-color 0.16s ease, background 0.16s ease;
+  flex-shrink: 0;
 }
 
 .mw-item-card.consumable {
-  border-color: rgba(140, 168, 108, 0.3);
+  border-color: rgba(148, 176, 112, 0.34);
+  background: linear-gradient(135deg, rgba(62, 72, 46, 0.36) 0%, rgba(32, 26, 19, 0.68) 100%);
 }
 
 .mw-item-card.tool {
-  border-color: rgba(232, 168, 85, 0.3);
+  border-color: rgba(232, 174, 102, 0.36);
+  background: linear-gradient(135deg, rgba(88, 62, 36, 0.44) 0%, rgba(36, 26, 18, 0.68) 100%);
 }
 
 .mw-item-card.clothing {
-  border-color: rgba(232, 168, 85, 0.42);
-  background: linear-gradient(135deg, rgba(232, 168, 85, 0.07), rgba(240, 232, 218, 0.03));
+  border-color: rgba(236, 176, 98, 0.52);
+  background: linear-gradient(135deg, rgba(106, 70, 38, 0.52) 0%, rgba(38, 27, 18, 0.76) 100%);
 }
 
+/* Warm lantern-lit icon alcove behind every hand-crafted item icon */
 .mw-item-icon {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 8px;
-  background: linear-gradient(160deg, rgba(20, 30, 25, 0.95), rgba(10, 15, 12, 0.98));
-  border: 1px solid rgba(230, 214, 186, 0.18);
+  background: radial-gradient(circle at 32% 26%, rgba(248, 198, 122, 0.24), rgba(24, 18, 12, 0.96) 76%);
+  border: 1px solid rgba(224, 182, 128, 0.3);
   padding: 3px;
+  box-shadow: inset 0 1px 0 rgba(255, 232, 194, 0.14), 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
 .mw-item-info {
@@ -2489,23 +2935,23 @@ kbd {
 }
 
 .mw-item-name {
+  font-family: var(--mw-font-serif);
   font-size: 13.5px;
-  font-weight: 600;
-  color: var(--mw-text);
+  font-weight: 700;
+  color: #fbf3e5;
 }
 
 .mw-item-count {
   font-family: var(--mw-font-mono);
   font-size: 12px;
-  color: var(--mw-amber-bright);
+  color: #f6c984;
 }
 
-/* Full readable descriptions — NO '...' truncation! */
 .mw-item-desc {
   margin-top: 2px;
   font-size: 11.5px;
-  color: var(--mw-text-soft);
-  line-height: 1.46;
+  color: #dbcebc;
+  line-height: 1.44;
   white-space: normal;
   word-break: break-word;
 }
@@ -2513,39 +2959,44 @@ kbd {
 .mw-item-action {
   flex-shrink: 0;
   align-self: center;
-  padding: 5px 11px;
+  padding: 5px 12px;
   border-radius: 6px;
   font-family: var(--mw-font-sans);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
-  transition: background 0.16s ease, border-color 0.16s ease;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
 }
 
 .mw-item-action.consume {
-  border: 1px solid rgba(140, 168, 108, 0.58);
-  background: rgba(140, 168, 108, 0.2);
-  color: #d8ecc2;
+  border: 1px solid rgba(156, 184, 118, 0.66);
+  background: linear-gradient(180deg, rgba(96, 124, 68, 0.54), rgba(54, 72, 38, 0.72));
+  color: #e4f4ce;
+  box-shadow: inset 0 1px 0 rgba(240, 255, 214, 0.18);
 }
 
 .mw-item-action.consume:hover {
-  background: rgba(140, 168, 108, 0.36);
+  background: linear-gradient(180deg, rgba(116, 148, 82, 0.7), rgba(66, 88, 46, 0.84));
+  transform: translateY(-1px);
 }
 
 .mw-item-action.equip {
-  border: 1px solid rgba(232, 168, 85, 0.5);
-  background: rgba(232, 168, 85, 0.16);
-  color: var(--mw-amber-bright);
+  border: 1px solid rgba(238, 184, 110, 0.62);
+  background: linear-gradient(180deg, rgba(154, 102, 48, 0.56), rgba(86, 54, 24, 0.74));
+  color: #ffe4b4;
+  box-shadow: inset 0 1px 0 rgba(255, 236, 200, 0.2);
 }
 
 .mw-item-action.equip:hover {
-  background: rgba(232, 168, 85, 0.3);
+  background: linear-gradient(180deg, rgba(184, 122, 58, 0.72), rgba(104, 66, 30, 0.86));
+  transform: translateY(-1px);
 }
 
 .mw-item-action.equip.equipped {
-  border-color: rgba(230, 214, 186, 0.24);
+  border-color: rgba(214, 182, 144, 0.28);
   background: rgba(240, 232, 218, 0.08);
-  color: var(--mw-text-muted);
+  color: #cbbba8;
+  box-shadow: none;
 }
 
 .mw-item-passive-tag {
@@ -2554,46 +3005,59 @@ kbd {
   padding: 3px 8px;
   border-radius: 5px;
   font-size: 11px;
-  color: var(--mw-text-muted);
-  background: rgba(240, 232, 218, 0.06);
+  color: #cbb9a4;
+  background: rgba(226, 204, 176, 0.08);
+  border: 1px solid rgba(212, 182, 144, 0.16);
 }
 
 .mw-item-passive-tag.empty-canteen {
-  color: #f2aba2;
-  background: rgba(205, 97, 86, 0.16);
-  border: 1px solid rgba(205, 97, 86, 0.4);
+  color: #f5b2a8;
+  background: rgba(196, 86, 74, 0.2);
+  border: 1px solid rgba(212, 102, 90, 0.48);
+}
+
+.mw-item-passive-tag.raw-canteen {
+  color: #ffd29e;
+  background: rgba(196, 118, 48, 0.22);
+  border: 1px solid rgba(232, 152, 78, 0.5);
+}
+
+.mw-item-passive-tag.hide-mat {
+  color: #f4c990;
+  background: rgba(146, 96, 52, 0.28);
+  border: 1px solid rgba(218, 160, 98, 0.46);
 }
 
 .mw-item-worn-tag {
   flex-shrink: 0;
   align-self: center;
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 5px;
   font-size: 11px;
-  font-weight: 600;
-  color: var(--mw-amber-bright);
-  background: rgba(232, 168, 85, 0.16);
-  border: 1px solid rgba(232, 168, 85, 0.42);
+  font-weight: 700;
+  color: #ffe2ae;
+  background: linear-gradient(180deg, rgba(154, 102, 48, 0.46), rgba(88, 56, 26, 0.66));
+  border: 1px solid rgba(242, 184, 106, 0.62);
 }
 
 .mw-empty-pack {
-  padding: 34px 18px;
+  padding: 32px 18px;
   text-align: center;
-  color: var(--mw-text-muted);
+  color: #b8a794;
 }
 
 .mw-empty-ico {
   width: 38px;
   height: 38px;
   margin: 0 auto 10px;
-  opacity: 0.55;
+  opacity: 0.58;
 }
 
 .mw-empty-pack p {
   margin: 0 0 6px;
   font-family: var(--mw-font-serif);
   font-size: 15px;
-  color: var(--mw-text-soft);
+  color: #e8dac6;
 }
 
 .mw-empty-pack small {
@@ -2601,62 +3065,80 @@ kbd {
   line-height: 1.6;
 }
 
+/* Stitched Leather Category Tabs */
 .mw-category-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 10px;
+  margin-bottom: 9px;
   flex-shrink: 0;
 }
 
 .mw-cat-tab {
-  padding: 6px 13px;
+  padding: 5px 12px;
   border-radius: 6px;
-  border: 1px solid var(--mw-border);
-  background: rgba(240, 232, 218, 0.04);
-  color: var(--mw-text-soft);
+  border: 1px solid rgba(212, 174, 128, 0.22);
+  background: linear-gradient(180deg, rgba(66, 50, 38, 0.44), rgba(34, 25, 18, 0.64));
+  color: #dcd0be;
   font-family: var(--mw-font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .mw-cat-tab:hover {
-  border-color: rgba(232, 168, 85, 0.46);
-  color: var(--mw-text);
+  border-color: rgba(238, 184, 110, 0.58);
+  color: #fff6e8;
 }
 
 .mw-cat-tab.active {
-  background: rgba(232, 168, 85, 0.22);
-  border-color: var(--mw-amber);
-  color: var(--mw-amber-bright);
-  font-weight: 600;
+  background: linear-gradient(180deg, rgba(158, 104, 50, 0.64), rgba(88, 56, 28, 0.82));
+  border-color: rgba(246, 196, 122, 0.84);
+  color: #fff4dc;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 240, 210, 0.28);
 }
 
 .mw-recipes-list {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-right: 6px;
+  padding-right: 8px;
+  padding-bottom: 34px;
 }
 
+/* Aged Field-Journal Parchment & Leather-Bound Recipe Cards */
 .mw-recipe-card {
-  padding: 11px 13px;
+  padding: 9px 12px;
   border-radius: 10px;
-  background: rgba(240, 232, 218, 0.035);
-  border: 1px solid rgba(230, 214, 186, 0.14);
+  background:
+    linear-gradient(145deg, rgba(232, 202, 156, 0.14) 0%, rgba(184, 140, 88, 0.08) 55%, rgba(40, 29, 20, 0.58) 100%);
+  border: 1px solid rgba(214, 176, 126, 0.24);
+  border-left: 3px solid rgba(184, 132, 74, 0.46);
+  box-shadow: inset 0 1px 0 rgba(255, 240, 214, 0.08);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   transition: border-color 0.18s ease, background 0.18s ease;
+  flex-shrink: 0;
 }
 
 .mw-recipe-card.craftable {
-  border-color: rgba(232, 168, 85, 0.36);
-  background: linear-gradient(145deg, rgba(232, 168, 85, 0.08), rgba(240, 232, 218, 0.03));
+  background:
+    linear-gradient(145deg, rgba(248, 208, 146, 0.2) 0%, rgba(176, 118, 58, 0.12) 58%, rgba(48, 34, 22, 0.66) 100%);
+  border-color: rgba(242, 186, 108, 0.56);
+  border-left-color: #f0b462;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 242, 214, 0.2);
+}
+
+.mw-recipe-card.worn-gear {
+  border-color: rgba(168, 192, 130, 0.36);
+  border-left-color: rgba(168, 192, 130, 0.68);
+  background: linear-gradient(145deg, rgba(116, 128, 78, 0.16) 0%, rgba(40, 30, 21, 0.62) 100%);
 }
 
 .mw-recipe-head {
@@ -2670,12 +3152,13 @@ kbd {
   height: 34px;
   flex-shrink: 0;
   border-radius: 8px;
-  background: linear-gradient(160deg, rgba(20, 30, 25, 0.95), rgba(10, 15, 12, 0.98));
-  border: 1px solid rgba(230, 214, 186, 0.18);
+  background: radial-gradient(circle at 30% 25%, rgba(250, 204, 130, 0.26), rgba(28, 20, 13, 0.96) 76%);
+  border: 1px solid rgba(228, 182, 122, 0.34);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 3px;
+  box-shadow: inset 0 1px 0 rgba(255, 234, 198, 0.16), 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
 .mw-recipe-title-wrap {
@@ -2692,17 +3175,26 @@ kbd {
 
 .mw-recipe-title-line h4 {
   margin: 0;
+  font-family: var(--mw-font-serif);
   font-size: 14px;
   font-weight: 700;
-  color: var(--mw-text);
+  color: #fcf4e6;
 }
 
 .mw-recipe-cat {
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 4px;
-  background: rgba(240, 232, 218, 0.09);
+  background: rgba(232, 204, 166, 0.12);
+  border: 1px solid rgba(214, 178, 132, 0.2);
   font-size: 10.5px;
-  color: var(--mw-text-soft);
+  color: #e6d6be;
+}
+
+.mw-recipe-cat.cloth-bonus {
+  background: rgba(232, 168, 85, 0.22);
+  border-color: rgba(242, 186, 108, 0.52);
+  color: #ffdfa6;
+  font-weight: 600;
 }
 
 .mw-recipe-owned {
@@ -2711,10 +3203,11 @@ kbd {
   gap: 3px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(140, 168, 108, 0.2);
-  border: 1px solid rgba(140, 168, 108, 0.45);
+  background: rgba(148, 176, 112, 0.22);
+  border: 1px solid rgba(156, 184, 118, 0.5);
   font-size: 10.5px;
-  color: #d2e8b8;
+  font-weight: 600;
+  color: #dcf0c4;
 }
 
 .mw-recipe-owned svg {
@@ -2732,15 +3225,14 @@ kbd {
 }
 
 .mw-recipe-fire svg { width: 12px; height: 12px; }
-.mw-recipe-fire.ready { background: rgba(232, 168, 85, 0.22); color: var(--mw-amber-bright); }
-.mw-recipe-fire.needed { background: rgba(205, 97, 86, 0.18); color: #eda69e; }
+.mw-recipe-fire.ready { background: rgba(232, 168, 85, 0.24); color: #ffe0a8; }
+.mw-recipe-fire.needed { background: rgba(205, 97, 86, 0.2); color: #f0aaa2; }
 
-/* Full readable crafting descriptions — NO '...' truncation! */
 .mw-recipe-desc {
-  margin: 3px 0 0;
-  font-size: 12px;
-  color: var(--mw-text-soft);
-  line-height: 1.5;
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: #dfd2c0;
+  line-height: 1.44;
   white-space: normal;
   word-break: break-word;
 }
@@ -2750,8 +3242,8 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 7px;
-  border-top: 1px solid rgba(230, 214, 186, 0.09);
+  padding-top: 6px;
+  border-top: 1px dashed rgba(214, 178, 132, 0.2);
 }
 
 .mw-recipe-costs {
@@ -2764,22 +3256,22 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  padding: 2.5px 8px;
   border-radius: 5px;
   font-size: 11.5px;
   border: 1px solid transparent;
 }
 
 .mw-cost-pill.met {
-  background: rgba(140, 168, 108, 0.16);
-  border-color: rgba(140, 168, 108, 0.38);
-  color: #d8e8c2;
+  background: rgba(136, 164, 102, 0.18);
+  border-color: rgba(148, 176, 114, 0.42);
+  color: #e0efca;
 }
 
 .mw-cost-pill.missing {
-  background: rgba(205, 97, 86, 0.14);
-  border-color: rgba(205, 97, 86, 0.36);
-  color: #eda9a1;
+  background: rgba(196, 86, 74, 0.16);
+  border-color: rgba(212, 102, 90, 0.42);
+  color: #f0b0a8;
 }
 
 .mw-cost-ico {
@@ -2793,66 +3285,117 @@ kbd {
   font-size: 11px;
 }
 
+/* Tactile Amber Wax-Seal / Stamped Brass Expedition Craft Button */
 .mw-craft-btn {
+  position: relative;
   flex-shrink: 0;
-  min-width: 82px;
-  padding: 6px 13px;
-  border-radius: 6px;
-  border: 1px solid rgba(246, 200, 126, 0.68);
-  background: linear-gradient(135deg, #e8a855 0%, #c98438 100%);
-  color: #120e0a;
-  font-family: var(--mw-font-sans);
+  min-width: 86px;
+  padding: 6px 14px;
+  border-radius: 7px;
+  border: 1px solid rgba(252, 206, 134, 0.82);
+  background: linear-gradient(155deg, #f0b762 0%, #cf8636 55%, #a66322 100%);
+  color: #170f08;
+  font-family: var(--mw-font-serif);
   font-size: 12.5px;
   font-weight: 700;
+  letter-spacing: 0.04em;
   cursor: pointer;
-  transition: filter 0.16s ease, transform 0.14s ease;
+  box-shadow: 0 3px 12px rgba(214, 138, 52, 0.36), inset 0 1px 0 rgba(255, 248, 226, 0.62);
+  transition: filter 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+}
+
+.mw-craft-btn.ready::before {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 244, 214, 0.32);
+  pointer-events: none;
 }
 
 .mw-craft-btn.ready:hover {
   filter: brightness(1.09);
   transform: translateY(-1px);
+  box-shadow: 0 5px 16px rgba(232, 154, 66, 0.5), inset 0 1px 0 rgba(255, 250, 232, 0.78);
 }
 
 .mw-craft-btn:disabled {
-  border-color: rgba(230, 214, 186, 0.14);
+  border-color: rgba(214, 182, 144, 0.18);
   background: rgba(240, 232, 218, 0.05);
-  color: var(--mw-text-muted);
+  color: #a89886;
+  font-family: var(--mw-font-sans);
   font-weight: 500;
+  box-shadow: none;
   cursor: not-allowed;
 }
 
-/* --- 5. FIELD MAP & DISCOVERY JOURNAL (ALPINE PARCHMENT + ALL 5 LANDMARKS SCROLLABLE) --- */
+/* Stitched Leather Crafting Modal Footer Strip — cleanly frames both scrollable columns! */
+.mw-craft-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 20px;
+  border-top: 1px solid rgba(198, 154, 102, 0.28);
+  background: linear-gradient(180deg, rgba(28, 21, 15, 0.96), rgba(16, 12, 8, 0.98));
+  font-size: 11.5px;
+  color: #cbb9a3;
+  flex-shrink: 0;
+}
+
+.mw-craft-foot-tip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mw-craft-foot-keys {
+  flex-shrink: 0;
+  color: #b8a690;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mw-craft-foot-keys kbd {
+  height: 17px;
+  font-size: 10px;
+  color: var(--mw-amber-bright);
+}
+
+/* --- 5. FIELD MAP & DISCOVERY JOURNAL (ALPINE PARCHMENT + UNCLIPPED 5 LANDMARKS) --- */
 
 .mw-map-modal {
   max-width: 1160px;
-  max-height: min(756px, 96vh);
+  max-height: min(746px, 96vh);
 }
 
 .mw-map-progress-badge {
   padding: 5px 13px;
   border-radius: 99px;
-  background: linear-gradient(180deg, rgba(92, 62, 26, 0.85), rgba(48, 32, 14, 0.94));
-  border: 1px solid rgba(232, 168, 85, 0.56);
+  background: linear-gradient(180deg, rgba(116, 76, 36, 0.88), rgba(54, 36, 18, 0.94));
+  border: 1px solid rgba(242, 184, 102, 0.66);
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--mw-amber-bright);
+  color: #ffe4b0;
 }
 
 .mw-map-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1.04fr 1fr;
+  grid-template-columns: 1.14fr 1fr;
   overflow: hidden;
 }
 
 .mw-map-left {
   min-height: 0;
-  padding: 13px 18px;
-  border-right: 1px solid var(--mw-border);
+  padding: 11px 16px;
+  border-right: 2px dashed rgba(194, 152, 104, 0.26);
+  background: linear-gradient(175deg, #1b1611 0%, #120e0a 100%);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
   overflow: hidden;
 }
 
@@ -2864,8 +3407,8 @@ kbd {
   justify-content: center;
   border-radius: 10px;
   overflow: hidden;
-  border: 1px solid rgba(218, 186, 134, 0.38);
-  background: linear-gradient(145deg, #161f1a 0%, #0d1410 100%);
+  border: 1px solid rgba(218, 186, 134, 0.42);
+  background: linear-gradient(145deg, #161c18 0%, #0d120f 100%);
   padding: 8px 10px;
   box-shadow: inset 0 2px 14px rgba(0, 0, 0, 0.5);
 }
@@ -2889,7 +3432,7 @@ kbd {
   height: 100%;
   aspect-ratio: 1 / 1;
   border-radius: 4px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(218, 186, 134, 0.28);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(218, 186, 134, 0.32);
 }
 
 .mw-fieldmap-legend {
@@ -2900,10 +3443,10 @@ kbd {
   gap: 12px;
   padding: 3px 11px;
   border-radius: 6px;
-  background: rgba(10, 16, 13, 0.86);
-  border: 1px solid rgba(230, 214, 186, 0.16);
+  background: rgba(14, 11, 9, 0.88);
+  border: 1px solid rgba(214, 178, 132, 0.22);
   font-size: 11px;
-  color: var(--mw-text-soft);
+  color: #dfd2c0;
   flex-shrink: 0;
 }
 
@@ -2948,55 +3491,56 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  gap: 5px 10px;
-  padding: 7px 11px;
+  gap: 4px 10px;
+  padding: 6px 11px;
   border-radius: 8px;
-  background: rgba(240, 232, 218, 0.045);
-  border: 1px solid rgba(230, 214, 186, 0.14);
+  background: rgba(232, 204, 168, 0.07);
+  border: 1px solid rgba(214, 178, 132, 0.18);
   font-size: 11.5px;
-  color: var(--mw-text-muted);
+  color: #c2b29e;
 }
 
 .mw-map-telemetry b {
   font-family: var(--mw-font-mono);
   font-weight: 600;
-  color: var(--mw-text);
+  color: #faf2e4;
   margin-left: 4px;
 }
 
 .mw-map-stats-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .mw-stat-tile {
-  padding: 6px 8px;
+  padding: 5px 7px;
   border-radius: 8px;
-  background: rgba(11, 18, 15, 0.84);
-  border: 1px solid rgba(230, 214, 186, 0.15);
+  background: linear-gradient(180deg, rgba(56, 43, 32, 0.56), rgba(22, 16, 11, 0.86));
+  border: 1px solid rgba(214, 178, 132, 0.2);
   text-align: center;
 }
 
 .mw-stat-label {
   display: block;
   font-size: 10.5px;
-  color: var(--mw-text-muted);
+  color: #bca994;
 }
 
 .mw-stat-tile strong {
   display: block;
-  margin-top: 2px;
+  margin-top: 1px;
   font-family: var(--mw-font-mono);
   font-size: 13.5px;
-  color: var(--mw-amber-bright);
+  color: #f8ca82;
 }
 
-/* Right Column: Dedicated Cleanly-Scrollable 5 Landmarks Field Journal */
+/* Right Column: Unclipped 5 Landmarks Field Journal (fits ALL 5 cards + full 霜顶主峰 quote at 1440x699!) */
 .mw-map-right {
   min-height: 0;
-  padding: 13px 18px;
+  padding: 11px 16px;
+  background: linear-gradient(180deg, #1f1812 0%, #14100c 100%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -3006,7 +3550,7 @@ kbd {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   flex-shrink: 0;
 }
 
@@ -3049,43 +3593,44 @@ kbd {
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-right: 8px;
-  padding-bottom: 4px;
+  gap: 5px;
+  padding-right: 7px;
+  padding-bottom: 6px;
 }
 
 .mw-landmark-card {
-  padding: 7px 11px;
-  border-radius: 9px;
-  border: 1px solid rgba(230, 214, 186, 0.14);
-  background: rgba(240, 232, 218, 0.035);
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(214, 178, 132, 0.16);
+  background: linear-gradient(145deg, rgba(54, 42, 32, 0.44) 0%, rgba(28, 21, 16, 0.58) 100%);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2.5px;
   flex-shrink: 0;
 }
 
 .mw-landmark-card.discovered {
-  border-color: rgba(232, 168, 85, 0.48);
-  background: linear-gradient(145deg, rgba(232, 168, 85, 0.13) 0%, rgba(15, 24, 20, 0.65) 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 242, 214, 0.14);
+  border-color: rgba(232, 174, 96, 0.48);
+  border-left: 3px solid #e8a855;
+  background: linear-gradient(145deg, rgba(116, 78, 38, 0.36) 0%, rgba(28, 21, 15, 0.72) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 240, 212, 0.14);
 }
 
 .mw-lm-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .mw-lm-crest {
-  width: 25px;
-  height: 25px;
-  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  padding: 4px;
+  padding: 3.5px;
 }
 
 .mw-lm-crest.discovered {
@@ -3096,8 +3641,8 @@ kbd {
 
 .mw-lm-crest.undiscovered {
   background: rgba(240, 232, 218, 0.06);
-  border: 1px solid rgba(230, 214, 186, 0.18);
-  color: var(--mw-text-muted);
+  border: 1px solid rgba(214, 178, 132, 0.2);
+  color: #b5a591;
 }
 
 .mw-lm-titles {
@@ -3105,32 +3650,33 @@ kbd {
   min-width: 0;
   display: flex;
   align-items: baseline;
-  gap: 7px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .mw-lm-name {
   font-family: var(--mw-font-serif);
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 700;
-  color: var(--mw-text);
+  color: #fbf3e5;
+  line-height: 1.2;
 }
 
 .mw-landmark-card.undiscovered .mw-lm-name {
-  color: var(--mw-text-soft);
+  color: #dbd0be;
 }
 
 .mw-lm-en {
   font-size: 10px;
-  letter-spacing: 0.05em;
-  color: var(--mw-text-muted);
+  letter-spacing: 0.04em;
+  color: #b5a591;
 }
 
 .mw-lm-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 1.5px 8px;
   border-radius: 99px;
   font-family: var(--mw-font-mono);
   font-size: 10.5px;
@@ -3138,55 +3684,61 @@ kbd {
 }
 
 .mw-lm-badge svg {
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
 }
 
 .mw-lm-badge.discovered {
   background: rgba(232, 168, 85, 0.24);
   border: 1px solid rgba(232, 168, 85, 0.58);
-  color: var(--mw-amber-bright);
+  color: #ffe3ae;
   font-family: var(--mw-font-sans);
   font-weight: 600;
 }
 
 .mw-lm-badge.undiscovered {
   background: rgba(240, 232, 218, 0.06);
-  color: var(--mw-text-muted);
+  color: #b5a591;
 }
 
 .mw-lm-desc {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.42;
-  color: var(--mw-text-soft);
+  font-size: 11.5px;
+  line-height: 1.34;
+  color: #dfd3c2;
 }
 
 .mw-lm-lore {
   margin: 1px 0 0;
-  padding: 4px 9px;
+  padding: 2.5px 8px;
   border-left: 2px solid var(--mw-amber);
-  border-radius: 0 6px 6px 0;
-  background: rgba(9, 14, 11, 0.72);
+  border-radius: 0 5px 5px 0;
+  background: rgba(14, 10, 7, 0.72);
   font-family: var(--mw-font-serif);
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: #f4e5c8;
+  font-size: 11px;
+  line-height: 1.36;
+  color: #f6e6c8;
 }
 
 .mw-lm-summit-tag {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  font-size: 11px;
+  gap: 5px;
+  margin-top: 1px;
+  font-size: 10.5px;
   font-weight: 600;
-  color: var(--mw-amber-bright);
+  line-height: 1.25;
+  color: #f4c986;
+}
+
+.mw-lm-summit-tag.lit {
+  color: #ffe0a2;
+  text-shadow: 0 0 8px rgba(246, 174, 78, 0.55);
 }
 
 .mw-lm-summit-tag svg {
-  width: 14px;
-  height: 14px;
+  width: 12.5px;
+  height: 12.5px;
 }
 
 .mw-lm-locked-note {
@@ -3194,7 +3746,7 @@ kbd {
   align-items: center;
   gap: 5px;
   font-size: 11px;
-  color: var(--mw-text-muted);
+  color: #b5a591;
   opacity: 0.85;
 }
 
@@ -3203,13 +3755,13 @@ kbd {
   height: 12px;
 }
 
-/* Compact Collapsible Wilderness Notes — NEVER crushes the 5 Landmark cards! */
+/* Compact Collapsible Wilderness Notes — 1-line default frees room so ALL 5 landmark cards fit unclipped! */
 .mw-survival-notes {
-  margin-top: 8px;
-  padding: 7px 11px;
+  margin-top: 6px;
+  padding: 5px 10px;
   border-radius: 8px;
-  background: rgba(9, 15, 12, 0.84);
-  border: 1px solid rgba(230, 214, 186, 0.14);
+  background: linear-gradient(180deg, rgba(34, 26, 18, 0.88), rgba(18, 13, 9, 0.94));
+  border: 1px solid rgba(214, 178, 132, 0.2);
   flex-shrink: 0;
 }
 
@@ -3230,20 +3782,20 @@ kbd {
   align-items: center;
   gap: 6px;
   font-family: var(--mw-font-serif);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
-  color: var(--mw-amber-bright);
+  color: #f6ca82;
 }
 
-.mw-notes-title svg { width: 14px; height: 14px; }
+.mw-notes-title svg { width: 13px; height: 13px; }
 
 .mw-notes-toggle-label {
   font-size: 10.5px;
-  color: var(--mw-text-muted);
+  color: #c2b29c;
   padding: 1px 6px;
   border-radius: 4px;
-  border: 1px solid rgba(230, 214, 186, 0.16);
-  background: rgba(240, 232, 218, 0.05);
+  border: 1px solid rgba(214, 178, 132, 0.22);
+  background: rgba(240, 232, 218, 0.06);
 }
 
 .mw-notes-header-btn:hover .mw-notes-toggle-label {
@@ -3252,11 +3804,11 @@ kbd {
 }
 
 .mw-notes-list {
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   padding-left: 15px;
-  font-size: 11px;
-  line-height: 1.44;
-  color: var(--mw-text-soft);
+  font-size: 10.8px;
+  line-height: 1.36;
+  color: #dfd3c2;
 }
 
 .mw-notes-list li {
@@ -3523,6 +4075,37 @@ kbd {
   cursor: pointer;
 }
 
+.mw-photo-grades {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mw-photo-grade-btn {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(230, 214, 186, 0.2);
+  background: rgba(240, 232, 218, 0.06);
+  color: var(--mw-text-soft);
+  font-family: var(--mw-font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.mw-photo-grade-btn:hover {
+  border-color: rgba(232, 168, 85, 0.5);
+  color: var(--mw-text);
+}
+
+.mw-photo-grade-btn.active {
+  background: rgba(232, 168, 85, 0.24);
+  border-color: var(--mw-amber);
+  color: var(--mw-amber-bright);
+  font-weight: 600;
+}
+
 .mw-photo-sep {
   width: 1px;
   height: 32px;
@@ -3721,105 +4304,146 @@ kbd {
 
 @media (max-height: 740px) {
   .mw-title-panel {
-    gap: 11px;
-    transform: translateY(-53%);
+    gap: 9px;
+    transform: translateY(-52%);
   }
 
   .mw-title-zh {
-    font-size: 40px;
+    font-size: 39px;
   }
 
   .mw-title-epigraph {
-    font-size: 13.5px;
-    line-height: 1.58;
+    font-size: 13px;
+    line-height: 1.52;
   }
 
   .mw-cta-start {
     padding: 10px 16px;
   }
 
+  .mw-cta-continue {
+    padding: 8px 14px;
+  }
+
   .mw-title-keybinds {
-    bottom: 10px;
+    bottom: 9px;
     padding: 6px 12px;
     gap: 5px 10px;
-    font-size: 11px;
+    font-size: 10.8px;
+  }
+
+  .mw-modal-overlay {
+    padding: 8px 14px;
   }
 
   .mw-journal-modal {
-    max-height: 95vh;
+    max-height: 96vh;
   }
 
   .mw-modal-header {
-    padding: 10px 18px;
+    padding: 8px 18px;
   }
 
   .mw-modal-header h2 {
-    font-size: 18px;
+    font-size: 17.5px;
   }
 
   .mw-craft-col {
-    padding: 10px 15px;
+    padding: 9px 15px 0;
+  }
+
+  .mw-craft-footer-bar {
+    padding: 6px 16px;
+    font-size: 11px;
+  }
+
+  .mw-backpack-gear {
+    gap: 6px;
+    margin-bottom: 8px;
   }
 
   .mw-map-left,
   .mw-map-right {
-    padding: 10px 15px;
+    padding: 8px 14px;
   }
 
   .mw-journal-section-head {
-    margin-bottom: 6px;
+    margin-bottom: 4px;
   }
 
   .mw-landmarks-list {
-    gap: 6px;
+    gap: 4px;
+    padding-bottom: 4px;
   }
 
   .mw-landmark-card {
-    padding: 7px 10px;
-    gap: 3px;
+    padding: 5px 9px;
+    gap: 2px;
+  }
+
+  .mw-lm-crest {
+    width: 20px;
+    height: 20px;
   }
 
   .mw-lm-name {
-    font-size: 13.5px;
+    font-size: 13px;
   }
 
   .mw-lm-desc {
-    font-size: 11.5px;
-    line-height: 1.38;
+    font-size: 11.2px;
+    line-height: 1.3;
   }
 
   .mw-lm-lore {
-    font-size: 11.5px;
-    padding: 4px 8px;
-    line-height: 1.4;
+    font-size: 10.8px;
+    padding: 2px 7px;
+    line-height: 1.32;
+  }
+
+  .mw-lm-summit-tag {
+    font-size: 10px;
   }
 
   .mw-survival-notes {
-    margin-top: 6px;
-    padding: 6px 10px;
+    margin-top: 5px;
+    padding: 4px 9px;
   }
 
   .mw-notes-list {
-    font-size: 10.5px;
-    line-height: 1.38;
+    font-size: 10.4px;
+    line-height: 1.32;
+  }
+
+  .mw-summit-banner {
+    top: 136px;
+  }
+
+  .mw-summit-card {
+    padding: 14px 26px 13px;
+  }
+
+  .mw-summit-crest {
+    width: 36px;
+    height: 36px;
   }
 
   .mw-paused-body {
-    padding: 11px 18px;
-    gap: 13px;
+    padding: 10px 18px;
+    gap: 12px;
   }
 
   .mw-settings-col {
-    gap: 10px;
+    gap: 9px;
   }
 
   .mw-settings-group {
     padding: 8px 12px;
-    gap: 7px;
+    gap: 6px;
   }
 
   .mw-modal-footer {
-    padding: 9px 18px;
+    padding: 8px 18px;
   }
 
   .mw-hud-bottom-left,

@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import {
   AtmosphereState,
   DEFAULT_LANDMARKS,
-  ResourceKind,
   ResourceNode,
   Vec3,
   WORLD_CONFIG,
@@ -43,15 +42,37 @@ interface ResourceBinding {
   isDynamic: boolean;
 }
 
-interface PlayerGrassState {
+interface FireCullGroup {
+  mesh: THREE.InstancedMesh;
+  xs: Float32Array;
+  zs: Float32Array;
+  baseMatrices: THREE.Matrix4[];
+  baseColors: (THREE.Color | null)[];
+  hiddenByFire: Uint8Array;
+}
+
+interface PlayerGrassQuadrant {
   mesh: THREE.InstancedMesh;
   capacity: number;
+  usedCount: number;
+  offsetX: number; // quadrant center offset from anchor (e.g. +7.2 / -7.2)
+  offsetZ: number;
+  lastAnchorX: number;
+  lastAnchorZ: number;
+  seedOffset: number;
+}
+
+interface PlayerGrassState {
+  quads: [PlayerGrassQuadrant, PlayerGrassQuadrant, PlayerGrassQuadrant, PlayerGrassQuadrant];
   lastAnchorX: number;
   lastAnchorZ: number;
   seedCounter: number;
 }
 
 const ZERO_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
+const CAMPFIRE_CLEAR_RADIUS = 2.3;
+const CAMPFIRE_CLEAR_RADIUS_SQ = CAMPFIRE_CLEAR_RADIUS * CAMPFIRE_CLEAR_RADIUS;
+const MAX_TRACKED_FIRES = 8;
 
 function createRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -82,14 +103,32 @@ export class VegetationSystem {
   private contactShadowTex: THREE.Texture | null = null;
   private ownedMaterials: THREE.Material[] = [];
 
-  // Player-centered ultra-dense close-range grass carpet (4,200 curved blades around player/feet)
+  // Player-centered ultra-lush close-range curved meadow carpet split into 4 frustum-cullable quadrants!
   private playerGrassState: PlayerGrassState | null = null;
   private cachedCamera: THREE.PerspectiveCamera | null = null;
+  private cachedScene: THREE.Object3D | null = null;
 
-  // Batched InstancedMesh pools for ALL 139+ harvestable resources (cuts ~1,800 DC -> 8 DC!)
+  // Track instanced vegetation groups that must clear/hide within 2.3m of active campfires (reeds, sedge, grass!)
+  private fireCullGroups: FireCullGroup[] = [];
+
+  // Pre-allocated zero-GC fire proximity state
+  private _activeFirePool: Vec3[] = Array.from({ length: MAX_TRACKED_FIRES }, () => ({ x: 0, y: 0, z: 0 }));
+  private _prevFirePool: Vec3[] = Array.from({ length: MAX_TRACKED_FIRES }, () => ({ x: 0, y: 0, z: 0 }));
+  private _activeFireCount = 0;
+  private _prevFireCount = -1;
+  private _externalFireProvided = false;
+  private _fireScanTimer = 0;
+
+  // Pre-allocated zero-GC scratch objects
+  private _dummy = new THREE.Object3D();
+  private _camPos = new THREE.Vector3();
+  private _camDir = new THREE.Vector3();
+  private _tmpFireVec = new THREE.Vector3();
+
+  // Batched InstancedMesh pools for ALL 139+ harvestable resources (im.count = usedSlots -> ZERO degenerate tris!)
   private resourcePools = new Map<HarvestableKind, ResourcePool>();
   private resourceShadowMesh: THREE.InstancedMesh | null = null;
-  private resourceShadowCapacity = 256;
+  private resourceShadowCapacity = 224;
   private resourceShadowUsed = 0;
   private freeDynamicShadowSlots: number[] = [];
 
@@ -117,36 +156,46 @@ export class VegetationSystem {
     this.freeDynamicShadowSlots = [];
     this.playerGrassState = null;
     this.cachedCamera = null;
+    this.cachedScene = null;
+    this.fireCullGroups = [];
+    this._activeFireCount = 0;
+    this._prevFireCount = -1;
+    this._externalFireProvided = false;
+    this._fireScanTimer = 0;
 
     this.contactShadowTex = assets.contactShadow || this.createFallbackContactShadow();
 
     const rng = createRng(991773);
 
-    // 1. Build lush GPU Alpine Meadow Grass Carpet + botanical undergrowth
-    //    (spatially tiled & frustum-culled!)
+    // 1. Build lush GPU Alpine Meadow Grass Carpet + wild Mirrorwater Tarn shoreline sedge + botanical undergrowth
     this.buildValleyGrassCarpet(terrain, assets, rng);
+    this.buildLakeshoreSedgeCarpet(terrain, assets, rng);
     this.buildPlayerCenteredGrassCarpet(terrain, assets);
     this.buildInstancedFerns(terrain, assets, rng);
     this.scatterPhotoscannedWoodlandFerns(terrain, assets, rng);
     this.buildInstancedWildflowers(terrain, assets, rng);
     this.buildInstancedCattails(terrain, assets, rng);
 
-    // 2. Build batched InstancedMesh pools & populate all 139+ harvestable ResourceNodes
+    // 2. Build batched InstancedMesh pools & populate all harvestable ResourceNodes
     this.buildResourcePools(assets);
     this.populateResources(terrain, rng);
     this.initialResourceSnapshots = this.resources.map((r) => ({ ...r }));
 
-    // Refresh tight bounding spheres on resource pools after initial population
+    // Refresh tight bounding spheres & EXACT instance counts (eliminates 21K+ degenerate tris!)
     this.refreshResourcePoolBounds();
   }
 
   private refreshResourcePoolBounds(): void {
     for (const pool of this.resourcePools.values()) {
       for (const m of pool.meshes) {
+        m.count = pool.usedSlots;
+        m.visible = pool.usedSlots > 0;
         m.computeBoundingSphere();
       }
     }
     if (this.resourceShadowMesh) {
+      this.resourceShadowMesh.count = this.resourceShadowUsed;
+      this.resourceShadowMesh.visible = this.resourceShadowUsed > 0;
       this.resourceShadowMesh.computeBoundingSphere();
     }
   }
@@ -174,17 +223,29 @@ export class VegetationSystem {
     return false;
   }
 
+  private isInsideOpeningCrosshairCone(x: number, z: number, extraDist = 0): boolean {
+    const sx = WORLD_CONFIG.SPAWN_POS.x; // -14
+    const sz = WORLD_CONFIG.SPAWN_POS.z; // 38
+    const dx = x - sx;
+    const dz = z - sz;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 4.4 + extraDist) return true;
+    // Spawn faces 020° North (unit forward = +0.34, -0.94). Keep forward 7.5m corridor completely clear of pickups!
+    const proj = dx * 0.342 + dz * -0.940;
+    const perp = Math.abs(dx * 0.940 + dz * 0.342);
+    if (proj > -0.5 && proj < 7.5 + extraDist && perp < 3.2 + extraDist) return true;
+    return false;
+  }
+
   // ===========================================================================
-  // 1. LUSH 170,000-BLADE-EQUIVALENT GPU ALPINE MEADOW GRASS CARPET (ZERO BALD DIRT, ZERO SHARK-FINS!)
+  // 1. LUSH ALPINE MEADOW GRASS CARPET + 4-QUADRANT FRUSTUM-CULLED HERO CARPET + SHORELINE SEDGE
   // ===========================================================================
 
   /**
-   * Hybrid botanical Alpine Meadow Grass Tuft (12 tris, ~28 individual slender blades per tuft!):
-   * 2 gracefully curved crossed botanical alpha-cutout grass cards (512px crisp multi-blade meadow tuft,
-   * ~26 fine tapering blades) + 2 slender curved 3D accent blades emerging from the heart of the tuft.
-   * Root-to-tip gradient calibrated to lush alpine emerald-olive meadow turf!
+   * High-craft curved multi-blade Alpine Meadow Grass Tuft (12 tris for hero, 8 for valley, 10 for shoreline sedge):
+   * Deep earthy soil-blended root -> lush Alpine Meadow Olive-Forest Green -> sunlit golden-straw tips (0.16m-0.38m)!
    */
-  private buildCurvedGrassTuftGeometry(): THREE.BufferGeometry {
+  private buildCurvedGrassTuftGeometry(variant: 'hero' | 'valley' | 'sedge'): THREE.BufferGeometry {
     const positions: number[] = [];
     const normals: number[] = [];
     const uvs: number[] = [];
@@ -192,67 +253,120 @@ export class VegetationSystem {
     const sway: number[] = [];
     const indices: number[] = [];
 
-    // Sunlit natural alpine meadow vertex colors (NO dark triple-multiplication! Blends seamlessly into meadow turf!)
-    const rootCol: [number, number, number] = [0.74, 0.84, 0.68];
-    const midCol: [number, number, number] = [0.92, 1.00, 0.84];
-    const tipCol: [number, number, number] = [1.10, 1.14, 0.96];
-    const bladeRootCol: [number, number, number] = [0.22, 0.30, 0.14];
-    const bladeMidCol: [number, number, number] = [0.32, 0.44, 0.20];
-    const bladeTipCol: [number, number, number] = [0.46, 0.56, 0.26];
+    // Deep dark earthy soil-blended root -> rich natural olive-forest -> sunlit golden-straw tips (ZERO pale mint!)
+    const rootCol: [number, number, number] =
+      variant === 'sedge' ? [0.36, 0.44, 0.28] : [0.48, 0.56, 0.38];
+    const midCol: [number, number, number] =
+      variant === 'sedge' ? [0.78, 0.90, 0.56] : [0.84, 0.94, 0.64];
+    const tipCol: [number, number, number] =
+      variant === 'sedge' ? [1.02, 0.98, 0.68] : [1.04, 1.04, 0.72];
 
-    // 1) 2 gracefully arched crossed botanical grass-blade tuft cards (8 tris total, ~26 delicate blades each!)
-    const cardAngles = [
-      { az: 0.18, w: 0.44, h: 0.32, lean: 0.05 },
-      { az: 1.78, w: 0.42, h: 0.29, lean: 0.06 },
-    ];
-    for (const c of cardAngles) {
-      const ca = Math.cos(c.az);
-      const sa = Math.sin(c.az);
-      const px = -sa;
-      const pz = ca;
-      const hw = c.w * 0.5;
-      const base = positions.length / 3;
-
-      const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
-        [-ca * hw, 0.0, -sa * hw, 0, 0, 0.0, rootCol],
-        [ca * hw, 0.0, sa * hw, 1, 0, 0.0, rootCol],
-        [-ca * hw * 0.92 + sa * c.lean, c.h * 0.55, -sa * hw * 0.92 - ca * c.lean, 0.04, 0.55, 0.55, midCol],
-        [ca * hw * 0.92 + sa * c.lean, c.h * 0.55, sa * hw * 0.92 - ca * c.lean, 0.96, 0.55, 0.55, midCol],
-        [-ca * hw * 0.72 + sa * c.lean * 1.6, c.h, -sa * hw * 0.72 - ca * c.lean * 1.6, 0.12, 1.0, 1.0, tipCol],
-        [ca * hw * 0.72 + sa * c.lean * 1.6, c.h, sa * hw * 0.72 - ca * c.lean * 1.6, 0.88, 1.0, 1.0, tipCol],
+    if (variant === 'hero') {
+      // 3 organically arched, non-orthogonal curved grass cards (12 tris total -> airy, lush from EVERY angle!)
+      const cards = [
+        { az: 0.16, w: 0.56, h: 0.31, lean: 0.07, ox: 0.0, oz: 0.0 },
+        { az: 1.32, w: 0.52, h: 0.28, lean: 0.08, ox: 0.03, oz: -0.02 },
+        { az: 2.54, w: 0.48, h: 0.25, lean: 0.06, ox: -0.02, oz: 0.03 },
       ];
-      for (let i = 0; i < 6; i++) {
-        const p = pts[i];
-        positions.push(p[0], p[1], p[2]);
-        normals.push(-sa * 0.25, 0.94, ca * 0.25);
-        uvs.push(p[3], p[4]);
-        colors.push(p[6][0], p[6][1], p[6][2]);
-        sway.push(p[5]);
+      for (const c of cards) {
+        const ca = Math.cos(c.az);
+        const sa = Math.sin(c.az);
+        const hw = c.w * 0.5;
+        const base = positions.length / 3;
+
+        const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
+          [c.ox - ca * hw * 1.05, -0.01, c.oz - sa * hw * 1.05, 0.0, 0.0, 0.0, rootCol],
+          [c.ox + ca * hw * 1.05, -0.01, c.oz + sa * hw * 1.05, 1.0, 0.0, 0.0, rootCol],
+          [c.ox - ca * hw * 0.94 + sa * c.lean, c.h * 0.56, c.oz - sa * hw * 0.94 - ca * c.lean, 0.04, 0.56, 0.54, midCol],
+          [c.ox + ca * hw * 0.94 + sa * c.lean, c.h * 0.56, c.oz + sa * hw * 0.94 - ca * c.lean, 0.96, 0.56, 0.54, midCol],
+          [c.ox - ca * hw * 0.72 + sa * c.lean * 1.8, c.h, c.oz - sa * hw * 0.72 - ca * c.lean * 1.8, 0.12, 1.0, 1.0, tipCol],
+          [c.ox + ca * hw * 0.72 + sa * c.lean * 1.8, c.h, c.oz + sa * hw * 0.72 - ca * c.lean * 1.8, 0.88, 1.0, 1.0, tipCol],
+        ];
+        for (let i = 0; i < 6; i++) {
+          const p = pts[i];
+          positions.push(p[0], p[1], p[2]);
+          normals.push(-sa * 0.22, 0.96, ca * 0.22);
+          uvs.push(p[3], p[4]);
+          colors.push(p[6][0], p[6][1], p[6][2]);
+          sway.push(p[5]);
+        }
+        indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
       }
-      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
-      indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
-    }
+    } else if (variant === 'valley') {
+      // Lean 2 curved crossed cards (8 tris!) for distant valley floor tiles
+      const cards = [
+        { az: 0.22, w: 0.58, h: 0.33, lean: 0.06 },
+        { az: 1.76, w: 0.54, h: 0.30, lean: 0.07 },
+      ];
+      for (const c of cards) {
+        const ca = Math.cos(c.az);
+        const sa = Math.sin(c.az);
+        const hw = c.w * 0.5;
+        const base = positions.length / 3;
 
-    // 2) 2 razor-slender curved 3D accent blades emerging cleanly from tuft center (4 tris!)
-    const accentBlades = [
-      { az: 0.95, ox: -0.05, oz: 0.02, h: 0.26, lean: 0.09, wRoot: 0.012, wMid: 0.008 },
-      { az: 3.85, ox: 0.05, oz: -0.02, h: 0.22, lean: 0.10, wRoot: 0.011, wMid: 0.0075 },
-    ];
-    for (let b = 0; b < accentBlades.length; b++) {
-      const sp = accentBlades[b];
-      const ca = Math.cos(sp.az);
-      const sa = Math.sin(sp.az);
-      const px = -sa;
-      const pz = ca;
+        const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
+          [-ca * hw, -0.01, -sa * hw, 0, 0, 0.0, rootCol],
+          [ca * hw, -0.01, sa * hw, 1, 0, 0.0, rootCol],
+          [-ca * hw * 0.92 + sa * c.lean, c.h * 0.56, -sa * hw * 0.92 - ca * c.lean, 0.04, 0.56, 0.54, midCol],
+          [ca * hw * 0.92 + sa * c.lean, c.h * 0.56, sa * hw * 0.92 - ca * c.lean, 0.96, 0.56, 0.54, midCol],
+          [-ca * hw * 0.74 + sa * c.lean * 1.6, c.h, -sa * hw * 0.74 - ca * c.lean * 1.6, 0.12, 1.0, 1.0, tipCol],
+          [ca * hw * 0.74 + sa * c.lean * 1.6, c.h, sa * hw * 0.74 - ca * c.lean * 1.6, 0.88, 1.0, 1.0, tipCol],
+        ];
+        for (let i = 0; i < 6; i++) {
+          const p = pts[i];
+          positions.push(p[0], p[1], p[2]);
+          normals.push(-sa * 0.22, 0.96, ca * 0.22);
+          uvs.push(p[3], p[4]);
+          colors.push(p[6][0], p[6][1], p[6][2]);
+          sway.push(p[5]);
+        }
+        indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
+      }
+    } else {
+      // Shoreline sedge & wet marsh tuft: 2 broad arching sedge cards + 1 angled tall marsh plume (10 tris!)
+      const cards = [
+        { az: 0.14, w: 0.62, h: 0.40, lean: 0.11, ox: 0.0, oz: 0.0 },
+        { az: 1.56, w: 0.58, h: 0.35, lean: 0.12, ox: 0.03, oz: 0.02 },
+      ];
+      for (const c of cards) {
+        const ca = Math.cos(c.az);
+        const sa = Math.sin(c.az);
+        const hw = c.w * 0.5;
+        const base = positions.length / 3;
+        const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
+          [c.ox - ca * hw, -0.02, c.oz - sa * hw, 0, 0, 0.0, rootCol],
+          [c.ox + ca * hw, -0.02, c.oz + sa * hw, 1, 0, 0.0, rootCol],
+          [c.ox - ca * hw * 0.92 + sa * c.lean, c.h * 0.55, c.oz - sa * hw * 0.92 - ca * c.lean, 0.03, 0.55, 0.55, midCol],
+          [c.ox + ca * hw * 0.92 + sa * c.lean, c.h * 0.55, c.oz + sa * hw * 0.92 - ca * c.lean, 0.97, 0.55, 0.55, midCol],
+          [c.ox - ca * hw * 0.68 + sa * c.lean * 1.9, c.h * 0.92, c.oz - sa * hw * 0.68 - ca * c.lean * 1.9, 0.12, 0.94, 0.95, tipCol],
+          [c.ox + ca * hw * 0.68 + sa * c.lean * 1.9, c.h * 0.92, c.oz + sa * hw * 0.68 - ca * c.lean * 1.9, 0.88, 0.94, 0.95, tipCol],
+        ];
+        for (let i = 0; i < 6; i++) {
+          const p = pts[i];
+          positions.push(p[0], p[1], p[2]);
+          normals.push(-sa * 0.22, 0.95, ca * 0.22);
+          uvs.push(p[3], p[4]);
+          colors.push(p[6][0], p[6][1], p[6][2]);
+          sway.push(p[5]);
+        }
+        indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
+      }
+      // 1 arching sedge plume accent (2 tris)
+      const az = 2.45;
+      const ca = Math.cos(az);
+      const sa = Math.sin(az);
+      const hw = 0.22;
       const base = positions.length / 3;
       const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
-        [sp.ox - px * sp.wRoot, 0.0, sp.oz - pz * sp.wRoot, 0, 0, 0.0, bladeRootCol],
-        [sp.ox + px * sp.wRoot, 0.0, sp.oz + pz * sp.wRoot, 1, 0, 0.0, bladeRootCol],
-        [sp.ox + ca * sp.lean * 0.42 - px * sp.wMid, sp.h * 0.56, sp.oz + sa * sp.lean * 0.42 - pz * sp.wMid, 0.2, 0.56, 0.56, bladeMidCol],
-        [sp.ox + ca * sp.lean * 0.42 + px * sp.wMid, sp.h * 0.56, sp.oz + sa * sp.lean * 0.42 + pz * sp.wMid, 0.8, 0.56, 0.56, bladeMidCol],
-        [sp.ox + ca * sp.lean, sp.h, sp.oz + sa * sp.lean, 0.5, 1.0, 1.0, bladeTipCol],
+        [-ca * hw, -0.02, -sa * hw, 0, 0, 0.0, rootCol],
+        [ca * hw, -0.02, sa * hw, 1, 0, 0.0, rootCol],
+        [-ca * hw * 0.8 + sa * 0.14, 0.46, -sa * hw * 0.8 - ca * 0.14, 0.1, 1.0, 1.0, tipCol],
+        [ca * hw * 0.8 + sa * 0.14, 0.46, sa * hw * 0.8 - ca * 0.14, 0.9, 1.0, 1.0, tipCol],
       ];
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 4; i++) {
         const p = pts[i];
         positions.push(p[0], p[1], p[2]);
         normals.push(-sa * 0.2, 0.96, ca * 0.2);
@@ -260,7 +374,7 @@ export class VegetationSystem {
         colors.push(p[6][0], p[6][1], p[6][2]);
         sway.push(p[5]);
       }
-      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2, base + 2, base + 3, base + 4);
+      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
     }
 
     const geo = new THREE.BufferGeometry();
@@ -276,55 +390,102 @@ export class VegetationSystem {
 
   private createGrassCarpetMaterial(assets: LoadedAssets): THREE.MeshStandardMaterial {
     const mat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xffffff),
+      color: new THREE.Color(0xf0f2e4), // Clean natural multiplier preserving calibrated olive-forest linear PBR albedo!
       map: assets.foliage?.grassBladeAlbedo ?? assets.foliage?.grassAlbedo ?? createAlpineGrassTexture(),
-      alphaTest: 0.22,
+      alphaTest: 0.28,
       alphaToCoverage: true,
       vertexColors: true,
-      roughness: 0.86,
+      roughness: 0.92,
       metalness: 0.0,
+      envMapIntensity: 0.24,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
       side: THREE.DoubleSide,
     });
     patchVegetationMaterial(mat, this.uniforms, {
-      swayStrength: 1.02,
+      swayStrength: 0.96,
       waveScale: 0.28,
-      translucency: 0.66,
-      baseDarken: 1.00,
-      normalUpBias: 0.76,
+      translucency: 0.42,
+      baseDarken: 0.54,
+      normalUpBias: 0.78,
       terrainColorMatch: true,
+      rootSoilBlend: true,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(mat);
     return mat;
   }
 
+  private createShorelineSedgeMaterial(assets: LoadedAssets): THREE.MeshStandardMaterial {
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xeef0e0),
+      map: assets.foliage?.reedBladeAlbedo ?? assets.foliage?.grassBladeAlbedo ?? createAlpineGrassTexture(),
+      alphaTest: 0.28,
+      alphaToCoverage: true,
+      vertexColors: true,
+      roughness: 0.90,
+      metalness: 0.0,
+      envMapIntensity: 0.24,
+      emissive: new THREE.Color(0x000000),
+      emissiveIntensity: 0.0,
+      side: THREE.DoubleSide,
+    });
+    patchVegetationMaterial(mat, this.uniforms, {
+      swayStrength: 0.78,
+      waveScale: 0.26,
+      translucency: 0.40,
+      baseDarken: 0.48,
+      normalUpBias: 0.68,
+      terrainColorMatch: true,
+      rootSoilBlend: true,
+      nightDarkenStrength: 1.0,
+    });
+    this.ownedMaterials.push(mat);
+    return mat;
+  }
+
+  private registerFireCullGroup(
+    mesh: THREE.InstancedMesh,
+    xs: number[],
+    zs: number[],
+    baseMatrices: THREE.Matrix4[],
+    baseColors: (THREE.Color | null)[]
+  ): void {
+    this.fireCullGroups.push({
+      mesh,
+      xs: new Float32Array(xs),
+      zs: new Float32Array(zs),
+      baseMatrices,
+      baseColors,
+      hiddenByFire: new Uint8Array(xs.length),
+    });
+  }
+
   /**
-   * Permanent spatially-tiled Valley Alpine Meadow Carpet (~6,000 dense botanical tufts = ~170,000 blades across 6 frustum-culled tiles!).
+   * Permanent spatially-tiled Valley Alpine Meadow Carpet (~3,300 tufts across 6 frustum-culled tiles = 26K tris!)
+   * Relaxed shoreline cutoff down to y >= 0.02 so grass meets Mirrorwater Tarn organically!
    */
   private buildValleyGrassCarpet(
     terrain: ITerrainSystem,
     assets: LoadedAssets,
     rng: () => number
   ): void {
-    const grassGeo = this.buildCurvedGrassTuftGeometry();
+    const grassGeo = this.buildCurvedGrassTuftGeometry('valley');
     const grassMat = this.createGrassCarpetMaterial(assets);
 
-    // 3 X-bands x 2 Z-bands = 6 focused spatial tiles across core playable valley (keeps Vegetation Draw Calls <22!)
     const xEdges = [-82, -26, 28, 82];
-    const zEdges = [-64, 4, 72];
+    const zEdges = [-62, 4, 72];
 
-    // Harmonious natural alpine meadow emerald-olive palette
-    const grassTints = [
-      [0.90, 0.99, 0.86],
-      [0.98, 1.04, 0.88],
-      [1.04, 1.01, 0.82],
-      [0.93, 1.02, 0.86],
-      [1.08, 1.03, 0.82],
+    // Natural earthy Alpine Meadow Olive-Forest Green & dry golden-straw tints (ZERO mint!)
+    const grassTints: Array<[number, number, number]> = [
+      [0.76, 0.90, 0.68],
+      [0.86, 0.96, 0.70],
+      [0.96, 0.94, 0.62],
+      [0.72, 0.88, 0.66],
+      [1.00, 0.95, 0.64],
     ];
 
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
     const color = new THREE.Color();
 
     for (let ix = 0; ix < xEdges.length - 1; ix++) {
@@ -334,21 +495,26 @@ export class VegetationSystem {
         const zMin = zEdges[iz];
         const zMax = zEdges[iz + 1];
 
-        let targetTufts = 560;
-        if (ix === 1 && iz === 1) targetTufts = 1650; // Spawn Overlook & Tarn SW meadow (~46,000 blades!)
-        else if (ix === 2 && iz === 1) targetTufts = 1480; // Mirrorwater Tarn SE shore & overlook flank (~41,000 blades!)
-        else if (ix === 2 && iz === 0) targetTufts = 1180; // Mirrorwater Tarn east shore & Surveyor Camp (~33,000 blades!)
-        else if (ix === 1 && iz === 0) targetTufts = 1080; // Mirrorwater Tarn north shore & creek valley (~30,000 blades!)
-        else if (ix === 0 && iz === 1) targetTufts = 920; // Standing Stones glade (~26,000 blades!)
+        let targetTufts = 320;
+        if (ix === 1 && iz === 1) targetTufts = 840; // Spawn Overlook & Tarn SW meadow
+        else if (ix === 2 && iz === 1) targetTufts = 780; // Mirrorwater Tarn SE shore
+        else if (ix === 2 && iz === 0) targetTufts = 660; // Mirrorwater Tarn east shore & Surveyor Camp
+        else if (ix === 1 && iz === 0) targetTufts = 580; // Mirrorwater Tarn north shore & creek valley
+        else if (ix === 0 && iz === 1) targetTufts = 480; // Standing Stones glade
 
         const mesh = new THREE.InstancedMesh(grassGeo, grassMat, targetTufts);
         mesh.castShadow = false;
         mesh.receiveShadow = true;
         mesh.frustumCulled = true;
 
+        const xs: number[] = [];
+        const zs: number[] = [];
+        const mats: THREE.Matrix4[] = [];
+        const cols: (THREE.Color | null)[] = [];
+
         let placed = 0;
         let attempts = 0;
-        const maxAttempts = targetTufts * 5;
+        const maxAttempts = targetTufts * 6;
 
         while (placed < targetTufts && attempts < maxAttempts) {
           attempts++;
@@ -357,10 +523,14 @@ export class VegetationSystem {
           if (!terrain.isInsideBounds(x, z)) continue;
 
           const y = terrain.getHeight(x, z);
-          if (y < 0.14 || y > 22.8) continue;
-          if (terrain.getWaterDepth(x, z) > 0.015) continue;
-          if (terrain.getSlope(x, z) > 0.56) continue;
-          if (this.isNearLandmark(x, z, 1.45)) continue;
+          // RELAXED SHORELINE CUTOFF: allow lush grass right down to y >= 0.02 (was 0.14)!
+          if (y < 0.02 || y > 22.4) continue;
+          const waterDepth = terrain.getWaterDepth(x, z);
+          const lakeDist = terrain.getLakeDistance(x, z);
+          const maxAllowedWaterDepth = lakeDist < 6.5 ? 0.08 : 0.02;
+          if (waterDepth > maxAllowedWaterDepth) continue;
+          if (terrain.getSlope(x, z) > 0.58) continue;
+          if (this.isNearLandmark(x, z, 1.35)) continue;
 
           const sx = WORLD_CONFIG.SPAWN_POS.x;
           const sz = WORLD_CONFIG.SPAWN_POS.z;
@@ -369,32 +539,40 @@ export class VegetationSystem {
           const abLenSq = abx * abx + abz * abz;
           const segT = Math.max(0, Math.min(1, ((x - sx) * abx + (z - sz) * abz) / abLenSq));
           const pathDist = Math.hypot(x - (sx + abx * segT), z - (sz + abz * segT));
-          if (pathDist < 1.25 && rng() < 0.80) continue;
+          if (pathDist < 1.15 && rng() < 0.80) continue;
 
           const bio = terrain.getBiomeWeights(x, z);
-          if (bio.rock > 0.56 || bio.gravel > 0.65 || bio.snow > 0.45) continue;
+          if (bio.rock > 0.58 || bio.gravel > 0.72 || bio.snow > 0.45) continue;
 
           const drift =
             Math.sin(x * 0.14) * Math.cos(z * 0.14) * 0.5 +
             Math.sin((x + z) * 0.065) * 0.35;
-          const affinity = bio.grass * 0.95 + bio.forest * 0.50 + 0.46 + drift * 0.22;
+          const shoreBoost = lakeDist < 5.0 ? 0.45 : 0.0;
+          const affinity = bio.grass * 0.95 + bio.forest * 0.50 + 0.44 + shoreBoost + drift * 0.22;
           if (rng() > affinity) continue;
 
           const spawnDist = Math.hypot(x - sx, z - sz);
-          const nearSpawnFactor = spawnDist < 2.6 ? 0.68 : spawnDist < 6.5 ? 0.88 : 1.0;
-          const heightMod = (0.74 + rng() * 0.68) * nearSpawnFactor * (1 - bio.rock * 0.42);
-          const widthMod = 0.96 + rng() * 0.52;
+          const nearSpawnFactor = spawnDist < 2.4 ? 0.62 : spawnDist < 6.5 ? 0.88 : 1.0;
+          const heightMod = (0.78 + rng() * 0.62) * nearSpawnFactor * (1 - bio.rock * 0.42);
+          const widthMod = 1.08 + rng() * 0.54;
 
           dummy.position.set(x, y - 0.02, z);
           dummy.rotation.set((rng() - 0.5) * 0.16, rng() * Math.PI * 2, (rng() - 0.5) * 0.16);
           dummy.scale.set(widthMod, heightMod, widthMod);
           dummy.updateMatrix();
-          mesh.setMatrixAt(placed, dummy.matrix);
+          const mClone = dummy.matrix.clone();
+          mesh.setMatrixAt(placed, mClone);
 
           const tint = grassTints[Math.floor(rng() * grassTints.length)];
-          const bright = 0.88 + rng() * 0.22;
+          const bright = 0.84 + rng() * 0.22;
           color.setRGB(tint[0] * bright, tint[1] * bright, tint[2] * bright);
           mesh.setColorAt(placed, color);
+          const cClone = color.clone();
+
+          xs.push(x);
+          zs.push(z);
+          mats.push(mClone);
+          cols.push(cClone);
           placed++;
         }
 
@@ -404,6 +582,7 @@ export class VegetationSystem {
           if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
           mesh.computeBoundingSphere();
           this.undergrowthGroup.add(mesh);
+          this.registerFireCullGroup(mesh, xs, zs, mats, cols);
         } else {
           mesh.dispose();
         }
@@ -412,30 +591,176 @@ export class VegetationSystem {
   }
 
   /**
-   * Player-centered ultra-dense close-range curved meadow carpet (2,500 tufts = ~70,000 individual blades in 17m radius!)
-   * Velvety unbroken Ghost of Tsushima / The Witcher 3 alpine meadow carpet with ZERO bare dirt patches!
+   * Lush Wild Lakeshore Sedge & Wet Marsh Grass Ring around Mirrorwater Tarn (4 frustum-cullable shoreline sectors!).
+   * Samples the TRUE organic shoreline using `terrain.getLakeSignedDistance(x, z)` directly (adapts to irregular coves,
+   * SW bay, and East glacial lobe!) down to `y >= 0.02` so the ENTIRE far bank in `03_lake_shore.jpg` is wild & verdant!
+   */
+  private buildLakeshoreSedgeCarpet(
+    terrain: ITerrainSystem,
+    assets: LoadedAssets,
+    rng: () => number
+  ): void {
+    const sedgeGeo = this.buildCurvedGrassTuftGeometry('sedge');
+    const sedgeMat = this.createShorelineSedgeMaterial(assets);
+
+    // 4 spatial shoreline quadrants around Mirrorwater Tarn (N, E, S, W -> 4 DC total, frustum-culled!)
+    const cx = 25.5;
+    const cz = -8.5;
+    const sectorTargets = [420, 440, 340, 400]; // Total 1,600 lush wild shoreline sedge & marsh tufts!
+    const sectorNames = ['ShoreNorth', 'ShoreEast', 'ShoreSouth', 'ShoreWest'];
+
+    const sedgeTints: Array<[number, number, number]> = [
+      [0.74, 0.88, 0.62],
+      [0.84, 0.92, 0.62],
+      [0.94, 0.90, 0.58],
+      [0.68, 0.84, 0.60],
+    ];
+
+    const dummy = this._dummy;
+    const color = new THREE.Color();
+
+    for (let sIdx = 0; sIdx < 4; sIdx++) {
+      const target = sectorTargets[sIdx];
+      const mesh = new THREE.InstancedMesh(sedgeGeo, sedgeMat, target);
+      mesh.name = sectorNames[sIdx];
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+
+      const xs: number[] = [];
+      const zs: number[] = [];
+      const mats: THREE.Matrix4[] = [];
+      const cols: (THREE.Color | null)[] = [];
+
+      let placed = 0;
+      let attempts = 0;
+      const maxAttempts = target * 24;
+
+      while (placed < target && attempts < maxAttempts) {
+        attempts++;
+        const x = -22 + rng() * 96; // covers full Mirrorwater Tarn + SW bay + East glacial lobe!
+        const z = -46 + rng() * 76;
+        if (!terrain.isInsideBounds(x, z)) continue;
+
+        const dx = x - cx;
+        const dz = z - cz;
+        // Partition cleanly into N (0), E (1), S (2), W (3) quadrants around lake center
+        const inSector =
+          sIdx === 0
+            ? dz < 0 && Math.abs(dz) >= Math.abs(dx) * 0.35
+            : sIdx === 1
+            ? dx >= 0 && Math.abs(dx) >= Math.abs(dz) * 0.35
+            : sIdx === 2
+            ? dz >= 0 && Math.abs(dz) >= Math.abs(dx) * 0.35
+            : dx < 0 && Math.abs(dx) >= Math.abs(dz) * 0.35;
+        if (!inSector) continue;
+
+        const lakeSdf = terrain.getLakeSignedDistance(x, z);
+        // Hug the TRUE organic Mirrorwater Tarn shoreline band (-0.9m wet rim to +7.2m up bank!)
+        if (lakeSdf < -0.9 || lakeSdf > 7.2) continue;
+
+        // Organic irregular bay/cove clustering along the shoreline (NOT a uniform thin stripe!)
+        const ang = Math.atan2(dz, dx);
+        const clusterWave = Math.sin(ang * 8.3 + 0.6) * 0.32 + Math.cos(ang * 15.1 - 1.1) * 0.24;
+        const distFactor = 1.0 - Math.max(0, lakeSdf) / 8.0;
+        if (rng() > distFactor * (0.78 + clusterWave) + 0.18) continue;
+
+        const y = terrain.getHeight(x, z);
+        const waterDepth = terrain.getWaterDepth(x, z);
+        // Lush sedge right down to y >= 0.02 along shoreline!
+        if (y < 0.02 || y > 3.0) continue;
+        if (waterDepth > 0.16) continue;
+        if (terrain.getSlope(x, z) > 0.72) continue;
+        if (this.isNearLandmark(x, z, 1.35)) continue;
+
+        const hMod = (0.84 + rng() * 0.88) * (lakeSdf < 1.8 ? 1.18 : 1.0);
+        const wMod = (1.00 + rng() * 0.68) * (lakeSdf < 2.8 ? 1.18 : 1.0);
+
+        dummy.position.set(x, Math.max(y - 0.02, 0.015), z);
+        dummy.rotation.set((rng() - 0.5) * 0.22, rng() * Math.PI * 2, (rng() - 0.5) * 0.22);
+        dummy.scale.set(wMod, hMod, wMod);
+        dummy.updateMatrix();
+        const mClone = dummy.matrix.clone();
+        mesh.setMatrixAt(placed, mClone);
+
+        const tint = sedgeTints[Math.floor(rng() * sedgeTints.length)];
+        const bright = 0.84 + rng() * 0.24;
+        color.setRGB(tint[0] * bright, tint[1] * bright, tint[2] * bright);
+        mesh.setColorAt(placed, color);
+        const cClone = color.clone();
+
+        xs.push(x);
+        zs.push(z);
+        mats.push(mClone);
+        cols.push(cClone);
+        placed++;
+      }
+
+      if (placed > 0) {
+        mesh.count = placed;
+        mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+        mesh.computeBoundingSphere();
+        this.undergrowthGroup.add(mesh);
+        this.registerFireCullGroup(mesh, xs, zs, mats, cols);
+      } else {
+        mesh.dispose();
+      }
+    }
+  }
+
+  /**
+   * Ultra-lush, seamless close-range curved meadow grass carpet (1,600 high-craft tufts = ~105,000 fine arching blades!)
+   * SPLIT INTO 4 FRUSTUM-CULLABLE QUADRANTS around the camera so behind-camera grass is NEVER drawn!
+   * Concentrates 82% densely in the hero 14m radius with 3 natural height strata (0.16m-0.38m) & relaxed shoreline cutoff (y >= 0.02)!
    */
   private buildPlayerCenteredGrassCarpet(terrain: ITerrainSystem, assets: LoadedAssets): void {
-    const capacity = 2800;
-    const grassGeo = this.buildCurvedGrassTuftGeometry();
+    const totalCapacity = 1600;
+    const quadCap = Math.ceil(totalCapacity / 4) + 24; // 424 per quadrant (~400 used each)
+    const grassGeo = this.buildCurvedGrassTuftGeometry('hero');
     const grassMat = this.createGrassCarpetMaterial(assets);
-
-    const mesh = new THREE.InstancedMesh(grassGeo, grassMat, capacity);
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
     const anchorX = WORLD_CONFIG.SPAWN_POS.x;
     const anchorZ = WORLD_CONFIG.SPAWN_POS.z;
+
+    const quadSpecs: Array<{ ox: number; oz: number; seedOff: number }> = [
+      { ox: 7.2, oz: -7.2, seedOff: 11003 }, // Q0: East-North
+      { ox: -7.2, oz: -7.2, seedOff: 22003 }, // Q1: West-North
+      { ox: -7.2, oz: 7.2, seedOff: 33013 }, // Q2: West-South
+      { ox: 7.2, oz: 7.2, seedOff: 44017 }, // Q3: East-South
+    ];
+
+    const makeQuad = (spec: { ox: number; oz: number; seedOff: number }): PlayerGrassQuadrant => {
+      const mesh = new THREE.InstancedMesh(grassGeo, grassMat, quadCap);
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.undergrowthGroup.add(mesh);
+      return {
+        mesh,
+        capacity: quadCap,
+        usedCount: 0,
+        offsetX: spec.ox,
+        offsetZ: spec.oz,
+        lastAnchorX: anchorX,
+        lastAnchorZ: anchorZ,
+        seedOffset: spec.seedOff,
+      };
+    };
+
     this.playerGrassState = {
-      mesh,
-      capacity,
+      quads: [
+        makeQuad(quadSpecs[0]),
+        makeQuad(quadSpecs[1]),
+        makeQuad(quadSpecs[2]),
+        makeQuad(quadSpecs[3]),
+      ],
       lastAnchorX: anchorX,
       lastAnchorZ: anchorZ,
       seedCounter: 12007,
     };
-    this.undergrowthGroup.add(mesh);
+
     this.populatePlayerGrassAround(terrain, anchorX, anchorZ, 12007);
   }
 
@@ -443,75 +768,133 @@ export class VegetationSystem {
     const st = this.playerGrassState;
     if (!st) return;
     const rng = createRng(seed);
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
     const color = new THREE.Color();
 
-    const grassTints = [
-      [0.96, 1.04, 0.92],
-      [1.04, 1.08, 0.92],
-      [1.08, 1.04, 0.86],
-      [0.95, 1.04, 0.90],
+    // Authentic earthy Alpine Meadow Olive-Forest Green & warm straw-gold tints (ZERO pale mint!)
+    const grassTints: Array<[number, number, number]> = [
+      [0.76, 0.90, 0.66],
+      [0.86, 0.95, 0.68],
+      [0.96, 0.94, 0.62],
+      [0.74, 0.89, 0.64],
+      [1.00, 0.95, 0.64],
     ];
 
-    let placed = 0;
-    let attempts = 0;
+    const spawnX = WORLD_CONFIG.SPAWN_POS.x;
+    const spawnZ = WORLD_CONFIG.SPAWN_POS.z;
+    const abx = 14 - spawnX;
+    const abz = 14 - spawnZ;
+    const abLenSq = abx * abx + abz * abz;
+
+    // Distribute 1,600 high-craft tufts evenly across 4 frustum-cullable quadrants around (cx, cz)!
+    const perQuadTarget = 400;
     const goldenAngle = 2.399963229728653;
 
-    while (placed < st.capacity && attempts < st.capacity * 4) {
-      attempts++;
-      // Concentrate 80% ultra-dense velvety meadow carpet within 11.5m of player (100% continuous cover!), 20% out to 20m!
-      const rNorm = placed / st.capacity;
-      const rad = rNorm < 0.80 ? 0.4 + Math.sqrt(rNorm / 0.80) * 11.1 : 11.5 + Math.sqrt((rNorm - 0.80) / 0.20) * 8.5;
-      const ang = placed * goldenAngle + rng() * 0.45;
-      const x = cx + Math.cos(ang) * rad + (rng() - 0.5) * 0.65;
-      const z = cz + Math.sin(ang) * rad + (rng() - 0.5) * 0.65;
+    for (let qi = 0; qi < 4; qi++) {
+      const q = st.quads[qi];
+      const quadXs: number[] = [];
+      const quadZs: number[] = [];
+      const quadMats: THREE.Matrix4[] = [];
+      const quadCols: (THREE.Color | null)[] = [];
+      let placed = 0;
+      let attempts = 0;
+      const maxAttempts = perQuadTarget * 8;
 
-      if (!terrain.isInsideBounds(x, z)) continue;
-      const y = terrain.getHeight(x, z);
-      if (y < 0.14 || y > 23.0) continue;
-      if (terrain.getWaterDepth(x, z) > 0.01) continue;
-      if (terrain.getSlope(x, z) > 0.55) continue;
-      if (this.isNearLandmark(x, z, 1.4)) continue;
+      // Quadrant diagonal angle bounds: Q0 [-PI/2, 0], Q1 [-PI, -PI/2], Q2 [PI/2, PI], Q3 [0, PI/2]
+      const aStart = qi === 0 ? -Math.PI * 0.5 : qi === 1 ? -Math.PI : qi === 2 ? Math.PI * 0.5 : 0;
 
-      const spawnDist = Math.hypot(x - WORLD_CONFIG.SPAWN_POS.x, z - WORLD_CONFIG.SPAWN_POS.z);
-      const sx = WORLD_CONFIG.SPAWN_POS.x;
-      const sz = WORLD_CONFIG.SPAWN_POS.z;
-      const abx = 14 - sx;
-      const abz = 14 - sz;
-      const abLenSq = abx * abx + abz * abz;
-      const segT = Math.max(0, Math.min(1, ((x - sx) * abx + (z - sz) * abz) / abLenSq));
-      const pathDist = Math.hypot(x - (sx + abx * segT), z - (sz + abz * segT));
-      if (pathDist < 1.1 && rng() < 0.82) continue;
+      while (placed < perQuadTarget && attempts < maxAttempts) {
+        attempts++;
+        // Concentrate 82% ultra-lush seamless meadow carpet tightly inside the HERO 14m radius (0.22m..14.0m!),
+        // and 18% smoothly bridging out to 21.5m!
+        const rNorm = placed / perQuadTarget;
+        const rad =
+          rNorm < 0.82
+            ? 0.22 + Math.sqrt(rNorm / 0.82) * 13.78
+            : 14.0 + Math.sqrt((rNorm - 0.82) / 0.18) * 7.5;
+        const localFrac = (placed * goldenAngle * 0.37 + attempts * 0.13) % 1;
+        const ang = aStart + localFrac * (Math.PI * 0.5);
+        const x = cx + Math.cos(ang) * rad + (rng() - 0.5) * 0.45;
+        const z = cz + Math.sin(ang) * rad + (rng() - 0.5) * 0.45;
 
-      const bio = terrain.getBiomeWeights(x, z);
-      if (bio.rock > 0.54 || bio.gravel > 0.62 || bio.snow > 0.42) continue;
+        if (!terrain.isInsideBounds(x, z)) continue;
+        const y = terrain.getHeight(x, z);
+        // RELAXED SHORELINE CUTOFF: allow lush grass right down to y >= 0.02 along lakeshore!
+        if (y < 0.02 || y > 22.6) continue;
+        const waterDepth = terrain.getWaterDepth(x, z);
+        const lakeDist = terrain.getLakeDistance(x, z);
+        if (waterDepth > (lakeDist < 6.0 ? 0.08 : 0.02)) continue;
+        if (terrain.getSlope(x, z) > 0.58) continue;
+        if (this.isNearLandmark(x, z, 1.3)) continue;
+        if (this.isPointNearAnyFire(x, z)) continue;
 
-      const nearSpawnFactor = spawnDist < 2.2 ? 0.62 : 1.0;
-      const hMod = (0.72 + rng() * 0.68) * nearSpawnFactor * (1 - bio.rock * 0.4);
-      const wMod = 0.92 + rng() * 0.52;
+        const segT = Math.max(0, Math.min(1, ((x - spawnX) * abx + (z - spawnZ) * abz) / abLenSq));
+        const pathDist = Math.hypot(x - (spawnX + abx * segT), z - (spawnZ + abz * segT));
+        if (pathDist < 1.05 && rng() < 0.84) continue;
 
-      dummy.position.set(x, y - 0.02, z);
-      dummy.rotation.set((rng() - 0.5) * 0.16, rng() * Math.PI * 2, (rng() - 0.5) * 0.16);
-      dummy.scale.set(wMod, hMod, wMod);
-      dummy.updateMatrix();
-      st.mesh.setMatrixAt(placed, dummy.matrix);
+        const bio = terrain.getBiomeWeights(x, z);
+        if (bio.rock > 0.56 || bio.gravel > 0.68 || bio.snow > 0.42) continue;
 
-      const tint = grassTints[Math.floor(rng() * grassTints.length)];
-      const bright = 0.88 + rng() * 0.22;
-      color.setRGB(tint[0] * bright, tint[1] * bright, tint[2] * bright);
-      st.mesh.setColorAt(placed, color);
-      placed++;
+        // Multi-height natural alpine meadow strata (0.16m-0.38m) so ground coverage is lush & gap-free!
+        const stratum = rng();
+        let hMod: number;
+        let wMod: number;
+        if (stratum < 0.46) {
+          // Low dense velvety turf layer (0.16m-0.22m) with wider spread -> seals ALL bare gaps against soil!
+          hMod = 0.16 / 0.30 + rng() * (0.06 / 0.30);
+          wMod = 1.24 + rng() * 0.28;
+        } else if (stratum < 0.86) {
+          // Mid lush meadow tufts (0.23m-0.31m)
+          hMod = 0.23 / 0.30 + rng() * (0.08 / 0.30);
+          wMod = 0.98 + rng() * 0.24;
+        } else {
+          // Tall graceful sunlit alpine grass stalks (0.31m-0.38m)
+          hMod = 0.31 / 0.30 + rng() * (0.07 / 0.30);
+          wMod = 0.88 + rng() * 0.20;
+        }
+
+        const spawnDist = Math.hypot(x - spawnX, z - spawnZ);
+        const nearSpawnFactor = spawnDist < 2.0 ? 0.68 : 1.0;
+        hMod *= nearSpawnFactor * (1 - bio.rock * 0.35);
+
+        dummy.position.set(x, y - 0.02, z);
+        dummy.rotation.set((rng() - 0.5) * 0.18, rng() * Math.PI * 2, (rng() - 0.5) * 0.18);
+        dummy.scale.set(wMod, hMod, wMod);
+        dummy.updateMatrix();
+        const mClone = dummy.matrix.clone();
+        q.mesh.setMatrixAt(placed, mClone);
+
+        const tint = grassTints[Math.floor(rng() * grassTints.length)];
+        const bright = 0.84 + rng() * 0.24;
+        color.setRGB(tint[0] * bright, tint[1] * bright, tint[2] * bright);
+        q.mesh.setColorAt(placed, color);
+
+        quadXs.push(x);
+        quadZs.push(z);
+        quadMats.push(mClone);
+        quadCols.push(color.clone());
+        placed++;
+      }
+
+      q.usedCount = placed;
+      q.mesh.count = placed;
+      q.mesh.instanceMatrix.needsUpdate = true;
+      if (q.mesh.instanceColor) q.mesh.instanceColor.needsUpdate = true;
+      // Tight bounding sphere centered on this quadrant for sharp Three.js frustum culling!
+      q.mesh.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(cx + q.offsetX, terrain.getHeight(cx + q.offsetX, cz + q.offsetZ), cz + q.offsetZ),
+        14.8
+      );
+      q.lastAnchorX = cx;
+      q.lastAnchorZ = cz;
     }
 
-    st.mesh.count = placed;
-    st.mesh.instanceMatrix.needsUpdate = true;
-    if (st.mesh.instanceColor) st.mesh.instanceColor.needsUpdate = true;
     st.lastAnchorX = cx;
     st.lastAnchorZ = cz;
   }
 
   // ===========================================================================
-  // 2. WOODLAND FERNS (Procedural Tiled + Instanced Decimated Photoscanned GLTF!)
+  // 2. WOODLAND FERNS (Lean Procedural Forest-Shade Ferns + 18 Thoughtfully Placed Photoscanned GLTF Ferns!)
   // ===========================================================================
 
   private buildInstancedFerns(
@@ -519,10 +902,10 @@ export class VegetationSystem {
     assets: LoadedAssets,
     rng: () => number
   ): void {
-    const totalTarget = 420;
+    const totalTarget = 180;
     const fernTex = assets.foliage?.fernAlbedo ?? createWoodlandFernTexture();
 
-    // Arched 5-frond botanical rosette fern (10 tris/frond = 50 tris)
+    // Graceful arched 3-frond botanical woodland rosette fern (18 tris, deep natural forest shade!)
     const positions: number[] = [];
     const normals: number[] = [];
     const uvs: number[] = [];
@@ -530,37 +913,37 @@ export class VegetationSystem {
     const sway: number[] = [];
     const indices: number[] = [];
 
-    const frondCount = 5;
+    const frondCount = 3;
     for (let f = 0; f < frondCount; f++) {
-      const az = (f / frondCount) * Math.PI * 2 + (f % 2) * 0.26;
+      const az = (f / frondCount) * Math.PI * 2 + (f % 2) * 0.34;
       const ca = Math.cos(az);
       const sa = Math.sin(az);
       const px = -sa;
       const pz = ca;
-      const len = 0.68 + (f % 2) * 0.22;
-      const maxH = 0.40 + (f % 2) * 0.14;
-      const maxW = 0.22;
+      const len = 0.60 + (f % 2) * 0.20;
+      const maxH = 0.36 + (f % 2) * 0.12;
+      const maxW = 0.20;
       const base = positions.length / 3;
 
       const stations = [
-        { r: 0.03, y: 0.02, w: 0.09, v: 0.0, sw: 0.05 },
-        { r: len * 0.48, y: maxH, w: maxW, v: 0.52, sw: 0.55 },
-        { r: len, y: maxH * 0.60, w: maxW * 0.72, v: 1.0, sw: 0.95 },
+        { r: 0.03, y: 0.02, w: 0.08, v: 0.0, sw: 0.05 },
+        { r: len * 0.50, y: maxH, w: maxW, v: 0.52, sw: 0.55 },
+        { r: len, y: maxH * 0.58, w: maxW * 0.70, v: 1.0, sw: 0.95 },
       ];
 
       for (let s = 0; s < stations.length; s++) {
         const st = stations[s];
-        const sh = 0.56 + st.sw * 0.48;
+        const sh = 0.48 + st.sw * 0.46;
         positions.push(ca * st.r - px * st.w, st.y - st.w * 0.12, sa * st.r - pz * st.w);
         normals.push(-sa * 0.3, 0.92, ca * 0.3);
         uvs.push(0, st.v);
-        colors.push(sh * 0.90, sh, sh * 0.86);
+        colors.push(sh * 0.84, sh * 0.96, sh * 0.78);
         sway.push(st.sw);
 
         positions.push(ca * st.r + px * st.w, st.y + st.w * 0.12, sa * st.r + pz * st.w);
         normals.push(-sa * 0.3, 0.92, ca * 0.3);
         uvs.push(1, st.v);
-        colors.push(sh * 0.90, sh, sh * 0.86);
+        colors.push(sh * 0.84, sh * 0.96, sh * 0.78);
         sway.push(st.sw);
       }
 
@@ -578,53 +961,57 @@ export class VegetationSystem {
     geo.computeVertexNormals();
 
     const mat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xe4f2dc),
+      color: new THREE.Color(0xb8caa8),
       map: fernTex,
-      alphaTest: 0.34,
+      alphaTest: 0.38,
       alphaToCoverage: true,
       side: THREE.DoubleSide,
-      roughness: 0.76,
+      roughness: 0.90,
       metalness: 0.0,
+      envMapIntensity: 0.22,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
       vertexColors: true,
     });
     patchVegetationMaterial(mat, this.uniforms, {
-      swayStrength: 0.52,
+      swayStrength: 0.46,
       waveScale: 0.26,
-      translucency: 0.66,
-      baseDarken: 0.62,
+      translucency: 0.44,
+      baseDarken: 0.40,
+      rootSoilBlend: true,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(mat);
 
-    // Partition into 4 spatial quadrants so off-screen woodland ferns are frustum-culled!
+    // Partition into 4 spatial quadrants (strictly in shaded forest groves, NEVER on sunny spawn bluff!)
     const quadBuckets: Array<{ xMin: number; xMax: number; zMin: number; zMax: number; list: Array<{ x: number; y: number; z: number }> }> = [
-      { xMin: -140, xMax: 2, zMin: -140, zMax: 8, list: [] },
-      { xMin: 2, xMax: 140, zMin: -140, zMax: 8, list: [] },
-      { xMin: -140, xMax: 2, zMin: 8, zMax: 140, list: [] },
-      { xMin: 2, xMax: 140, zMin: 8, zMax: 140, list: [] },
+      { xMin: -135, xMax: -18, zMin: -110, zMax: 18, list: [] },
+      { xMin: 18, xMax: 135, zMin: -110, zMax: 18, list: [] },
+      { xMin: -135, xMax: -18, zMin: 18, zMax: 110, list: [] },
+      { xMin: 28, xMax: 135, zMin: 18, zMax: 110, list: [] },
     ];
 
     let placed = 0;
     let attempts = 0;
     while (placed < totalTarget && attempts < totalTarget * 10) {
       attempts++;
-      const range = 132;
+      const range = 128;
       const x = (rng() - 0.5) * 2 * range;
       const z = (rng() - 0.5) * 2 * range;
       if (!terrain.isInsideBounds(x, z)) continue;
       const y = terrain.getHeight(x, z);
-      if (y < 0.35 || y > 21.0) continue;
+      if (y < 0.45 || y > 20.0) continue;
       if (terrain.getWaterDepth(x, z) > 0.04) continue;
-      if (terrain.getSlope(x, z) > 0.54) continue;
+      if (terrain.getSlope(x, z) > 0.52) continue;
+      // Keep ferns strictly in deep forest shade (NOT sunny open meadow or spawn bluff!)
+      if (this.isInsideOpeningCrosshairCone(x, z, 4.0)) continue;
 
       const bio = terrain.getBiomeWeights(x, z);
       const stoneDist = Math.hypot(x - DEFAULT_LANDMARKS[3].position.x, z - DEFAULT_LANDMARKS[3].position.z);
       const hollowBonus = stoneDist < 26 ? 0.42 : 0;
-      const shadeChance = bio.forest * 0.92 + 0.14 + hollowBonus;
+      const shadeChance = bio.forest * 0.95 + 0.08 + hollowBonus;
       if (rng() > shadeChance) continue;
-      if (this.isNearLandmark(x, z, 2.4)) continue;
+      if (this.isNearLandmark(x, z, 2.6)) continue;
 
       const bucket = quadBuckets.find((q) => x >= q.xMin && x < q.xMax && z >= q.zMin && z < q.zMax);
       if (bucket) {
@@ -633,7 +1020,7 @@ export class VegetationSystem {
       }
     }
 
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
     const color = new THREE.Color();
     for (const q of quadBuckets) {
       if (q.list.length === 0) continue;
@@ -644,17 +1031,18 @@ export class VegetationSystem {
 
       for (let i = 0; i < q.list.length; i++) {
         const p = q.list[i];
-        const sc = 0.72 + rng() * 0.92;
+        const sc = 0.68 + rng() * 0.78;
         dummy.position.set(p.x, p.y - 0.04, p.z);
         dummy.rotation.set(0, rng() * Math.PI * 2, 0);
-        dummy.scale.set(sc, sc * (0.85 + rng() * 0.30), sc);
+        dummy.scale.set(sc, sc * (0.84 + rng() * 0.26), sc);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
 
-        const v = 0.84 + rng() * 0.30;
-        color.setRGB(0.86 * v, 0.96 * v, 0.82 * v);
+        const v = 0.78 + rng() * 0.28;
+        color.setRGB(0.78 * v, 0.90 * v, 0.72 * v);
         mesh.setColorAt(i, color);
       }
+      mesh.count = q.list.length;
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingSphere();
@@ -663,8 +1051,8 @@ export class VegetationSystem {
   }
 
   /**
-   * Instances ALL decimated photoscanned GLTF woodland ferns (`assets.models.fern`) in 2 spatial InstancedMesh halves
-   * (2 Draw Calls instead of 336 Draw Calls, castShadow = false, frustumCulled = true!).
+   * Instances 18 decimated photoscanned GLTF woodland ferns thoughtfully in hero forest shade
+   * (cut from 34 -> 18, saving ~40K tris! castShadow = false, deep forest green!).
    */
   private scatterPhotoscannedWoodlandFerns(
     terrain: ITerrainSystem,
@@ -678,45 +1066,59 @@ export class VegetationSystem {
     if (!merged) return;
 
     const fernMat = (merged.material as THREE.MeshStandardMaterial).clone();
-    fernMat.color = new THREE.Color(0xdce8d4);
+    fernMat.color = new THREE.Color(0x9ab08a); // Deep shaded woodland green (NEVER neon bright triangles!)
     fernMat.emissive = new THREE.Color(0x000000);
     fernMat.emissiveIntensity = 0.0;
-    fernMat.roughness = 0.78;
+    fernMat.roughness = 0.92;
     fernMat.metalness = 0.0;
-    fernMat.alphaTest = 0.42;
+    fernMat.envMapIntensity = 0.18;
+    fernMat.alphaTest = 0.48;
     fernMat.alphaToCoverage = true;
     fernMat.transparent = false;
     fernMat.depthWrite = true;
     fernMat.side = THREE.DoubleSide;
     patchVegetationMaterial(fernMat, this.uniforms, {
-      swayStrength: 0.42,
+      swayStrength: 0.38,
       waveScale: 0.24,
-      translucency: 0.56,
-      baseDarken: 0.76,
+      translucency: 0.40,
+      baseDarken: 0.42,
       useUvSway: true,
+      rootSoilBlend: true,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(fernMat);
 
+    // Thoughtful hero forest shade anchor points (Western Standing Stones pines & Eastern Surveyor pine ridge — NEVER spawn bluff!)
+    const shadeAnchors: Array<{ x: number; z: number; r: number }> = [
+      { x: -48, z: 12, r: 18 },
+      { x: -56, z: -16, r: 16 },
+      { x: -42, z: -30, r: 14 },
+      { x: 56, z: -26, r: 16 },
+      { x: 62, z: 12, r: 16 },
+      { x: 44, z: -44, r: 14 },
+    ];
+
     const halves: Array<Array<{ x: number; y: number; z: number; sc: number; rot: number }>> = [[], []];
     let placed = 0;
-    for (let i = 0; i < 180 && placed < 34; i++) {
-      const range = 96;
-      const x = (rng() - 0.5) * 2 * range;
-      const z = (rng() - 0.5) * 2 * range + 4;
+    const targetFerns = 18; // Cut 34 -> 18 (~40K fewer tris!)
+
+    for (let i = 0; i < 160 && placed < targetFerns; i++) {
+      const anc = shadeAnchors[i % shadeAnchors.length];
+      const ang = rng() * Math.PI * 2;
+      const dist = Math.sqrt(rng()) * anc.r;
+      const x = anc.x + Math.cos(ang) * dist;
+      const z = anc.z + Math.sin(ang) * dist;
       if (!terrain.isInsideBounds(x, z)) continue;
       const y = terrain.getHeight(x, z);
-      if (y < 0.4 || y > 18.5) continue;
-      if (terrain.getWaterDepth(x, z) > 0.02 || terrain.getSlope(x, z) > 0.5) continue;
-      if (this.isNearLandmark(x, z, 2.4)) continue;
-      const bio = terrain.getBiomeWeights(x, z);
-      if (bio.forest < 0.25) continue;
+      if (y < 0.5 || y > 17.5) continue;
+      if (terrain.getWaterDepth(x, z) > 0.02 || terrain.getSlope(x, z) > 0.48) continue;
+      if (this.isNearLandmark(x, z, 2.8)) continue;
 
-      halves[x < 0 ? 0 : 1].push({ x, y, z, sc: 0.85 + rng() * 0.72, rot: rng() * Math.PI * 2 });
+      halves[x < 0 ? 0 : 1].push({ x, y, z, sc: 0.64 + rng() * 0.42, rot: rng() * Math.PI * 2 });
       placed++;
     }
 
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
     for (const list of halves) {
       if (list.length === 0) continue;
       const im = new THREE.InstancedMesh(merged.geometry, fernMat, list.length);
@@ -728,6 +1130,7 @@ export class VegetationSystem {
         dummy.updateMatrix();
         im.setMatrixAt(i, dummy.matrix);
       }
+      im.count = list.length;
       im.instanceMatrix.needsUpdate = true;
       im.castShadow = false;
       im.receiveShadow = true;
@@ -749,24 +1152,23 @@ export class VegetationSystem {
     const sway: number[] = [];
     const indices: number[] = [];
 
-    // 3 gracefully arched intersecting botanical cards per clump (6 tris total!)
     const cards =
       kind === 'lupine'
         ? [
-            { ox: -0.08, oz: 0.04, h: 0.44, w: 0.16, rotY: 0.1, tiltX: 0.08 },
-            { ox: 0.06, oz: -0.05, h: 0.38, w: 0.15, rotY: 1.85, tiltX: -0.10 },
-            { ox: 0.02, oz: 0.07, h: 0.34, w: 0.14, rotY: 3.6, tiltX: 0.12 },
+            { ox: -0.08, oz: 0.04, h: 0.42, w: 0.16, rotY: 0.1, tiltX: 0.08 },
+            { ox: 0.06, oz: -0.05, h: 0.36, w: 0.15, rotY: 1.85, tiltX: -0.10 },
+            { ox: 0.02, oz: 0.07, h: 0.32, w: 0.14, rotY: 3.6, tiltX: 0.12 },
           ]
         : kind === 'daisy'
         ? [
-            { ox: -0.06, oz: 0.05, h: 0.34, w: 0.24, rotY: 0.25, tiltX: 0.32 },
-            { ox: 0.07, oz: -0.03, h: 0.30, w: 0.22, rotY: 2.1, tiltX: 0.28 },
-            { ox: 0.0, oz: 0.02, h: 0.26, w: 0.21, rotY: 4.05, tiltX: 0.22 },
+            { ox: -0.06, oz: 0.05, h: 0.32, w: 0.23, rotY: 0.25, tiltX: 0.32 },
+            { ox: 0.07, oz: -0.03, h: 0.28, w: 0.21, rotY: 2.1, tiltX: 0.28 },
+            { ox: 0.0, oz: 0.02, h: 0.24, w: 0.20, rotY: 4.05, tiltX: 0.22 },
           ]
         : [
-            { ox: -0.05, oz: 0.04, h: 0.25, w: 0.22, rotY: 0.4, tiltX: 0.38 },
-            { ox: 0.06, oz: -0.04, h: 0.22, w: 0.20, rotY: 2.35, tiltX: 0.34 },
-            { ox: 0.01, oz: 0.03, h: 0.19, w: 0.18, rotY: 4.2, tiltX: 0.26 },
+            { ox: -0.05, oz: 0.04, h: 0.24, w: 0.21, rotY: 0.4, tiltX: 0.38 },
+            { ox: 0.06, oz: -0.04, h: 0.21, w: 0.19, rotY: 2.35, tiltX: 0.34 },
+            { ox: 0.01, oz: 0.03, h: 0.18, w: 0.17, rotY: 4.2, tiltX: 0.26 },
           ];
 
     for (const c of cards) {
@@ -778,10 +1180,10 @@ export class VegetationSystem {
       const base = positions.length / 3;
 
       const pts: Array<[number, number, number, number, number, number, number]> = [
-        [c.ox - ca * hw, 0.0, c.oz - sa * hw, 0, 0, 0.0, 0.72],
-        [c.ox + ca * hw, 0.0, c.oz + sa * hw, 1, 0, 0.0, 0.72],
-        [c.ox - ca * hw * 0.95 + leanX, c.h, c.oz - sa * hw * 0.95 + leanZ, 0, 1, 1.0, 1.04],
-        [c.ox + ca * hw * 0.95 + leanX, c.h, c.oz + sa * hw * 0.95 + leanZ, 1, 1, 1.0, 1.04],
+        [c.ox - ca * hw, -0.01, c.oz - sa * hw, 0, 0, 0.0, 0.56],
+        [c.ox + ca * hw, -0.01, c.oz + sa * hw, 1, 0, 0.0, 0.56],
+        [c.ox - ca * hw * 0.95 + leanX, c.h, c.oz - sa * hw * 0.95 + leanZ, 0, 1, 1.0, 0.96],
+        [c.ox + ca * hw * 0.95 + leanX, c.h, c.oz + sa * hw * 0.95 + leanZ, 1, 1, 1.0, 0.96],
       ];
 
       for (let i = 0; i < 4; i++) {
@@ -818,23 +1220,22 @@ export class VegetationSystem {
       count: number;
       color: number;
     }> = [
-      { kind: 'lupine', tex: fol?.flowerLupineAlbedo ?? createWoodlandFernTexture(), count: 175, color: 0xf2eef8 },
-      { kind: 'daisy', tex: fol?.flowerDaisyAlbedo ?? createWoodlandFernTexture(), count: 210, color: 0xfaf8f2 },
-      { kind: 'buttercup', tex: fol?.flowerButtercupAlbedo ?? createAlpineGrassTexture(), count: 165, color: 0xfaf4de },
+      { kind: 'lupine', tex: fol?.flowerLupineAlbedo ?? createWoodlandFernTexture(), count: 130, color: 0xdcd8e2 },
+      { kind: 'daisy', tex: fol?.flowerDaisyAlbedo ?? createWoodlandFernTexture(), count: 155, color: 0xe6e2da },
+      { kind: 'buttercup', tex: fol?.flowerButtercupAlbedo ?? createAlpineGrassTexture(), count: 120, color: 0xe6dec4 },
     ];
 
-    // 18 organic meadow drift anchors across Spawn Overlook, Mirrorwater Tarn banks, Surveyor Camp & Standing Stones
     const driftCenters: Array<{ x: number; z: number; r: number }> = [
       { x: -11, z: 29, r: 7.5 },
       { x: -5, z: 24, r: 8.5 },
       { x: 3, z: 25, r: 7.0 },
       { x: -16, z: 22, r: 8.0 },
-      { x: 12, z: 22, r: 7.5 },
-      { x: 20, z: 18, r: 8.0 },
+      { x: 14, z: 23, r: 7.5 },
+      { x: 22, z: 19, r: 8.0 },
       { x: -24, z: 20, r: 8.5 },
       { x: -26, z: 6, r: 9.0 },
       { x: -22, z: -8, r: 8.5 },
-      { x: 50, z: 4, r: 9.0 },
+      { x: 50, z: 6, r: 9.0 },
       { x: 53, z: -10, r: 8.0 },
       { x: 46, z: -22, r: 9.0 },
       { x: 32, z: -28, r: 8.5 },
@@ -845,27 +1246,29 @@ export class VegetationSystem {
       { x: 8, z: 42, r: 8.5 },
     ];
 
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
 
     for (const v of varieties) {
       const geo = this.buildBotanicalFlowerSprigGeometry(v.kind);
       const mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(v.color),
         map: v.tex,
-        alphaTest: 0.34,
+        alphaTest: 0.36,
         alphaToCoverage: true,
-        emissive: new THREE.Color(0x000000), // ZERO emissive glow!
+        envMapIntensity: 0.24,
+        emissive: new THREE.Color(0x000000),
         emissiveIntensity: 0.0,
-        roughness: 0.78,
+        roughness: 0.86,
         metalness: 0.0,
         vertexColors: true,
         side: THREE.DoubleSide,
       });
       patchVegetationMaterial(mat, this.uniforms, {
-        swayStrength: 0.96,
+        swayStrength: 0.92,
         waveScale: 0.34,
-        translucency: 0.58,
-        baseDarken: 0.84,
+        translucency: 0.44,
+        baseDarken: 0.46,
+        rootSoilBlend: true,
         nightDarkenStrength: 1.0,
       });
       this.ownedMaterials.push(mat);
@@ -887,15 +1290,15 @@ export class VegetationSystem {
 
         if (!terrain.isInsideBounds(x, z)) continue;
         const y = terrain.getHeight(x, z);
-        if (y < 0.45 || y > 18.0) continue;
-        if (terrain.getWaterDepth(x, z) > 0.0) continue;
-        if (terrain.getSlope(x, z) > 0.45) continue;
+        if (y < 0.10 || y > 18.0) continue;
+        if (terrain.getWaterDepth(x, z) > 0.03) continue;
+        if (terrain.getSlope(x, z) > 0.46) continue;
         if (this.isNearLandmark(x, z, 1.7)) continue;
 
-        const sc = 0.76 + rng() * 0.64;
+        const sc = 0.74 + rng() * 0.56;
         dummy.position.set(x, y - 0.02, z);
         dummy.rotation.set(0, rng() * Math.PI * 2, 0);
-        dummy.scale.set(sc, sc * (0.85 + rng() * 0.28), sc);
+        dummy.scale.set(sc, sc * (0.85 + rng() * 0.24), sc);
         dummy.updateMatrix();
         mesh.setMatrixAt(placed, dummy.matrix);
         placed++;
@@ -909,7 +1312,7 @@ export class VegetationSystem {
   }
 
   // ===========================================================================
-  // 4. UPGRADED LAKESHORE REEDS & 3D VELVETY BROWN CATTAILS
+  // 4. UPGRADED LUSH CURVED LAKESHORE REEDS & VELVETY BROWN CATTAILS (WITH 2.3m CAMPFIRE CLEARING!)
   // ===========================================================================
 
   private buildInstancedCattails(
@@ -917,49 +1320,52 @@ export class VegetationSystem {
     assets: LoadedAssets,
     rng: () => number
   ): void {
-    const targetCount = 190;
+    const targetCount = 180;
 
-    // Collect valid shoreline positions first
+    // Collect lush organic shoreline & creek bank clusters (concentrated in natural irregular pockets!)
     const sites: Array<{ x: number; y: number; z: number; sc: number; scY: number; rotY: number }> = [];
     let attempts = 0;
-    while (sites.length < targetCount && attempts < targetCount * 22) {
+    while (sites.length < targetCount && attempts < targetCount * 26) {
       attempts++;
       let x: number;
       let z: number;
 
-      if (rng() < 0.78) {
-        const theta = rng() * Math.PI * 2;
-        const radial = 0.89 + rng() * 0.34;
+      if (rng() < 0.82) {
+        // 8 organic shoreline reed pockets around Mirrorwater Tarn so shore looks lush, wild & natural!
+        const pocketIdx = Math.floor(rng() * 8);
+        const baseTheta = (pocketIdx / 8) * Math.PI * 2 + Math.sin(pocketIdx * 2.7) * 0.22;
+        const theta = baseTheta + (rng() - 0.5) * 0.34;
+        const radial = 0.90 + rng() * 0.26;
         x = WORLD_CONFIG.LAKE_CENTER.x + Math.cos(theta) * WORLD_CONFIG.LAKE_RADIUS_X * radial;
         z = WORLD_CONFIG.LAKE_CENTER.z + Math.sin(theta) * WORLD_CONFIG.LAKE_RADIUS_Z * radial;
       } else {
         const t = rng();
         const cx = WORLD_CONFIG.CREEK_START.x + (WORLD_CONFIG.CREEK_END.x - WORLD_CONFIG.CREEK_START.x) * t;
         const cz = WORLD_CONFIG.CREEK_START.z + (WORLD_CONFIG.CREEK_END.z - WORLD_CONFIG.CREEK_START.z) * t;
-        x = cx + (rng() - 0.5) * 13;
-        z = cz + (rng() - 0.5) * 13;
+        x = cx + (rng() - 0.5) * 12;
+        z = cz + (rng() - 0.5) * 12;
       }
 
       if (!terrain.isInsideBounds(x, z)) continue;
       const y = terrain.getHeight(x, z);
       const waterDepth = terrain.getWaterDepth(x, z);
-      if (waterDepth < -0.04 || waterDepth > 0.88 || y > 2.2 || y < -0.6) continue;
+      if (waterDepth < -0.05 || waterDepth > 0.92 || y > 2.0 || y < -0.55) continue;
 
-      const sc = 0.72 + rng() * 0.65;
+      const sc = 0.74 + rng() * 0.62;
       sites.push({
         x,
-        y: Math.max(y, WORLD_CONFIG.LAKE_LEVEL - 0.24),
+        y: Math.max(y, WORLD_CONFIG.LAKE_LEVEL - 0.22),
         z,
         sc,
-        scY: sc * (0.88 + rng() * 0.30),
+        scY: sc * (0.88 + rng() * 0.28),
         rotY: rng() * Math.PI * 2,
       });
     }
     if (sites.length === 0) return;
 
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
 
-    // Mesh 1: Curved veined botanical sedge & reed leaf blades (alpha cutout with parallel veins!)
+    // Mesh 1: Lush, gently curved 5-blade lakeshore reed/sedge cluster (curved across 3 vertical stations!)
     const rPos: number[] = [];
     const rNorm: number[] = [];
     const rUv: number[] = [];
@@ -968,11 +1374,11 @@ export class VegetationSystem {
     const rIdx: number[] = [];
 
     const bladeConfigs = [
-      { ox: -0.08, oz: 0.05, az: 0.25, h: 1.15, lean: 0.24, w: 0.145 },
-      { ox: 0.09, oz: -0.04, az: 1.65, h: 0.98, lean: 0.28, w: 0.138 },
-      { ox: 0.02, oz: 0.09, az: 3.05, h: 1.28, lean: 0.20, w: 0.142 },
-      { ox: -0.06, oz: -0.07, az: 4.45, h: 0.92, lean: 0.26, w: 0.132 },
-      { ox: 0.04, oz: 0.02, az: 5.45, h: 1.08, lean: 0.22, w: 0.135 },
+      { ox: -0.09, oz: 0.06, az: 0.22, h: 1.18, lean: 0.30, w: 0.165 },
+      { ox: 0.10, oz: -0.05, az: 1.62, h: 1.04, lean: 0.34, w: 0.158 },
+      { ox: 0.02, oz: 0.10, az: 2.96, h: 1.28, lean: 0.28, w: 0.160 },
+      { ox: -0.06, oz: -0.08, az: 4.34, h: 0.96, lean: 0.35, w: 0.150 },
+      { ox: 0.06, oz: 0.03, az: 5.54, h: 1.12, lean: 0.32, w: 0.152 },
     ];
     for (const b of bladeConfigs) {
       const ca = Math.cos(b.az);
@@ -981,22 +1387,22 @@ export class VegetationSystem {
       const pz = ca;
       const base = rPos.length / 3;
       const st = [
-        { y: 0.0, r: 0.0, w: b.w * 0.72, v: 0.0, sw: 0.0 },
-        { y: b.h * 0.56, r: b.lean * 0.35, w: b.w, v: 0.56, sw: 0.52 },
-        { y: b.h * 0.94, r: b.lean, w: b.w * 0.55, v: 1.0, sw: 1.0 },
+        { y: -0.04, r: 0.0, w: b.w * 0.66, v: 0.0, sw: 0.0, col: [0.26, 0.34, 0.19] as [number, number, number] },
+        { y: b.h * 0.54, r: b.lean * 0.42, w: b.w, v: 0.54, sw: 0.52, col: [0.72, 0.82, 0.48] as [number, number, number] },
+        { y: b.h * 0.94, r: b.lean * 1.18, w: b.w * 0.42, v: 1.0, sw: 1.0, col: [0.94, 0.90, 0.62] as [number, number, number] },
       ];
       for (let i = 0; i < 3; i++) {
         const s = st[i];
         rPos.push(b.ox + ca * s.r - px * s.w, s.y, b.oz + sa * s.r - pz * s.w);
         rNorm.push(-sa * 0.25, 0.94, ca * 0.25);
         rUv.push(0, s.v);
-        rCol.push(0.76 + s.sw * 0.28, 0.80 + s.sw * 0.24, 0.72 + s.sw * 0.22);
+        rCol.push(s.col[0], s.col[1], s.col[2]);
         rSway.push(s.sw);
 
         rPos.push(b.ox + ca * s.r + px * s.w, s.y, b.oz + sa * s.r + pz * s.w);
         rNorm.push(-sa * 0.25, 0.94, ca * 0.25);
         rUv.push(1, s.v);
-        rCol.push(0.76 + s.sw * 0.28, 0.80 + s.sw * 0.24, 0.72 + s.sw * 0.22);
+        rCol.push(s.col[0], s.col[1], s.col[2]);
         rSway.push(s.sw);
       }
       rIdx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2, base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
@@ -1012,22 +1418,24 @@ export class VegetationSystem {
     reedGeo.computeVertexNormals();
 
     const reedMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xeef2e2),
+      color: new THREE.Color(0xeff2e4),
       map: assets.foliage?.reedBladeAlbedo ?? createAlpineGrassTexture(),
-      alphaTest: 0.32,
+      alphaTest: 0.30,
       alphaToCoverage: true,
+      envMapIntensity: 0.22,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
-      roughness: 0.80,
+      roughness: 0.88,
       metalness: 0.0,
       vertexColors: true,
       side: THREE.DoubleSide,
     });
     patchVegetationMaterial(reedMat, this.uniforms, {
-      swayStrength: 0.62,
+      swayStrength: 0.56,
       waveScale: 0.28,
-      translucency: 0.52,
-      baseDarken: 0.72,
+      translucency: 0.42,
+      baseDarken: 0.36,
+      rootSoilBlend: true,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(reedMat);
@@ -1037,39 +1445,55 @@ export class VegetationSystem {
     reedMesh.receiveShadow = true;
     reedMesh.frustumCulled = true;
 
+    const xs: number[] = [];
+    const zs: number[] = [];
+    const reedMats: THREE.Matrix4[] = [];
+    const reedCols: (THREE.Color | null)[] = [];
     for (let i = 0; i < sites.length; i++) {
       const s = sites[i];
       dummy.position.set(s.x, s.y, s.z);
       dummy.rotation.set(0, s.rotY, 0);
       dummy.scale.set(s.sc, s.scY, s.sc);
       dummy.updateMatrix();
-      reedMesh.setMatrixAt(i, dummy.matrix);
+      const mClone = dummy.matrix.clone();
+      reedMesh.setMatrixAt(i, mClone);
+      xs.push(s.x);
+      zs.push(s.z);
+      reedMats.push(mClone);
+      reedCols.push(null);
     }
+    reedMesh.count = sites.length;
     reedMesh.instanceMatrix.needsUpdate = true;
     reedMesh.computeBoundingSphere();
     this.undergrowthGroup.add(reedMesh);
+    this.registerFireCullGroup(reedMesh, xs, zs, reedMats, reedCols);
 
-    // Mesh 2: True 3D slender cattail stalks & velvety chestnut-brown cylindrical seed heads!
+    // Mesh 2: Gently curved golden-green cattail stalks & plush velvety dark-chestnut seed heads (lean low-poly!)
     const stalkGeos: THREE.BufferGeometry[] = [];
     const cattailSpecs = [
-      { ox: -0.05, oz: 0.04, h: 1.24, tiltZ: 0.05, tiltX: -0.04 },
-      { ox: 0.06, oz: -0.03, h: 1.42, tiltZ: -0.06, tiltX: 0.05 },
+      { ox: -0.06, oz: 0.04, h: 1.26, tiltZ: 0.07, tiltX: -0.05 },
+      { ox: 0.07, oz: -0.03, h: 1.44, tiltZ: -0.08, tiltX: 0.06 },
     ];
     for (const cs of cattailSpecs) {
-      // Slender green-olive stalk (lean 4-sided cylinder)
-      const stalk = new THREE.CylinderGeometry(0.009, 0.013, cs.h, 4);
-      stalk.translate(0, cs.h * 0.5, 0);
-      this.paintGeometryVertexColors(stalk, [0.24, 0.34, 0.16], [0.34, 0.40, 0.21]);
-      // Warm velvety dark chestnut-umber cylindrical seed head perched near top!
-      const head = new THREE.CylinderGeometry(0.026, 0.025, 0.23, 5);
-      head.translate(0, cs.h - 0.14, 0);
-      this.paintGeometryVertexColors(head, [0.16, 0.095, 0.055], [0.24, 0.145, 0.085]);
-      // Tiny slender spike tip extending above seed head
-      const spike = new THREE.CylinderGeometry(0.004, 0.006, 0.14, 4);
-      spike.translate(0, cs.h + 0.04, 0);
-      this.paintGeometryVertexColors(spike, [0.34, 0.30, 0.18], [0.42, 0.36, 0.22]);
+      // Curved golden-green stalk (lean 4-sided cylinder)
+      const stalkLow = new THREE.CylinderGeometry(0.011, 0.014, cs.h * 0.54, 4, 1, true);
+      stalkLow.translate(0, cs.h * 0.27, 0);
+      this.paintGeometryVertexColors(stalkLow, [0.14, 0.20, 0.11], [0.28, 0.36, 0.18]);
+      const stalkHigh = new THREE.CylinderGeometry(0.008, 0.011, cs.h * 0.48, 4, 1, true);
+      stalkHigh.translate(0, cs.h * 0.74, 0);
+      stalkHigh.rotateZ(cs.tiltZ * 0.55);
+      stalkHigh.translate(-Math.sin(cs.tiltZ * 0.55) * cs.h * 0.22, 0, 0);
+      this.paintGeometryVertexColors(stalkHigh, [0.30, 0.38, 0.19], [0.44, 0.44, 0.24]);
 
-      const mergedOne = this.mergeSimpleColoredGeometries([stalk, head, spike]);
+      // Soft velvety chestnut-brown cylindrical seed head (open-ended 5-sided -> super lean!)
+      const headX = -Math.sin(cs.tiltZ * 0.55) * cs.h * 0.44;
+      const head = new THREE.CylinderGeometry(0.028, 0.026, 0.24, 5, 1, false);
+      head.translate(0, cs.h - 0.14, 0);
+      head.rotateZ(cs.tiltZ * 0.35);
+      head.translate(headX, 0, 0);
+      this.paintGeometryVertexColors(head, [0.14, 0.082, 0.048], [0.24, 0.14, 0.082]);
+
+      const mergedOne = this.mergeSimpleColoredGeometries([stalkLow, stalkHigh, head]);
       const m = new THREE.Matrix4().compose(
         new THREE.Vector3(cs.ox, 0, cs.oz),
         new THREE.Quaternion().setFromEuler(new THREE.Euler(cs.tiltX, 0, cs.tiltZ)),
@@ -1083,16 +1507,17 @@ export class VegetationSystem {
 
     const cattailMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.94,
+      roughness: 0.96,
       metalness: 0.0,
+      envMapIntensity: 0.22,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
     });
     patchVegetationMaterial(cattailMat, this.uniforms, {
-      swayStrength: 0.58,
+      swayStrength: 0.54,
       waveScale: 0.28,
-      translucency: 0.25,
-      baseDarken: 0.78,
+      translucency: 0.20,
+      baseDarken: 0.46,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(cattailMat);
@@ -1102,21 +1527,21 @@ export class VegetationSystem {
     cattailMesh.receiveShadow = true;
     cattailMesh.frustumCulled = true;
 
+    const catMats: THREE.Matrix4[] = [];
     for (let i = 0; i < sites.length; i++) {
-      const s = sites[i];
-      dummy.position.set(s.x, s.y, s.z);
-      dummy.rotation.set(0, s.rotY, 0);
-      dummy.scale.set(s.sc, s.scY, s.sc);
-      dummy.updateMatrix();
-      cattailMesh.setMatrixAt(i, dummy.matrix);
+      const mClone = reedMats[i];
+      cattailMesh.setMatrixAt(i, mClone);
+      catMats.push(mClone);
     }
+    cattailMesh.count = sites.length;
     cattailMesh.instanceMatrix.needsUpdate = true;
     cattailMesh.computeBoundingSphere();
     this.undergrowthGroup.add(cattailMesh);
+    this.registerFireCullGroup(cattailMesh, xs, zs, catMats, reedCols);
   }
 
   // ===========================================================================
-  // 5. BATCHED INSTANCEDMESH RESOURCE POOLS (Cuts ~1,800 Draw Calls -> 8 Draw Calls!)
+  // 5. BATCHED INSTANCEDMESH RESOURCE POOLS (im.count = usedSlots -> ZERO WASTE TRIS!)
   // ===========================================================================
 
   private buildResourcePools(assets: LoadedAssets): void {
@@ -1127,7 +1552,7 @@ export class VegetationSystem {
     const woodAoUv1 = cloneAoMapForUv1(wood?.ao ?? bark?.ao);
     const rockAoUv1 = cloneAoMapForUv1(rock?.ao);
 
-    // Shared pooled contact shadow InstancedMesh (1 Draw Call for ALL 139+ resources!)
+    // Shared pooled contact shadow InstancedMesh (im.count = resourceShadowUsed -> ZERO waste tris!)
     const shadowGeo = new THREE.PlaneGeometry(1, 1);
     shadowGeo.rotateX(-Math.PI / 2);
     const shadowMat = new THREE.MeshBasicMaterial({
@@ -1141,106 +1566,129 @@ export class VegetationSystem {
     this.resourceShadowMesh.castShadow = false;
     this.resourceShadowMesh.receiveShadow = false;
     this.resourceShadowMesh.frustumCulled = false;
-    for (let i = 0; i < this.resourceShadowCapacity; i++) {
-      this.resourceShadowMesh.setMatrixAt(i, ZERO_MATRIX);
-    }
+    this.resourceShadowMesh.count = 0;
+    this.resourceShadowMesh.visible = false;
     this.resourceShadowMesh.instanceMatrix.needsUpdate = true;
     this.resourcesGroup.add(this.resourceShadowMesh);
 
-    // Material 1: Bark/Timber branch PBR (vertexColors handles dark bark + pale snapped wood tips!)
+    // Material 1: Bark/Timber branch PBR
     const branchMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xd8c5ae),
+      color: new THREE.Color(0xc7b49e),
       map: bark?.albedo ?? wood?.albedo ?? null,
       normalMap: bark?.normal ?? wood?.normal ?? null,
       normalScale: new THREE.Vector2(1.3, 1.3),
       roughnessMap: bark?.roughness ?? null,
-      roughness: 0.92,
+      roughness: 0.94,
       aoMap: woodAoUv1,
-      aoMapIntensity: 0.85,
+      aoMapIntensity: 0.86,
+      envMapIntensity: 0.40,
       vertexColors: true,
     });
     this.ownedMaterials.push(branchMat);
 
     // Material 2: Cool alpine granite stone PBR
     const stoneMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xd8dee2),
+      color: new THREE.Color(0xccd2d8),
       map: rock?.albedo ?? null,
       normalMap: rock?.normal ?? null,
       normalScale: new THREE.Vector2(1.45, 1.45),
       roughnessMap: rock?.roughness ?? null,
-      roughness: 0.88,
+      roughness: 0.90,
       aoMap: rockAoUv1,
       aoMapIntensity: 0.88,
+      envMapIntensity: 0.42,
       vertexColors: true,
     });
     this.ownedMaterials.push(stoneMat);
 
     // Material 3: Weathered bleached driftwood PBR
     const driftwoodMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xcfc6b8),
+      color: new THREE.Color(0xc4bbb0),
       map: wood?.albedo ?? null,
       normalMap: wood?.normal ?? null,
       roughnessMap: wood?.roughness ?? null,
-      roughness: 0.94,
+      roughness: 0.95,
       aoMap: woodAoUv1,
       aoMapIntensity: 0.82,
+      envMapIntensity: 0.40,
       vertexColors: true,
     });
     this.ownedMaterials.push(driftwoodMat);
 
-    // Material 4: Matte botanical berry-bush wood & tucked matte berries (ZERO emissive!)
+    // Material 4: Matte botanical berry-bush wood & tiny tucked matte berries (ZERO emissive!)
     const bushWoodBerryMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xffffff),
+      color: new THREE.Color(0xd8d0c4),
       vertexColors: true,
-      roughness: 0.74,
+      roughness: 0.88,
       metalness: 0.0,
+      envMapIntensity: 0.28,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
     });
     this.ownedMaterials.push(bushWoodBerryMat);
 
-    // Material 5: Botanical berry-bush leafy alpha-cutout sprigs (ZERO icospheres, ZERO emissive!)
+    // Material 5: Delicate organic feathery alpine blueberry sprigs (ZERO spiky sphere, ZERO emissive!)
     const bushLeafMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xe4efe0),
-      map: assets.foliage?.berryLeafAlbedo ?? assets.foliage?.shrubLeafAlbedo ?? null,
+      color: new THREE.Color(0xe2ead8),
+      map: assets.foliage?.berryLeafAlbedo ?? assets.foliage?.shrubLeafAlbedo ?? createWoodlandFernTexture(),
       alphaTest: 0.34,
       alphaToCoverage: true,
+      envMapIntensity: 0.22,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
-      roughness: 0.80,
+      roughness: 0.90,
       metalness: 0.0,
       vertexColors: true,
       side: THREE.DoubleSide,
     });
     patchVegetationMaterial(bushLeafMat, this.uniforms, {
-      swayStrength: 0.48,
-      waveScale: 0.30,
-      translucency: 0.56,
-      baseDarken: 0.72,
+      swayStrength: 0.44,
+      waveScale: 0.28,
+      translucency: 0.42,
+      baseDarken: 0.54,
+      rootSoilBlend: true,
       nightDarkenStrength: 1.0,
     });
     this.ownedMaterials.push(bushLeafMat);
 
-    // Material 6: Woodland mushrooms & alpine herbs (matte natural organic vertexColors — ZERO emissive!)
-    const organicMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xffffff),
-      vertexColors: true,
-      roughness: 0.84,
+    // Material 6: Botanical Alpine Sage / Wild Yarrow veined leaf cutout (KILLED flat bright-green triangle herb!)
+    const herbSageMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xf0f2e6),
+      map: assets.foliage?.herbSageAlbedo ?? createWoodlandFernTexture(),
+      alphaTest: 0.34,
+      alphaToCoverage: true,
+      envMapIntensity: 0.22,
+      emissive: new THREE.Color(0x000000),
+      emissiveIntensity: 0.0,
+      roughness: 0.90,
       metalness: 0.0,
+      vertexColors: true,
+      side: THREE.DoubleSide,
+    });
+    patchVegetationMaterial(herbSageMat, this.uniforms, {
+      swayStrength: 0.42,
+      waveScale: 0.34,
+      translucency: 0.38,
+      baseDarken: 0.52,
+      rootSoilBlend: true,
+      nightDarkenStrength: 1.0,
+    });
+    this.ownedMaterials.push(herbSageMat);
+
+    // Material 7: Woodland mushrooms (matte natural organic vertexColors — ZERO emissive!)
+    const organicMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xe2dcd2),
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.0,
+      envMapIntensity: 0.28,
       emissive: new THREE.Color(0x000000),
       emissiveIntensity: 0.0,
       side: THREE.DoubleSide,
     });
-    patchVegetationMaterial(organicMat, this.uniforms, {
-      swayStrength: 0.34,
-      waveScale: 0.35,
-      translucency: 0.36,
-      baseDarken: 0.76,
-      nightDarkenStrength: 1.0,
-    });
     this.ownedMaterials.push(organicMat);
 
-    // Build each pooled InstancedMesh (castShadow = false, receiveShadow = true!)
+    // Build each pooled InstancedMesh with im.count initialized to 0 -> set to exact usedSlots!
     const addPool = (
       kind: HarvestableKind,
       parts: Array<{ geo: THREE.BufferGeometry; mat: THREE.Material }>,
@@ -1254,9 +1702,8 @@ export class VegetationSystem {
         im.castShadow = false;
         im.receiveShadow = true;
         im.frustumCulled = true;
-        for (let i = 0; i < capacity; i++) {
-          im.setMatrixAt(i, ZERO_MATRIX);
-        }
+        im.count = 0; // CRITICAL FIX: ZERO zero-scaled degenerate triangles!
+        im.visible = false;
         im.instanceMatrix.needsUpdate = true;
         this.resourcesGroup.add(im);
         meshes.push(im);
@@ -1271,29 +1718,29 @@ export class VegetationSystem {
       });
     };
 
-    addPool('branch', [{ geo: this.buildBranchResourceGeometry(), mat: branchMat }], 108, 1.15);
-    addPool('stone', [{ geo: this.buildStoneResourceGeometry(), mat: stoneMat }], 84, 0.92);
+    addPool('branch', [{ geo: this.buildBranchResourceGeometry(), mat: branchMat }], 96, 1.15);
+    addPool('stone', [{ geo: this.buildStoneResourceGeometry(), mat: stoneMat }], 76, 0.92);
     addPool(
       'berry_bush',
       [
         { geo: this.buildBerryBushWoodAndBerriesGeometry(), mat: bushWoodBerryMat },
         { geo: this.buildBerryBushLeavesGeometry(), mat: bushLeafMat },
       ],
-      28,
-      1.25
+      24,
+      1.15
     );
-    addPool('mushroom', [{ geo: this.buildMushroomResourceGeometry(), mat: organicMat }], 28, 0.88);
-    addPool('herb', [{ geo: this.buildHerbResourceGeometry(), mat: organicMat }], 26, 0.90);
-    addPool('driftwood', [{ geo: this.buildDriftwoodResourceGeometry(), mat: driftwoodMat }], 18, 1.55);
+    addPool('mushroom', [{ geo: this.buildMushroomResourceGeometry(), mat: organicMat }], 24, 0.88);
+    addPool('herb', [{ geo: this.buildHerbResourceGeometry(), mat: herbSageMat }], 22, 0.85);
+    addPool('driftwood', [{ geo: this.buildDriftwoodResourceGeometry(), mat: driftwoodMat }], 16, 1.55);
   }
 
-  // --- Sculpted, Natural Botanical Resource Geometries (ZERO cartoon spheres, ZERO emissive!) ---
+  // --- Sculpted, Natural Botanical Resource Geometries ---
 
   private buildBranchResourceGeometry(): THREE.BufferGeometry {
     const parts: THREE.BufferGeometry[] = [];
     const addLimb = (r0: number, r1: number, len: number, pos: [number, number, number], rot: [number, number, number], col: [number, number, number]) => {
       const g = new THREE.CylinderGeometry(r0, r1, len, 6);
-      this.paintGeometryVertexColors(g, col, [col[0] * 1.15, col[1] * 1.12, col[2] * 1.05]);
+      this.paintGeometryVertexColors(g, col, [col[0] * 1.12, col[1] * 1.10, col[2] * 1.04]);
       const m = new THREE.Matrix4().compose(
         new THREE.Vector3(...pos),
         new THREE.Quaternion().setFromEuler(new THREE.Euler(...rot)),
@@ -1303,13 +1750,11 @@ export class VegetationSystem {
       parts.push(g);
     };
 
-    // Crooked fallen pine branch + 2 diverging forks + pale snapped broken ends
-    addLimb(0.025, 0.035, 1.04, [0, 0.042, 0], [0, 0.08, Math.PI / 2], [0.48, 0.39, 0.30]);
-    addLimb(0.016, 0.023, 0.46, [0.18, 0.065, 0.14], [0.22, 0.65, 1.12], [0.44, 0.36, 0.28]);
-    addLimb(0.015, 0.021, 0.40, [-0.22, 0.052, -0.12], [-0.15, -0.82, 1.32], [0.42, 0.34, 0.26]);
-    // Pale freshly snapped wood tip accent
+    addLimb(0.025, 0.035, 1.04, [0, 0.042, 0], [0, 0.08, Math.PI / 2], [0.44, 0.36, 0.28]);
+    addLimb(0.016, 0.023, 0.46, [0.18, 0.065, 0.14], [0.22, 0.65, 1.12], [0.40, 0.33, 0.25]);
+    addLimb(0.015, 0.021, 0.40, [-0.22, 0.052, -0.12], [-0.15, -0.82, 1.32], [0.38, 0.31, 0.24]);
     const tip = new THREE.ConeGeometry(0.028, 0.14, 5);
-    this.paintGeometryVertexColors(tip, [0.82, 0.72, 0.56], [0.92, 0.84, 0.68]);
+    this.paintGeometryVertexColors(tip, [0.78, 0.68, 0.52], [0.88, 0.80, 0.64]);
     tip.applyMatrix4(
       new THREE.Matrix4().compose(
         new THREE.Vector3(0.56, 0.042, 0),
@@ -1335,7 +1780,6 @@ export class VegetationSystem {
       colB: [number, number, number]
     ) => {
       const g = new THREE.DodecahedronGeometry(r, 0);
-      // Subtle organic granite weathering vertex distortion (lean 36 tris per cobble!)
       const p = g.getAttribute('position');
       for (let i = 0; i < p.count; i++) {
         const vx = p.getX(i);
@@ -1356,10 +1800,9 @@ export class VegetationSystem {
       parts.push(g);
     };
 
-    // Cool alpine granite main stone + mossy side stone + flint pebble
-    addCobble(0.22, [0, 0.11, 0], [1.28, 0.66, 0.96], [0.15, 0.4, -0.1], [0.64, 0.67, 0.71], [0.82, 0.85, 0.88]);
-    addCobble(0.15, [0.21, 0.07, 0.12], [1.18, 0.70, 0.92], [0.1, 1.2, 0.2], [0.48, 0.56, 0.44], [0.68, 0.72, 0.66]);
-    addCobble(0.11, [-0.18, 0.06, 0.15], [1.12, 0.62, 1.0], [-0.1, 0.8, 0.1], [0.58, 0.61, 0.65], [0.78, 0.80, 0.83]);
+    addCobble(0.22, [0, 0.11, 0], [1.28, 0.66, 0.96], [0.15, 0.4, -0.1], [0.58, 0.61, 0.65], [0.76, 0.79, 0.82]);
+    addCobble(0.15, [0.21, 0.07, 0.12], [1.18, 0.70, 0.92], [0.1, 1.2, 0.2], [0.42, 0.50, 0.38], [0.62, 0.66, 0.60]);
+    addCobble(0.11, [-0.18, 0.06, 0.15], [1.12, 0.62, 1.0], [-0.1, 0.8, 0.1], [0.54, 0.57, 0.61], [0.74, 0.76, 0.80]);
 
     const merged = this.mergeSimpleColoredGeometries(parts);
     for (const p of parts) p.dispose();
@@ -1367,56 +1810,52 @@ export class VegetationSystem {
   }
 
   /**
-   * Realistic botanical Alpine Berry Bush — Part A:
-   * Slender curved woody branches + delicate clusters of small matte deep-crimson lingonberries & dusty indigo blueberries
-   * (ZERO icospheres, ZERO giant red ping-pong balls, ZERO emissive glow!).
+   * Softened organic Alpine Blueberry & Lingonberry Bush — Part A:
+   * Delicate low arching woody twigs + tiny tucked matte dark-crimson/indigo berries (ZERO spiky sphere, ZERO glow!).
    */
   private buildBerryBushWoodAndBerriesGeometry(): THREE.BufferGeometry {
     const rng = createRng(44129);
     const parts: THREE.BufferGeometry[] = [];
 
-    // 9 slender curving dark woody stems radiating from base
-    for (let i = 0; i < 9; i++) {
-      const az = (i / 9) * Math.PI * 2 + rng() * 0.3;
-      const rad = 0.14 + (i % 3) * 0.11;
-      const h = 0.28 + rng() * 0.22;
-      const stem = new THREE.CylinderGeometry(0.007, 0.015, h, 5);
-      this.paintGeometryVertexColors(stem, [0.18, 0.13, 0.095], [0.28, 0.21, 0.15]);
+    // 7 slender low-curving woody stems
+    for (let i = 0; i < 7; i++) {
+      const az = (i / 7) * Math.PI * 2 + rng() * 0.34;
+      const rad = 0.14 + (i % 3) * 0.10;
+      const h = 0.22 + rng() * 0.16;
+      const stem = new THREE.CylinderGeometry(0.005, 0.012, h, 4);
+      this.paintGeometryVertexColors(stem, [0.15, 0.11, 0.08], [0.24, 0.18, 0.13]);
       stem.applyMatrix4(
         new THREE.Matrix4().compose(
-          new THREE.Vector3(Math.cos(az) * rad * 0.55, h * 0.44, Math.sin(az) * rad * 0.55),
-          new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.sin(az) * 0.45, az, -Math.cos(az) * 0.45)),
+          new THREE.Vector3(Math.cos(az) * rad * 0.55, h * 0.42, Math.sin(az) * rad * 0.55),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.sin(az) * 0.56, az, -Math.cos(az) * 0.56)),
           new THREE.Vector3(1, 1, 1)
         )
       );
       parts.push(stem);
     }
 
-    // 6 delicate tucked clusters of small matte lingonberries (deep crimson) & wild blueberries (dusty indigo)
-    // Use detail 0 icosahedron (20 tris/berry -> 4x leaner GPU geometry!)
-    const smallBerryGeo = new THREE.IcosahedronGeometry(0.025, 0);
-    for (let c = 0; c < 6; c++) {
-      const az = (c / 6) * Math.PI * 2 + rng() * 0.35;
-      const rad = 0.22 + rng() * 0.18;
-      const by = 0.22 + rng() * 0.26;
-      const isBlue = c % 3 === 0;
+    // 4 tiny tucked clusters of small matte dark-crimson lingonberries & dusty dark-indigo blueberries tucked inside foliage!
+    const smallBerryGeo = new THREE.IcosahedronGeometry(0.019, 0);
+    for (let c = 0; c < 4; c++) {
+      const az = (c / 4) * Math.PI * 2 + rng() * 0.45;
+      const rad = 0.16 + rng() * 0.13;
+      const by = 0.18 + rng() * 0.16;
+      const isBlue = c % 2 === 0;
 
-      for (let b = 0; b < 4; b++) {
-        const bAng = (b / 4) * Math.PI * 2 + rng() * 0.4;
-        const bDist = 0.028 + rng() * 0.035;
+      for (let b = 0; b < 3; b++) {
+        const bAng = (b / 3) * Math.PI * 2 + rng() * 0.4;
+        const bDist = 0.022 + rng() * 0.024;
         const berry = smallBerryGeo.clone();
-        const v = 0.85 + rng() * 0.25;
+        const v = 0.84 + rng() * 0.22;
         if (isBlue) {
-          // Natural dusty indigo alpine blueberry (matte, realistic!)
-          this.paintGeometryVertexColors(berry, [0.08 * v, 0.09 * v, 0.16 * v], [0.16 * v, 0.18 * v, 0.30 * v]);
+          this.paintGeometryVertexColors(berry, [0.07 * v, 0.08 * v, 0.14 * v], [0.13 * v, 0.15 * v, 0.24 * v]);
         } else {
-          // Natural matte deep-crimson alpine lingonberry (ZERO neon glow!)
-          this.paintGeometryVertexColors(berry, [0.22 * v, 0.035 * v, 0.06 * v], [0.44 * v, 0.08 * v, 0.13 * v]);
+          this.paintGeometryVertexColors(berry, [0.18 * v, 0.03 * v, 0.045 * v], [0.34 * v, 0.065 * v, 0.10 * v]);
         }
-        const sc = 0.78 + rng() * 0.38;
+        const sc = 0.78 + rng() * 0.30;
         berry.applyMatrix4(
           new THREE.Matrix4().compose(
-            new THREE.Vector3(Math.cos(az) * rad + Math.cos(bAng) * bDist, by + (rng() - 0.5) * 0.05, Math.sin(az) * rad + Math.sin(bAng) * bDist),
+            new THREE.Vector3(Math.cos(az) * rad + Math.cos(bAng) * bDist, by + (rng() - 0.5) * 0.04, Math.sin(az) * rad + Math.sin(bAng) * bDist),
             new THREE.Quaternion().setFromEuler(new THREE.Euler(rng(), rng(), rng())),
             new THREE.Vector3(sc, sc * 0.94, sc)
           )
@@ -1432,8 +1871,8 @@ export class VegetationSystem {
   }
 
   /**
-   * Realistic botanical Alpine Berry Bush — Part B:
-   * 20 arched intersecting botanical leafy sprig cards mapped with crisp serrated bilberry/lingonberry leaf texture!
+   * Softened organic Alpine Blueberry Bush — Part B:
+   * 16 gracefully arching feathery sprigs in 3 low natural mounds (replaces rigid spiky hedgehog ball!).
    */
   private buildBerryBushLeavesGeometry(): THREE.BufferGeometry {
     const rng = createRng(88319);
@@ -1444,36 +1883,50 @@ export class VegetationSystem {
     const sway: number[] = [];
     const indices: number[] = [];
 
-    const sprigCount = 26;
-    for (let i = 0; i < sprigCount; i++) {
-      const frac = i / sprigCount;
-      const az = i * 2.39996 + (rng() - 0.5) * 0.35;
-      const rad = 0.04 + Math.sqrt(frac) * 0.35;
-      const oy = 0.04 + (1 - Math.sqrt(frac)) * 0.22 + rng() * 0.05;
-      const h = 0.30 + rng() * 0.16;
-      const w = 0.32 + rng() * 0.13;
-      const ca = Math.cos(az);
-      const sa = Math.sin(az);
-      const hw = w * 0.5;
-      const lean = 0.14 + (1 - frac) * 0.16;
-      const base = positions.length / 3;
+    // 3 asymmetric low arching sub-mounds -> natural wild alpine bilberry shrub silhouette!
+    const mounds = [
+      { cx: 0.0, cz: 0.0, r: 0.14, hScale: 1.0, count: 6 },
+      { cx: 0.18, cz: 0.10, r: 0.13, hScale: 0.82, count: 5 },
+      { cx: -0.16, cz: -0.11, r: 0.12, hScale: 0.76, count: 5 },
+    ];
 
-      const sh = 0.68 + frac * 0.34;
-      const pts: Array<[number, number, number, number, number, number, number]> = [
-        [ca * rad - sa * hw, oy, sa * rad + ca * hw, 0, 0, 0.0, sh * 0.72],
-        [ca * rad + sa * hw, oy, sa * rad - ca * hw, 1, 0, 0.0, sh * 0.72],
-        [ca * (rad + lean) - sa * hw * 0.92, oy + h, sa * (rad + lean) + ca * hw * 0.92, 0, 1, 0.95, sh * 1.05],
-        [ca * (rad + lean) + sa * hw * 0.92, oy + h, sa * (rad + lean) - ca * hw * 0.92, 1, 1, 0.95, sh * 1.05],
-      ];
-      for (let k = 0; k < 4; k++) {
-        const p = pts[k];
-        positions.push(p[0], p[1], p[2]);
-        normals.push(ca * 0.35, 0.92, sa * 0.35);
-        uvs.push(p[3], p[4]);
-        colors.push(p[6], p[6], p[6]);
-        sway.push(p[5]);
+    for (const m of mounds) {
+      for (let i = 0; i < m.count; i++) {
+        const frac = i / m.count;
+        const az = (i / m.count) * Math.PI * 2 + rng() * 0.45;
+        const ca = Math.cos(az);
+        const sa = Math.sin(az);
+        const r0 = m.r * (0.25 + frac * 0.85);
+        const ox = m.cx + ca * r0;
+        const oz = m.cz + sa * r0;
+        const oy = 0.02 + (1 - frac) * 0.10 * m.hScale;
+        const h = (0.26 + rng() * 0.12) * m.hScale;
+        const w = 0.28 + rng() * 0.10;
+        const hw = w * 0.5;
+        const lean = (0.16 + frac * 0.14) * m.hScale;
+        const sh = 0.56 + (1 - frac) * 0.36;
+        const base = positions.length / 3;
+
+        // 2-segment gracefully arching leafy sprig (soft curving tips, ZERO sharp stiff spikes!)
+        const pts: Array<[number, number, number, number, number, number, number]> = [
+          [ox - sa * hw * 0.85, oy, oz + ca * hw * 0.85, 0, 0, 0.0, sh * 0.46],
+          [ox + sa * hw * 0.85, oy, oz - ca * hw * 0.85, 1, 0, 0.0, sh * 0.46],
+          [ox + ca * lean * 0.45 - sa * hw * 1.0, oy + h * 0.58, oz + sa * lean * 0.45 + ca * hw * 1.0, 0, 0.58, 0.55, sh * 0.88],
+          [ox + ca * lean * 0.45 + sa * hw * 1.0, oy + h * 0.58, oz + sa * lean * 0.45 - ca * hw * 1.0, 1, 0.58, 0.55, sh * 0.88],
+          [ox + ca * lean * 1.05 - sa * hw * 0.80, oy + h * 0.90, oz + sa * lean * 1.05 + ca * hw * 0.80, 0.08, 1.0, 1.0, sh * 1.00],
+          [ox + ca * lean * 1.05 + sa * hw * 0.80, oy + h * 0.90, oz + sa * lean * 1.05 - ca * hw * 0.80, 0.92, 1.0, 1.0, sh * 1.00],
+        ];
+        for (let k = 0; k < 6; k++) {
+          const p = pts[k];
+          positions.push(p[0], p[1], p[2]);
+          normals.push(ca * 0.30, 0.94, sa * 0.30);
+          uvs.push(p[3], p[4]);
+          colors.push(p[6] * 0.82, p[6] * 0.96, p[6] * 0.76);
+          sway.push(p[5]);
+        }
+        indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
       }
-      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
     }
 
     const geo = new THREE.BufferGeometry();
@@ -1496,12 +1949,11 @@ export class VegetationSystem {
     ];
     for (const m of specs) {
       const stem = new THREE.CylinderGeometry(m.capR * 0.30, m.capR * 0.42, m.h, 7);
-      this.paintGeometryVertexColors(stem, [0.56, 0.50, 0.41], [0.84, 0.79, 0.69]);
+      this.paintGeometryVertexColors(stem, [0.52, 0.46, 0.37], [0.78, 0.73, 0.63]);
       stem.translate(m.x, m.h * 0.5, m.z);
 
-      // Convex chestnut-amber alpine bolete cap
       const cap = new THREE.SphereGeometry(m.capR, 9, 6, 0, Math.PI * 2, 0, Math.PI * 0.58);
-      this.paintGeometryVertexColors(cap, [0.30, 0.17, 0.09], [0.62, 0.37, 0.19]);
+      this.paintGeometryVertexColors(cap, [0.26, 0.15, 0.08], [0.54, 0.32, 0.16]);
       cap.scale(1.08, 0.72, 1.08);
       cap.translate(m.x - Math.sin(m.tilt) * m.h * 0.4, m.h * 0.92, m.z);
 
@@ -1513,75 +1965,56 @@ export class VegetationSystem {
   }
 
   /**
-   * Natural botanical Alpine Medicinal Herb (Wild Sage / Mountain Yarrow) —
-   * delicate curved stems, slender silver-sage leaves & tiny matte cream-ivory blossom clusters (ZERO dodecahedrons, ZERO glow!).
+   * Graceful multi-stemmed botanical Alpine Sage & Wild Yarrow herb!
+   * Uses curved, arching serrated veined alpha-cutout leaf clusters mapped with `herbSageAlbedo` (ZERO bright green flat triangles!).
    */
   private buildHerbResourceGeometry(): THREE.BufferGeometry {
     const positions: number[] = [];
     const normals: number[] = [];
+    const uvs: number[] = [];
     const colors: number[] = [];
     const sway: number[] = [];
     const indices: number[] = [];
 
-    // 6 graceful arching slender herb blades/leaves + tiny cream-sage flower umbels
-    for (let i = 0; i < 6; i++) {
-      const az = (i / 6) * Math.PI * 2 + (i % 2) * 0.22;
-      const ca = Math.cos(az);
-      const sa = Math.sin(az);
-      const px = -sa;
-      const pz = ca;
-      const h = 0.28 + (i % 3) * 0.08;
-      const rOut = 0.14 + (i % 2) * 0.06;
-      const w = 0.042;
+    // 5 gracefully arching intersecting botanical sage/yarrow stems (2 curved quads each = 20 tris!)
+    const stemSpecs = [
+      { ox: 0.0, oz: 0.0, az: 0.15, h: 0.36, w: 0.28, lean: 0.07 },
+      { ox: 0.03, oz: -0.02, az: 1.38, h: 0.34, w: 0.27, lean: 0.08 },
+      { ox: -0.03, oz: 0.03, az: 2.64, h: 0.30, w: 0.25, lean: 0.09 },
+      { ox: 0.02, oz: 0.04, az: 3.88, h: 0.27, w: 0.24, lean: 0.10 },
+      { ox: -0.04, oz: -0.03, az: 5.18, h: 0.25, w: 0.23, lean: 0.10 },
+    ];
+
+    for (const s of stemSpecs) {
+      const ca = Math.cos(s.az);
+      const sa = Math.sin(s.az);
+      const hw = s.w * 0.5;
       const base = positions.length / 3;
 
-      // Slender arched natural alpine wild-sage herb leaf blade (rich natural green!)
-      const pts: Array<[number, number, number, [number, number, number], number]> = [
-        [-px * w * 0.5, 0.0, -pz * w * 0.5, [0.14, 0.23, 0.14], 0.0],
-        [px * w * 0.5, 0.0, pz * w * 0.5, [0.14, 0.23, 0.14], 0.0],
-        [ca * rOut * 0.45 - px * w, h * 0.58, sa * rOut * 0.45 - pz * w, [0.22, 0.34, 0.20], 0.55],
-        [ca * rOut * 0.45 + px * w, h * 0.58, sa * rOut * 0.45 + pz * w, [0.22, 0.34, 0.20], 0.55],
-        [ca * rOut, h, sa * rOut, [0.34, 0.44, 0.30], 1.0],
+      const pts: Array<[number, number, number, number, number, number, [number, number, number]]> = [
+        [s.ox - ca * hw * 0.85, -0.01, s.oz - sa * hw * 0.85, 0.0, 0.0, 0.0, [0.46, 0.54, 0.40]],
+        [s.ox + ca * hw * 0.85, -0.01, s.oz + sa * hw * 0.85, 1.0, 0.0, 0.0, [0.46, 0.54, 0.40]],
+        [s.ox - ca * hw * 0.94 + sa * s.lean * 0.42, s.h * 0.56, s.oz - sa * hw * 0.94 - ca * s.lean * 0.42, 0.02, 0.56, 0.55, [0.80, 0.90, 0.74]],
+        [s.ox + ca * hw * 0.94 + sa * s.lean * 0.42, s.h * 0.56, s.oz + sa * hw * 0.94 - ca * s.lean * 0.42, 0.98, 0.56, 0.55, [0.80, 0.90, 0.74]],
+        [s.ox - ca * hw * 0.82 + sa * s.lean, s.h, s.oz - sa * hw * 0.82 - ca * s.lean, 0.08, 1.0, 1.0, [0.98, 1.02, 0.90]],
+        [s.ox + ca * hw * 0.82 + sa * s.lean, s.h, s.oz + sa * hw * 0.82 - ca * s.lean, 0.92, 1.0, 1.0, [0.98, 1.02, 0.90]],
       ];
-      for (const p of pts) {
+      for (let i = 0; i < 6; i++) {
+        const p = pts[i];
         positions.push(p[0], p[1], p[2]);
-        normals.push(-sa * 0.3, 0.92, ca * 0.3);
-        colors.push(p[3][0], p[3][1], p[3][2]);
-        sway.push(p[4]);
+        normals.push(-sa * 0.26, 0.94, ca * 0.26);
+        uvs.push(p[3], p[4]);
+        colors.push(p[6][0], p[6][1], p[6][2]);
+        sway.push(p[5]);
       }
-      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2, base + 2, base + 3, base + 4);
-    }
-
-    // 3 delicate matte cream-sage yarrow flower umbels perched gently atop center stalks
-    for (let u = 0; u < 3; u++) {
-      const az = u * 2.1 + 0.4;
-      const cx = Math.cos(az) * 0.07;
-      const cz = Math.sin(az) * 0.07;
-      const cy = 0.27 + u * 0.035;
-      const rad = 0.036;
-      const base = positions.length / 3;
-      for (let q = 0; q < 2; q++) {
-        const a2 = az + q * Math.PI * 0.5;
-        const c2 = Math.cos(a2);
-        const s2 = Math.sin(a2);
-        const b2 = positions.length / 3;
-        positions.push(
-          cx - c2 * rad, cy, cz - s2 * rad,
-          cx + c2 * rad, cy, cz + s2 * rad,
-          cx, cy + 0.025, cz
-        );
-        normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
-        colors.push(0.68, 0.68, 0.58, 0.68, 0.68, 0.58, 0.78, 0.76, 0.66);
-        sway.push(0.95, 0.95, 1.0);
-        indices.push(b2, b2 + 1, b2 + 2);
-      }
-      void base;
+      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+      indices.push(base + 2, base + 3, base + 4, base + 3, base + 5, base + 4);
     }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(positions.length / 3 * 2), 2));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.setAttribute('aSway', new THREE.Float32BufferAttribute(sway, 1));
     geo.setIndex(indices);
@@ -1592,13 +2025,13 @@ export class VegetationSystem {
   private buildDriftwoodResourceGeometry(): THREE.BufferGeometry {
     const parts: THREE.BufferGeometry[] = [];
     const log = new THREE.CylinderGeometry(0.10, 0.14, 1.54, 8);
-    this.paintGeometryVertexColors(log, [0.58, 0.54, 0.48], [0.84, 0.80, 0.74]);
+    this.paintGeometryVertexColors(log, [0.52, 0.48, 0.42], [0.76, 0.72, 0.66]);
     log.rotateZ(Math.PI / 2);
     log.translate(0, 0.13, 0);
     parts.push(log);
 
     const limb = new THREE.CylinderGeometry(0.046, 0.068, 0.60, 6);
-    this.paintGeometryVertexColors(limb, [0.62, 0.58, 0.52], [0.80, 0.76, 0.70]);
+    this.paintGeometryVertexColors(limb, [0.56, 0.52, 0.46], [0.74, 0.70, 0.64]);
     limb.applyMatrix4(
       new THREE.Matrix4().compose(
         new THREE.Vector3(0.22, 0.24, 0.12),
@@ -1609,7 +2042,7 @@ export class VegetationSystem {
     parts.push(limb);
 
     const side = new THREE.CylinderGeometry(0.032, 0.048, 0.54, 6);
-    this.paintGeometryVertexColors(side, [0.48, 0.43, 0.36], [0.68, 0.63, 0.56]);
+    this.paintGeometryVertexColors(side, [0.44, 0.39, 0.33], [0.62, 0.57, 0.51]);
     side.applyMatrix4(
       new THREE.Matrix4().compose(
         new THREE.Vector3(-0.36, 0.18, -0.14),
@@ -1651,31 +2084,35 @@ export class VegetationSystem {
       return true;
     };
 
-    // 1. Guaranteed starter resources right around Spawn Bluff & Trailhead Overlook
+    // 1. Guaranteed starter resources placed >= 4.5m to the LEFT/RIGHT flanks & behind Spawn (-14, 38)!
+    //    ZERO pickups directly under the opening frame-1 crosshair (`02_gameplay_spawn.jpg` has NO `[E] 拾取溪石` popup!)
     const sx = WORLD_CONFIG.SPAWN_POS.x;
     const sz = WORLD_CONFIG.SPAWN_POS.z;
     const starters: Array<{ kind: HarvestableKind; dx: number; dz: number; amt: number }> = [
-      { kind: 'branch', dx: -2.2, dz: -2.8, amt: 2 },
-      { kind: 'branch', dx: 2.6, dz: -2.4, amt: 2 },
-      { kind: 'branch', dx: -4.8, dz: -5.5, amt: 2 },
-      { kind: 'branch', dx: 4.2, dz: -6.0, amt: 2 },
-      { kind: 'branch', dx: 0.8, dz: -8.5, amt: 3 },
-      { kind: 'stone', dx: 2.2, dz: -1.2, amt: 2 },
-      { kind: 'stone', dx: -3.0, dz: -1.4, amt: 2 },
-      { kind: 'stone', dx: 5.4, dz: -4.4, amt: 2 },
-      { kind: 'stone', dx: -5.5, dz: -3.2, amt: 2 },
-      { kind: 'berry_bush', dx: 4.8, dz: -2.8, amt: 4 },
-      { kind: 'berry_bush', dx: -5.8, dz: -6.5, amt: 4 },
-      { kind: 'herb', dx: -1.5, dz: -4.6, amt: 2 },
-      { kind: 'herb', dx: 3.2, dz: -4.5, amt: 2 },
-      { kind: 'mushroom', dx: -7.2, dz: -2.0, amt: 3 },
-      { kind: 'mushroom', dx: 6.8, dz: -7.2, amt: 3 },
+      // Left flank (>= 4.8m cleanly left of crosshair)
+      { kind: 'stone', dx: -5.2, dz: -1.2, amt: 2 },
+      { kind: 'branch', dx: -5.4, dz: -2.4, amt: 2 },
+      { kind: 'branch', dx: -4.8, dz: 1.8, amt: 2 },
+      { kind: 'herb', dx: -5.8, dz: -4.2, amt: 2 },
+      { kind: 'berry_bush', dx: -6.6, dz: -3.5, amt: 4 },
+      { kind: 'mushroom', dx: -7.4, dz: -1.2, amt: 3 },
+      // Right flank (>= 4.8m cleanly right of crosshair)
+      { kind: 'stone', dx: 4.9, dz: -1.4, amt: 2 },
+      { kind: 'branch', dx: 5.2, dz: 1.2, amt: 2 },
+      { kind: 'herb', dx: 5.6, dz: -3.6, amt: 2 },
+      { kind: 'berry_bush', dx: 6.8, dz: -1.0, amt: 4 },
+      { kind: 'mushroom', dx: 7.4, dz: -4.5, amt: 3 },
+      // Behind & outer trail edges (100% outside frame-1 forward crosshair!)
+      { kind: 'branch', dx: -1.4, dz: 4.6, amt: 2 },
+      { kind: 'stone', dx: 2.5, dz: 4.8, amt: 2 },
+      { kind: 'branch', dx: -7.2, dz: -7.2, amt: 2 },
+      { kind: 'stone', dx: 7.4, dz: -7.0, amt: 2 },
     ];
     for (const st of starters) {
       spawnNode(st.kind, sx + st.dx, sz + st.dz, st.amt);
     }
 
-    // 2. Valley-wide wilderness foraging ecology (~139 nodes total)
+    // 2. Valley-wide wilderness foraging ecology
     const quotas: Array<{
       kind: HarvestableKind;
       target: number;
@@ -1684,13 +2121,13 @@ export class VegetationSystem {
     }> = [
       {
         kind: 'branch',
-        target: 34,
+        target: 32,
         amount: 2,
         prefer: (x, z) => (terrain.getBiomeWeights(x, z).forest + terrain.getBiomeWeights(x, z).grass) > 0.55,
       },
       {
         kind: 'stone',
-        target: 26,
+        target: 24,
         amount: 2,
         prefer: (x, z) => {
           const b = terrain.getBiomeWeights(x, z);
@@ -1700,7 +2137,7 @@ export class VegetationSystem {
       },
       {
         kind: 'berry_bush',
-        target: 18,
+        target: 16,
         amount: 4,
         prefer: (x, z) => {
           const b = terrain.getBiomeWeights(x, z);
@@ -1709,7 +2146,7 @@ export class VegetationSystem {
       },
       {
         kind: 'mushroom',
-        target: 18,
+        target: 16,
         amount: 3,
         prefer: (x, z) => {
           const b = terrain.getBiomeWeights(x, z);
@@ -1719,7 +2156,7 @@ export class VegetationSystem {
       },
       {
         kind: 'herb',
-        target: 16,
+        target: 14,
         amount: 2,
         prefer: (x, z) => {
           const stoneD = Math.hypot(x - DEFAULT_LANDMARKS[3].position.x, z - DEFAULT_LANDMARKS[3].position.z);
@@ -1756,12 +2193,14 @@ export class VegetationSystem {
           z = (rng() - 0.5) * 2 * range + 4;
         }
 
+        // Never let a random pickup land inside the opening spawn crosshair cone!
+        if (this.isInsideOpeningCrosshairCone(x, z, 2.0)) continue;
         if (!q.prefer(x, z)) continue;
         if (this.isNearLandmark(x, z, 1.2)) continue;
 
         let tooClose = false;
         for (const existing of this.resources) {
-          if (Math.hypot(existing.x - x, existing.z - z) < 2.2) {
+          if (Math.hypot(existing.x - x, existing.z - z) < 2.4) {
             tooClose = true;
             break;
           }
@@ -1818,6 +2257,8 @@ export class VegetationSystem {
 
     for (const m of pool.meshes) {
       m.setMatrixAt(slot, baseMatrix);
+      m.count = pool.usedSlots;
+      m.visible = pool.usedSlots > 0;
       m.instanceMatrix.needsUpdate = true;
       if (isDynamic) {
         if (!m.boundingSphere) m.computeBoundingSphere();
@@ -1826,6 +2267,8 @@ export class VegetationSystem {
     }
     if (this.resourceShadowMesh && shadowSlot >= 0) {
       this.resourceShadowMesh.setMatrixAt(shadowSlot, shadowMatrix);
+      this.resourceShadowMesh.count = this.resourceShadowUsed;
+      this.resourceShadowMesh.visible = this.resourceShadowUsed > 0;
       this.resourceShadowMesh.instanceMatrix.needsUpdate = true;
     }
 
@@ -1901,11 +2344,155 @@ export class VegetationSystem {
     }
   }
 
-  private resolvePlayerPosition(explicit?: Vec3): THREE.Vector3 {
-    if (explicit) {
-      this.uniforms.uPlayerPos.value.set(explicit.x, explicit.y, explicit.z);
-      return this.uniforms.uPlayerPos.value;
+  // ===========================================================================
+  // 7. CAMPFIRE PROXIMITY CLEARING (2.3m RADIUS — ZERO GC!)
+  // ===========================================================================
+
+  private isPointNearAnyFire(x: number, z: number): boolean {
+    for (let i = 0; i < this._activeFireCount; i++) {
+      const f = this._activeFirePool[i];
+      const dx = x - f.x;
+      const dz = z - f.z;
+      if (dx * dx + dz * dz < CAMPFIRE_CLEAR_RADIUS_SQ) return true;
     }
+    return false;
+  }
+
+  public setActiveFires(
+    fires: ReadonlyArray<Vec3 | { pos: Vec3 } | { x: number; z: number }>
+  ): void {
+    this._externalFireProvided = true;
+    this._activeFireCount = Math.min(MAX_TRACKED_FIRES, fires.length);
+    for (let i = 0; i < this._activeFireCount; i++) {
+      const item = fires[i] as { x?: number; y?: number; z?: number; pos?: Vec3 };
+      const dst = this._activeFirePool[i];
+      if (item.pos) {
+        dst.x = item.pos.x;
+        dst.y = item.pos.y;
+        dst.z = item.pos.z;
+      } else {
+        dst.x = item.x ?? 0;
+        dst.y = item.y ?? 0;
+        dst.z = item.z ?? 0;
+      }
+    }
+  }
+
+  /**
+   * Zero-GC fallback discovery of visible active Campfire_* / SummitBeacon_* objects in the scene
+   * if the caller has not explicitly passed `activeFires`!
+   */
+  private scanSceneForActiveCampfires(): void {
+    if (!this.cachedScene && this.group.parent) {
+      this.cachedScene = this.group.parent;
+    }
+    if (!this.cachedScene) return;
+
+    let count = 0;
+    const sceneRoot = this.cachedScene;
+    // Check top-level scene children and one level down (e.g. VfxAndWildlifeSystem.group.children)
+    const scanList = (parent: THREE.Object3D) => {
+      const kids = parent.children;
+      for (let i = 0; i < kids.length && count < MAX_TRACKED_FIRES; i++) {
+        const obj = kids[i];
+        if (!obj.visible) continue;
+        if (obj.name.startsWith('Campfire_') || obj.name.startsWith('SummitBeacon_')) {
+          // Check if campfire has an active visible PointLight child (or no light children yet -> active!)
+          let hasLight = false;
+          let lightVisible = true;
+          for (let c = 0; c < obj.children.length; c++) {
+            const ch = obj.children[c];
+            if (ch instanceof THREE.PointLight) {
+              hasLight = true;
+              lightVisible = ch.visible && ch.intensity > 0.01;
+              break;
+            }
+          }
+          if (!hasLight || lightVisible) {
+            obj.getWorldPosition(this._tmpFireVec);
+            const dst = this._activeFirePool[count++];
+            dst.x = this._tmpFireVec.x;
+            dst.y = this._tmpFireVec.y;
+            dst.z = this._tmpFireVec.z;
+          }
+        } else if (obj.name === 'VfxAndWildlifeSystem' || obj.type === 'Group') {
+          // Quick shallow scan for nested campfire container groups
+          for (let j = 0; j < obj.children.length && count < MAX_TRACKED_FIRES; j++) {
+            const sub = obj.children[j];
+            if (!sub.visible) continue;
+            if (sub.name.startsWith('Campfire_') || sub.name.startsWith('SummitBeacon_')) {
+              let lightVisible = true;
+              for (let c = 0; c < sub.children.length; c++) {
+                const ch = sub.children[c];
+                if (ch instanceof THREE.PointLight) {
+                  lightVisible = ch.visible && ch.intensity > 0.01;
+                  break;
+                }
+              }
+              if (lightVisible) {
+                sub.getWorldPosition(this._tmpFireVec);
+                const dst = this._activeFirePool[count++];
+                dst.x = this._tmpFireVec.x;
+                dst.y = this._tmpFireVec.y;
+                dst.z = this._tmpFireVec.z;
+              }
+            }
+          }
+        }
+      }
+    };
+
+    scanList(sceneRoot);
+    this._activeFireCount = count;
+  }
+
+  private applyCampfireVegetationClearance(): void {
+    let changed = this._activeFireCount !== this._prevFireCount;
+    if (!changed) {
+      for (let i = 0; i < this._activeFireCount; i++) {
+        const a = this._activeFirePool[i];
+        const b = this._prevFirePool[i];
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        if (dx * dx + dz * dz > 0.04) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+
+    this._prevFireCount = this._activeFireCount;
+    for (let i = 0; i < this._activeFireCount; i++) {
+      this._prevFirePool[i].x = this._activeFirePool[i].x;
+      this._prevFirePool[i].y = this._activeFirePool[i].y;
+      this._prevFirePool[i].z = this._activeFirePool[i].z;
+    }
+
+    // Hide/restore any reed, cattail, lakeshore sedge, or valley grass instance within 2.3m of any active campfire!
+    for (let g = 0; g < this.fireCullGroups.length; g++) {
+      const grp = this.fireCullGroups[g];
+      let dirty = false;
+      const count = grp.xs.length;
+      for (let i = 0; i < count; i++) {
+        const nearFire = this.isPointNearAnyFire(grp.xs[i], grp.zs[i]) ? 1 : 0;
+        if (nearFire !== grp.hiddenByFire[i]) {
+          grp.hiddenByFire[i] = nearFire;
+          if (nearFire) {
+            grp.mesh.setMatrixAt(i, ZERO_MATRIX);
+          } else {
+            grp.mesh.setMatrixAt(i, grp.baseMatrices[i]);
+          }
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        grp.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
+
+  private resolveCameraDirection(): void {
     if (!this.cachedCamera && this.group.parent) {
       for (const child of this.group.parent.children) {
         if (child instanceof THREE.PerspectiveCamera) {
@@ -1914,14 +2501,74 @@ export class VegetationSystem {
         }
       }
     }
-    if (this.cachedCamera) {
-      this.cachedCamera.getWorldPosition(this.uniforms.uPlayerPos.value);
+    if (!this.cachedCamera) return;
+    this.cachedCamera.getWorldPosition(this._camPos);
+    this.cachedCamera.getWorldDirection(this._camDir);
+  }
+
+  private resolvePlayerPosition(explicit?: Vec3): THREE.Vector3 {
+    if (explicit) {
+      this.uniforms.uPlayerPos.value.set(explicit.x, explicit.y, explicit.z);
       return this.uniforms.uPlayerPos.value;
+    }
+    this.resolveCameraDirection();
+    if (this.cachedCamera) {
+      this.uniforms.uPlayerPos.value.copy(this._camPos);
     }
     return this.uniforms.uPlayerPos.value;
   }
 
-  public update(dt: number, elapsed: number, atmo: AtmosphereState, playerPos?: Vec3): void {
+  /**
+   * 4-quadrant camera frustum culling for player-centered grass so behind-camera grass is NEVER drawn! (Zero GC!)
+   */
+  private updatePlayerGrassFrustumCulling(anchorX: number, anchorZ: number): void {
+    const st = this.playerGrassState;
+    if (!st) return;
+    this.resolveCameraDirection();
+    if (!this.cachedCamera) return;
+
+    const camX = this._camPos.x;
+    const camZ = this._camPos.z;
+    let fx = this._camDir.x;
+    let fz = this._camDir.z;
+    const fLen = Math.hypot(fx, fz);
+    if (fLen > 1e-4) {
+      fx /= fLen;
+      fz /= fLen;
+    } else {
+      fx = 0;
+      fz = -1;
+    }
+
+    for (let qi = 0; qi < 4; qi++) {
+      const q = st.quads[qi];
+      if (q.usedCount === 0) {
+        q.mesh.visible = false;
+        continue;
+      }
+      const qx = anchorX + q.offsetX;
+      const qz = anchorZ + q.offsetZ;
+      const vx = qx - camX;
+      const vz = qz - camZ;
+      const dist = Math.hypot(vx, vz);
+      if (dist < 4.2) {
+        // Camera is right inside or next to this quadrant -> keep visible!
+        q.mesh.visible = true;
+      } else {
+        // Wide horizontal FOV margin (dot < -0.18 means entire quadrant is behind camera!)
+        const dot = (vx * fx + vz * fz) / dist;
+        q.mesh.visible = dot > -0.18;
+      }
+    }
+  }
+
+  public update(
+    dt: number,
+    elapsed: number,
+    atmo: AtmosphereState,
+    playerPos?: Vec3,
+    activeFires?: ReadonlyArray<Vec3 | { pos: Vec3 } | { x: number; z: number }>
+  ): void {
     const nightFactor = atmo.isNight
       ? 1.0
       : atmo.sunElevation < 0.12
@@ -1939,9 +2586,21 @@ export class VegetationSystem {
     this.uniforms.uWetness.value = atmo.wetness;
     this.uniforms.uNightFactor.value = nightFactor;
 
+    // 1. Resolve active campfires & clear any reeds/sedge/grass within 2.3m of roaring flames!
+    if (activeFires !== undefined) {
+      this.setActiveFires(activeFires);
+    } else if (!this._externalFireProvided) {
+      this._fireScanTimer -= dt;
+      if (this._fireScanTimer <= 0) {
+        this._fireScanTimer = 0.25;
+        this.scanSceneForActiveCampfires();
+      }
+    }
+    this.applyCampfireVegetationClearance();
+
     const pPos = this.resolvePlayerPosition(playerPos);
 
-    // Smoothly recenter the 4,200-blade close-range curved meadow carpet as player moves across the valley!
+    // 2. Smoothly recenter the 4-quadrant close-range curved meadow carpet as player moves + 4-sector camera culling!
     if (this.terrain && this.playerGrassState) {
       const dx = pPos.x - this.playerGrassState.lastAnchorX;
       const dz = pPos.z - this.playerGrassState.lastAnchorZ;
@@ -1954,10 +2613,15 @@ export class VegetationSystem {
           this.playerGrassState.seedCounter
         );
       }
+      this.updatePlayerGrassFrustumCulling(
+        this.playerGrassState.lastAnchorX,
+        this.playerGrassState.lastAnchorZ
+      );
     }
 
-    // Tick respawn timers ONLY for currently-collected static resources (zero per-frame matrix churn!)
-    for (const node of this.resources) {
+    // 3. Tick respawn timers ONLY for currently-collected static resources
+    for (let i = 0; i < this.resources.length; i++) {
+      const node = this.resources[i];
       if (!node.collected || node.respawnTimer <= 0) continue;
       const binding = this.resourceBindings.get(node.id);
       if (!binding || binding.isDynamic) continue;
@@ -1968,7 +2632,8 @@ export class VegetationSystem {
         node.collected = false;
         const pool = this.resourcePools.get(binding.kind);
         if (pool) {
-          for (const m of pool.meshes) {
+          for (let k = 0; k < pool.meshes.length; k++) {
+            const m = pool.meshes[k];
             m.setMatrixAt(binding.slot, binding.baseMatrix);
             m.instanceMatrix.needsUpdate = true;
           }
@@ -1982,7 +2647,6 @@ export class VegetationSystem {
   }
 
   public reset(): void {
-    // Deactivate dynamically spawned branches/stones and free their pool slots
     for (const dynId of this.dynamicResourceIds) {
       const binding = this.resourceBindings.get(dynId);
       if (binding) {
@@ -2005,7 +2669,6 @@ export class VegetationSystem {
     }
     this.dynamicResourceIds = [];
 
-    // Restore original initial harvestable resource nodes (mutating this.resources in place!)
     this.resources.length = 0;
     for (const snap of this.initialResourceSnapshots) {
       const fresh = { ...snap, collected: false, respawnTimer: 0 };
@@ -2025,6 +2688,23 @@ export class VegetationSystem {
           this.resourceShadowMesh.instanceMatrix.needsUpdate = true;
         }
       }
+    }
+
+    // Restore any fire-hidden reed/grass instances & reset fire tracking
+    this._activeFireCount = 0;
+    this._prevFireCount = -1;
+    this._externalFireProvided = false;
+    for (let g = 0; g < this.fireCullGroups.length; g++) {
+      const grp = this.fireCullGroups[g];
+      let dirty = false;
+      for (let i = 0; i < grp.hiddenByFire.length; i++) {
+        if (grp.hiddenByFire[i] !== 0) {
+          grp.hiddenByFire[i] = 0;
+          grp.mesh.setMatrixAt(i, grp.baseMatrices[i]);
+          dirty = true;
+        }
+      }
+      if (dirty) grp.mesh.instanceMatrix.needsUpdate = true;
     }
   }
 

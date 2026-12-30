@@ -72,6 +72,46 @@ export const CLOTHING_BONUSES: Record<ClothingItemId, ClothingBonus> = {
   },
 };
 
+/**
+ * Canonical, truthful display metadata for warm alpine clothing so UI & notifications NEVER exaggerate bonuses!
+ */
+export const CLOTHING_DISPLAY_META: Record<
+  ClothingItemId,
+  {
+    name: string;
+    shortName: string;
+    warmthC: number;
+    rainPct: number;
+    windPct: number;
+    bonusSummary: string;
+  }
+> = {
+  deer_cloak: {
+    name: '鹿皮披肩',
+    shortName: '鹿皮披肩',
+    warmthC: 4.8,
+    rainPct: 25,
+    windPct: 42,
+    bonusSummary: '+4.8°C 保暖 · 42% 防风抗寒',
+  },
+  alpine_poncho: {
+    name: '防雨斗篷',
+    shortName: '防雨斗篷',
+    warmthC: 2.2,
+    rainPct: 68,
+    windPct: 35,
+    bonusSummary: '68% 防雨隔湿 · +2.2°C 保暖',
+  },
+  fur_wrap: {
+    name: '皮草护腕',
+    shortName: '皮草护腕',
+    warmthC: 3.0,
+    rainPct: 15,
+    windPct: 32,
+    bonusSummary: '+3.0°C 保暖 · 32% 抗风寒',
+  },
+};
+
 export const CORE_ITEM_DEFINITIONS: Record<CoreItemId, ExtendedItemDefinition> = {
   wood: {
     id: 'wood',
@@ -176,15 +216,15 @@ export const CORE_ITEM_DEFINITIONS: Record<CoreItemId, ExtendedItemDefinition> =
   canteen: {
     id: 'canteen',
     name: '水壶',
-    description: '以木炭与石具修整的皮质水壶，可储水 3 份；空壶时可在镜水冰湖或山溪按 [E] 装满，并在营火旁煮沸净水。',
+    description: '以木炭与石具修整的皮质水壶，可储水 3 份；镜水冰湖所装为生湖水，直接饮用易受寒生病，须在营火旁煮沸净化。',
     category: 'tool',
     equippable: 'canteen',
-    edible: { hunger: 0, thirst: 32, health: 1, warmth: 0 },
+    edible: { hunger: 0, thirst: 24, health: -6, warmth: -6 },
   },
   boiled_water: {
     id: 'boiled_water',
     name: '煮沸净水',
-    description: '在营火上彻底煮沸放温的洁净饮水，驱散寒意并安全恢复水分与生命。',
+    description: '在营火上彻底煮沸放温的洁净饮水，提供 +48 水分、+6 生命与 +6 体温。',
     category: 'food',
     edible: { hunger: 0, thirst: 48, health: 6, warmth: 6 },
   },
@@ -200,7 +240,7 @@ export const EXTRA_ITEM_DEFINITIONS: Record<ExtraItemId, ExtendedItemDefinition>
   deer_cloak: {
     id: 'deer_cloak',
     name: '鹿皮披肩',
-    description: '鞣制林鹿毛皮缝成的厚实披肩，直接提升 +4.8°C 保暖留存并大幅阻挡高山寒风与寒意。',
+    description: '鞣制林鹿毛皮缝成的厚实披肩，直接提供 +4.8°C 保暖留存并削减 42% 高山寒风侵袭。',
     category: 'clothing',
     wearable: true,
     clothing: CLOTHING_BONUSES.deer_cloak,
@@ -208,7 +248,7 @@ export const EXTRA_ITEM_DEFINITIONS: Record<ExtraItemId, ExtendedItemDefinition>
   alpine_poncho: {
     id: 'alpine_poncho',
     name: '防雨斗篷',
-    description: '经松脂与雾岭草药浸制的防水斗篷，阻挡 68% 山雨浸湿与湿冷侵袭，雨中行旅的可靠护甲。',
+    description: '经松脂与雾岭草药浸制的防水斗篷，阻挡 68% 山雨浸湿并提供 +2.2°C 保暖留存，雨中行旅的可靠护甲。',
     category: 'clothing',
     wearable: true,
     clothing: CLOTHING_BONUSES.alpine_poncho,
@@ -216,7 +256,7 @@ export const EXTRA_ITEM_DEFINITIONS: Record<ExtraItemId, ExtendedItemDefinition>
   fur_wrap: {
     id: 'fur_wrap',
     name: '皮草护腕',
-    description: '柔软鹿皮与草药里衬缝制的护腕颈围，提供 +3.0°C 额外保温并有效抵御峰顶雪脊刺骨风寒。',
+    description: '柔软鹿皮与草药里衬缝制的护腕颈围，提供 +3.0°C 额外保温并削减 32% 峰顶雪脊刺骨风寒。',
     category: 'clothing',
     wearable: true,
     clothing: CLOTHING_BONUSES.fur_wrap,
@@ -352,7 +392,7 @@ export const EXTENDED_RECIPE_DEFINITIONS: ExtendedRecipeDefinition[] = [
   {
     id: 'alpine_poncho',
     name: '防雨斗篷',
-    description: '以松脂与雾岭草药浸制的厚实防雨斗篷，直接阻挡 68% 山雨湿冷与寒风侵袭，雨中求生必备。',
+    description: '以松脂与雾岭草药浸制的厚实防雨斗篷，阻挡 68% 山雨浸湿并提供 +2.2°C 保暖，雨中求生必备。',
     category: 'survival',
     costs: { stick: 3, wood: 1, herb: 2 },
     outputItem: 'alpine_poncho',
@@ -362,7 +402,7 @@ export const EXTENDED_RECIPE_DEFINITIONS: ExtendedRecipeDefinition[] = [
   {
     id: 'deer_cloak',
     name: '鹿皮披肩',
-    description: '以鞣制林鹿毛皮缝制的保暖披肩，立即提升 +4.8°C 体温留存与强效防风抗寒能力。',
+    description: '以鞣制林鹿毛皮缝制的保暖披肩，立即提升 +4.8°C 体温留存与 42% 防风抗寒能力。',
     category: 'survival',
     costs: { deer_hide: 2, stick: 2, herb: 1 },
     outputItem: 'deer_cloak',
@@ -372,7 +412,7 @@ export const EXTENDED_RECIPE_DEFINITIONS: ExtendedRecipeDefinition[] = [
   {
     id: 'fur_wrap',
     name: '皮草护腕',
-    description: '鹿皮与草药衬里缝制的护腕颈围，增加 +3.0°C 保暖并显著削弱霜顶雪脊的失温速率。',
+    description: '鹿皮与草药衬里缝制的护腕颈围，增加 +3.0°C 保暖并削减 32% 霜顶雪脊风寒失温。',
     category: 'survival',
     costs: { deer_hide: 1, stick: 1, herb: 1 },
     outputItem: 'fur_wrap',
@@ -382,7 +422,7 @@ export const EXTENDED_RECIPE_DEFINITIONS: ExtendedRecipeDefinition[] = [
   {
     id: 'boiled_water',
     name: '煮沸净水',
-    description: '需持有水壶并在燃烧的营火旁，消耗1根枯枝将湖水彻底煮沸，获得净水×1 并灌满水壶 (3/3)。',
+    description: '需持有水壶并在燃烧的营火旁，消耗1根枯枝将生湖水彻底煮沸，净化水壶 (3/3 洁净温水) 并获得煮沸净水×1。',
     category: 'cooking',
     costs: { stick: 1 },
     outputItem: 'boiled_water',

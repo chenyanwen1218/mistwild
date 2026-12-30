@@ -27,6 +27,7 @@ import {
   formatTemperature,
   formatTimeOfDay,
   formatWeatherTimePoetry,
+  getWeatherLabel,
   getVitalStatusChips,
   isClothingItem,
   parseActionHint,
@@ -38,6 +39,7 @@ import {
 } from './formatters';
 import {
   ICONS,
+  iconForClothingSlot,
   iconForItem,
   iconForRecipe,
   iconForStructure,
@@ -64,7 +66,7 @@ const TITLE_MOODS: MoodChipDef[] = [
   { id: 'starry_night', label: '星夜营地', sublabel: 'STARRY NIGHT', hours: 22.8, weather: 'clear', icon: ICONS.night },
 ];
 
-const WEATHER_OPTIONS: WeatherType[] = ['clear', 'misty', 'overcast', 'rain', 'storm'];
+const WEATHER_OPTIONS: Array<WeatherType | 'snow'> = ['clear', 'misty', 'overcast', 'rain', 'storm', 'snow'];
 const TIME_PRESET_KEYS = ['dawn', 'morning', 'noon', 'golden_hour', 'dusk', 'night'] as const;
 const TOOL_ORDER: ToolSlot[] = ['hands', 'axe', 'bow', 'torch', 'canteen'];
 const QUICK_RESOURCES: Array<{ id: ItemId; short: string }> = [
@@ -108,7 +110,7 @@ const DEFAULT_ITEM_NAMES: Record<string, string> = {
   berry: '高山越橘',
   mushroom: '松茸菌菇',
   herb: '雾岭草药',
-  raw_meat: '生鹿肉',
+  raw_meat: '生兽肉',
   cooked_meat: '炙烤兽肉',
   raw_fish: '鲜湖鱼',
   cooked_fish: '炙烤湖鱼',
@@ -116,7 +118,7 @@ const DEFAULT_ITEM_NAMES: Record<string, string> = {
   bow: '反曲猎弓',
   arrow: '燧石箭矢',
   torch: '松脂火把',
-  canteen: '旅行水壶',
+  canteen: '皮质水壶',
   boiled_water: '煮沸净水',
   deer_hide: '柔韧鹿皮',
   deer_cloak: '鹿皮披肩',
@@ -143,21 +145,34 @@ const COMPASS_MARKS: Array<{ deg: number; zh?: string; major: boolean }> = [
   { deg: 337.5, major: false },
 ];
 
+const PHOTO_COLOR_GRADES: Array<{ grade: number; label: string }> = [
+  { grade: 0, label: '自然' },
+  { grade: 1, label: '晨雾' },
+  { grade: 2, label: '熔金' },
+  { grade: 3, label: '银夜' },
+];
+
 const POINTER_HINT_AUTO_HIDE_MS = 4000;
+const SPAWN_INTERACTION_GRACE_MS = 2200;
 const DAMAGE_FLASH_DEBOUNCE_MS = 125;
 
 type ExtendedCallbacks = IUICallbacks & {
   onReturnToTitle?: () => void;
   onPauseGame?: () => void;
+  onContinueSave?: () => void;
 };
 
 type ExtendedSnapshot = GameSnapshot & {
   hasInteracted?: boolean;
   structures?: PlacedStructure[];
   canteenCharges?: number;
+  canteenRawCharges?: number;
   maxCanteenCharges?: number;
+  hasSaveData?: boolean;
+  saveSummary?: string;
   summitFireLit?: boolean;
   summitBeaconLit?: boolean;
+  dynamicWeatherEnabled?: boolean;
 };
 
 function isTypingElement(target: EventTarget | null): boolean {
@@ -170,11 +185,45 @@ function isValidToolSlot(slot: unknown): slot is ToolSlot {
   return slot === 'hands' || slot === 'axe' || slot === 'bow' || slot === 'torch' || slot === 'canteen';
 }
 
+function detectLocalSaveSummary(): { hasSave: boolean; summary: string } {
+  try {
+    const keys = ['mistwild_save', 'mistwild_save_v1', 'mistwild_expedition_save', 'mistwild_save_data'];
+    for (const key of keys) {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as {
+          daysSurvived?: number;
+          dayCount?: number;
+          discoveredCount?: number;
+          discoveredIds?: string[];
+          savedAt?: number;
+        };
+        const day = Math.max(1, Math.floor(parsed.daysSurvived ?? parsed.dayCount ?? 1));
+        const disc =
+          typeof parsed.discoveredCount === 'number'
+            ? parsed.discoveredCount
+            : Array.isArray(parsed.discoveredIds)
+            ? parsed.discoveredIds.length
+            : null;
+        const summary = disc !== null ? `第${day}天 · 印记 ${disc}/5` : `第${day}天 · 已保存远征进度`;
+        return { hasSave: true, summary };
+      } catch {
+        return { hasSave: true, summary: '已保存远征进度' };
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  return { hasSave: false, summary: '' };
+}
+
 /**
- * AAA Chinese Wilderness Expedition UI Controller for MISTWILD.
- * Zero-blur matte dark-pine expedition surfaces, illustrated multi-tone icons,
- * bug-free night moon indicator, scrollable 5-landmark Field Journal, alpine parchment
- * topographic map, canteen/clothing readouts, damage flash, summit victory & immersive HUD.
+ * AAA Chinese Wilderness Expedition UI Controller for MISTWILD (Wave 2 / v3).
+ * Tactile expedition leather & aged field-journal parchment craft (zero CSS backdrop-filter!),
+ * live 110m player-centered topographic minimap, zero duplicate map labels, unclipped 5-landmark
+ * Field Journal & Crafting list with scroll fade cues, truthful clothing bonuses & worn gear slots,
+ * clear canteen labels, Continue Save button, [R] rotate build hint & epic Frostspire Victory banner.
  */
 export class UIManager {
   private root: HTMLElement;
@@ -197,8 +246,11 @@ export class UIManager {
   private fpsNoticeUntil = 0;
   private immersiveHud = false;
   private survivalNotesExpanded = false;
+  private externalHasSaveData = false;
+  private externalSaveSummary = '';
+  private lastSaveSig = '';
 
-  // Pointer-lock hint auto-hide tracker (hides once pointerLocked || hasInteracted || user acts || 4s passes)
+  // Pointer-lock hint & spawn-frame-1 interaction grace tracker
   private internalHasInteracted = false;
   private playingEnteredAtMs = 0;
   private lastPointerPos: { x: number; y: number } | null = null;
@@ -211,12 +263,12 @@ export class UIManager {
   private lastObservedHealth: number | null = null;
   private lastObservedSummitLit = false;
   private summitVictoryHideTimer: number | null = null;
+  private summitGlowTimer: number | null = null;
   private lastShutterTimer: number | null = null;
   private lastCanteenSig = '';
   private lastClothingSig = '';
 
   // Change detection signatures to keep 60fps updates ultra-lightweight
-  private lastBackpackSig = '';
   private lastCraftSig = '';
   private lastMapJournalSig = '';
   private lastSettingsSig = '';
@@ -261,6 +313,18 @@ export class UIManager {
   }
 
   /**
+   * Optional hook so GameEngine / save system can explicitly show the Title "继续上次远征" button.
+   */
+  setSaveAvailable(hasSave: boolean, summary = ''): void {
+    this.externalHasSaveData = hasSave;
+    this.externalSaveSummary = summary;
+    this.lastSaveSig = '';
+    if (this.lastSnapshot && this.lastSnapshot.screen === 'title') {
+      this.updateTitle(this.lastSnapshot);
+    }
+  }
+
+  /**
    * Toggle or set minimalist immersive HUD mode (fades secondary chrome & dims non-critical vitals).
    */
   setImmersiveHud(enabled: boolean): void {
@@ -300,12 +364,13 @@ export class UIManager {
   }
 
   /**
-   * Triggers an unforgettable non-blocking golden celebration banner upon lighting the Frostspire Summit Beacon.
+   * Triggers an unforgettable, breathtaking full-width golden-bordered Frostspire Summit Victory banner:
+   * "霜顶烽火已点燃 · 破云天光倾泻雾岭山谷 · 按 [P] 定格电影瞬间"
    */
   triggerSummitVictory(
-    title = '霜顶烽火 · 已点亮',
-    subtitle = '烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。',
-    durationSec = 8.2
+    title = '霜顶烽火已点燃',
+    subtitle = '破云天光倾泻雾岭山谷，镜水冰湖映出你的荣光。',
+    durationSec = 9.5
   ): void {
     const banner = this.els.summitVictoryBanner;
     if (!banner) return;
@@ -322,13 +387,26 @@ export class UIManager {
     void banner.offsetWidth;
     banner.classList.add('active');
 
-    const holdMs = Math.max(2500, Math.round(durationSec * 1000));
+    // Subtle non-blocking golden alpine horizon gleam
+    const glowEl = this.els.vignetteSummit;
+    if (glowEl) {
+      glowEl.classList.remove('glow');
+      void glowEl.offsetWidth;
+      glowEl.classList.add('glow');
+      if (this.summitGlowTimer !== null) window.clearTimeout(this.summitGlowTimer);
+      this.summitGlowTimer = window.setTimeout(() => {
+        glowEl.classList.remove('glow');
+        this.summitGlowTimer = null;
+      }, 3200);
+    }
+
+    const holdMs = Math.max(3500, Math.round(durationSec * 1000));
     this.summitVictoryHideTimer = window.setTimeout(() => {
       banner.classList.remove('active');
       this.summitVictoryHideTimer = window.setTimeout(() => {
         this.setDisplay(banner, false);
         this.summitVictoryHideTimer = null;
-      }, 950);
+      }, 1000);
     }, holdMs);
   }
 
@@ -349,6 +427,7 @@ export class UIManager {
 
     if (ext.screen === 'playing' && prevScreen !== 'playing') {
       this.playingEnteredAtMs = nowMs;
+      this.lastMinimapDrawMs = -1000;
       if (prevScreen === 'title' || prevScreen === null) {
         this.internalHasInteracted = Boolean(ext.hasInteracted);
         this.lastObservedHealth = ext.vitals.health;
@@ -356,6 +435,7 @@ export class UIManager {
     } else if (ext.screen === 'title' && prevScreen !== 'title') {
       this.internalHasInteracted = false;
       this.lastObservedHealth = ext.vitals.health;
+      this.lastSaveSig = '';
     }
 
     // Sync top-level screen visibility & photo mode state classes
@@ -413,7 +493,7 @@ export class UIManager {
       if (isPhoto) {
         this.updatePhotoMode(ext);
       } else {
-        this.updateHud(ext, nowMs);
+        this.updateHud(ext, nowMs, screenChanged);
       }
     } else if (ext.screen === 'crafting') {
       this.updateCrafting(ext, screenChanged);
@@ -436,6 +516,7 @@ export class UIManager {
     if (this.resetConfirmTimer !== null) window.clearTimeout(this.resetConfirmTimer);
     if (this.lastShutterTimer !== null) window.clearTimeout(this.lastShutterTimer);
     if (this.summitVictoryHideTimer !== null) window.clearTimeout(this.summitVictoryHideTimer);
+    if (this.summitGlowTimer !== null) window.clearTimeout(this.summitGlowTimer);
     for (const t of Object.values(this.resourceFlashTimers)) {
       if (t !== undefined) window.clearTimeout(t);
     }
@@ -458,6 +539,14 @@ export class UIManager {
       )
       .join('');
 
+    const weatherButtonsHtml = WEATHER_OPTIONS.map(
+      (w) => `
+        <button type="button" class="mw-seg-btn" data-weather="${w}">
+          <span class="mw-seg-ico">${iconForWeather(w)}</span>
+          <span>${WEATHER_LABELS[w]}</span>
+        </button>`
+    ).join('');
+
     this.container.innerHTML = `
       <!-- Ambient Environmental, Damage Flash & Cinematic Feedback Layer -->
       <div class="mw-atmosphere-layer" aria-hidden="true">
@@ -466,6 +555,7 @@ export class UIManager {
         <div class="mw-vignette-frost" data-ref="vignetteFrost"></div>
         <div class="mw-vignette-underwater" data-ref="vignetteUnderwater"></div>
         <div class="mw-vignette-hit" data-ref="vignetteHit"></div>
+        <div class="mw-vignette-summit" data-ref="vignetteSummit"></div>
         <div class="mw-shutter-flash" data-ref="shutterFlash"></div>
         <div class="mw-letterbox mw-letterbox-top" data-ref="letterboxTop"></div>
         <div class="mw-letterbox mw-letterbox-bottom" data-ref="letterboxBottom"></div>
@@ -530,14 +620,25 @@ export class UIManager {
             在松风与雾霭之间，寻回失落的荒野印记。
           </p>
 
-          <button type="button" class="mw-btn-primary mw-cta-start" data-ref="btnStartGame">
-            <span class="mw-cta-flame">${ICONS.flame_lit}</span>
-            <span class="mw-cta-text">
-              <strong>踏入荒野 · 开始探索</strong>
-              <small>ENTER THE WILDERNESS</small>
-            </span>
-            <span class="mw-cta-arrow">${ICONS.arrow_right}</span>
-          </button>
+          <div class="mw-title-cta-stack">
+            <button type="button" class="mw-btn-primary mw-cta-start" data-ref="btnStartGame">
+              <span class="mw-cta-flame">${ICONS.flame_lit}</span>
+              <span class="mw-cta-text">
+                <strong>踏入荒野 · 开始探索</strong>
+                <small>ENTER THE WILDERNESS</small>
+              </span>
+              <span class="mw-cta-arrow">${ICONS.arrow_right}</span>
+            </button>
+
+            <button type="button" class="mw-cta-continue" data-ref="btnContinueSave" style="display:none">
+              <span class="mw-cta-save-ico">${ICONS.save_continue}</span>
+              <span class="mw-cta-text">
+                <strong>继续上次远征</strong>
+                <small data-ref="continueSaveSub">CONTINUE EXPEDITION</small>
+              </span>
+              <span class="mw-cta-arrow">${ICONS.arrow_right}</span>
+            </button>
+          </div>
 
           <div class="mw-title-moods">
             <div class="mw-moods-caption">
@@ -556,7 +657,7 @@ export class UIManager {
           </div>
         </div>
 
-        <!-- Bottom keybind strip (accurate controls copy — removed nonexistent '防御') -->
+        <!-- Bottom keybind strip (accurate controls copy including [R] rotate build) -->
         <div class="mw-title-keybinds ui-interactive">
           <div class="mw-keybind-group"><kbd>WASD</kbd><span>移动</span></div>
           <div class="mw-keybind-group"><kbd>Shift</kbd><span>疾行</span></div>
@@ -564,8 +665,8 @@ export class UIManager {
           <div class="mw-keybind-group"><kbd>C</kbd><span>蹲伏</span></div>
           <div class="mw-keybind-group"><kbd>E</kbd><span>交互</span></div>
           <div class="mw-keybind-group"><kbd>F</kbd><span>点火/熄火</span></div>
-          <div class="mw-keybind-group"><kbd>左键</kbd><span>使用 / 挥砍</span></div>
-          <div class="mw-keybind-group"><kbd>右键</kbd><span>取消建造</span></div>
+          <div class="mw-keybind-group"><kbd>左键</kbd><span>使用 / 放置</span></div>
+          <div class="mw-keybind-group"><kbd>R / 右键</kbd><span>旋转 / 取消建造</span></div>
           <div class="mw-keybind-group"><kbd>Tab</kbd><span>制作背包</span></div>
           <div class="mw-keybind-group"><kbd>M</kbd><span>荒野地图</span></div>
           <div class="mw-keybind-group"><kbd>H</kbd><span>极简界面</span></div>
@@ -608,7 +709,7 @@ export class UIManager {
           </div>
         </div>
 
-        <!-- Top-Right: shortcut pills + optional FPS + compact topographic minimap -->
+        <!-- Top-Right: shortcut pills + optional FPS + live 110m local topographic minimap -->
         <div class="mw-hud-top-right ui-interactive">
           <div class="mw-shortcuts-bar">
             <button type="button" class="mw-shortcut-pill" data-ref="btnOpenCrafting">
@@ -630,9 +731,9 @@ export class UIManager {
 
           <div class="mw-fps-pill" data-ref="hudFps" style="display:none">60 FPS · 16.6ms</div>
 
-          <div class="mw-minimap-widget" data-ref="minimapTrigger" title="点击展开全幅荒野心图 [M]">
+          <div class="mw-minimap-widget" data-ref="minimapTrigger" title="110m 实时局部地形图 · 点击展开全幅荒野心图 [M]">
             <div class="mw-minimap-canvas-frame">
-              <canvas class="mw-minimap-canvas" data-ref="hudMinimapCanvas" width="148" height="148"></canvas>
+              <canvas class="mw-minimap-canvas" data-ref="hudMinimapCanvas" width="168" height="168"></canvas>
               <span class="mw-minimap-corner nw"></span>
               <span class="mw-minimap-corner ne"></span>
               <span class="mw-minimap-corner sw"></span>
@@ -640,6 +741,7 @@ export class UIManager {
             </div>
             <div class="mw-minimap-footer">
               <span data-ref="hudMinimapBearing">北 · 020°</span>
+              <span class="mw-minimap-scale">110m</span>
               <span class="mw-minimap-expand">展开 [M]</span>
             </div>
           </div>
@@ -687,19 +789,27 @@ export class UIManager {
           <p class="mw-discovery-sub" data-ref="discoverySub"></p>
         </div>
 
-        <!-- Epic Frostspire Summit Victory Banner (non-blocking golden celebration) -->
+        <!-- Epic Full-Width Golden-Bordered Frostspire Summit Victory Banner (Non-Blocking) -->
         <div class="mw-summit-banner" data-ref="summitVictoryBanner" style="display:none" aria-live="polite">
-          <div class="mw-summit-glow" aria-hidden="true"></div>
-          <div class="mw-summit-ornament">
-            <span class="mw-orn-line"></span>
-            <span class="mw-summit-flame">${ICONS.campfire}</span>
-            <span class="mw-orn-line"></span>
+          <div class="mw-summit-horizon-beam" aria-hidden="true"></div>
+          <div class="mw-summit-card">
+            <div class="mw-summit-glow" aria-hidden="true"></div>
+            <div class="mw-summit-ornament">
+              <span class="mw-orn-line"></span>
+              <span class="mw-summit-crest">${ICONS.beacon_crest}</span>
+              <span class="mw-orn-line"></span>
+            </div>
+            <div class="mw-summit-kicker">LEGEND OF FROSTSPIRE SUMMIT · 雾岭巅峰史诗</div>
+            <h2 class="mw-summit-title" data-ref="summitVictoryTitle">霜顶烽火已点燃</h2>
+            <p class="mw-summit-sub" data-ref="summitVictorySub">
+              破云天光倾泻雾岭山谷，镜水冰湖映出你的荣光。
+            </p>
+            <div class="mw-summit-photo-cue">
+              <span class="mw-summit-legend-dot">◆</span>
+              <span>按 <kbd>P</kbd> 定格电影瞬间</span>
+              <span class="mw-summit-legend-dot">◆</span>
+            </div>
           </div>
-          <div class="mw-summit-kicker">FROSTSPIRE SUMMIT BEACON · 雾岭守望者</div>
-          <h2 class="mw-summit-title" data-ref="summitVictoryTitle">霜顶烽火 · 已点亮</h2>
-          <p class="mw-summit-sub" data-ref="summitVictorySub">
-            烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。
-          </p>
         </div>
 
         <!-- Bottom-Left: crisp matte dark-pine survival vitals + canteen/clothing status -->
@@ -761,7 +871,7 @@ export class UIManager {
           <div class="mw-vitals-chips" data-ref="vitalsChips"></div>
         </div>
 
-        <!-- Bottom-Center: expedition toasts & build placement banner -->
+        <!-- Bottom-Center: expedition toasts & build placement banner (with [R] 45° rotate!) -->
         <div class="mw-hud-bottom-center">
           <div class="mw-toasts-stack" data-ref="toastsStack"></div>
 
@@ -775,6 +885,7 @@ export class UIManager {
                 </div>
                 <div class="mw-placement-hints">
                   <span><kbd>左键</kbd> 放置</span>
+                  <span><kbd>R</kbd> 45°旋转</span>
                   <span><kbd>Q / 右键</kbd> 取消</span>
                 </div>
               </div>
@@ -819,13 +930,14 @@ export class UIManager {
         ${ICONS.hud_toggle}<span>极简沉浸 · 恢复完整 HUD [H]</span>
       </button>
 
-      <!-- 4. CRAFTING & BACKPACK MODAL -->
+      <!-- 4. CRAFTING & BACKPACK MODAL (EXPEDITION LEATHER SATCHEL & AGED FIELD-JOURNAL PARCHMENT) -->
       <section class="mw-modal-overlay ui-interactive" data-ref="craftingModal" style="display:none">
         <div class="mw-journal-modal mw-crafting-modal">
-          <header class="mw-modal-header">
+          <div class="mw-leather-stitch-frame" aria-hidden="true"></div>
+          <header class="mw-modal-header mw-leather-header">
             <div class="mw-modal-title-group">
-              <span class="mw-modal-kicker">FIELD PACK & CRAFTING</span>
-              <h2>远征背包与野外制作</h2>
+              <span class="mw-modal-kicker">FIELD SATCHEL & WILDERNESS CRAFT</span>
+              <h2>远征行囊与野外手作</h2>
             </div>
             <div class="mw-fire-status-pill" data-ref="craftFireStatus"></div>
             <button type="button" class="mw-btn-ghost mw-btn-close" data-ref="btnCloseCrafting">
@@ -834,42 +946,54 @@ export class UIManager {
           </header>
 
           <div class="mw-crafting-body">
-            <!-- Left Column: Backpack Inventory + Canteen & Clothing Gear Status -->
+            <!-- Left Column: Stitched-Leather Expedition Satchel + Canteen Pouch + Worn Clothing Gear Slots -->
             <div class="mw-craft-col mw-backpack-col">
               <div class="mw-col-heading">
                 <span class="mw-col-ico">${ICONS.backpack}</span>
                 <h3>随身行囊</h3>
-                <span class="mw-col-sub">点击食物或饮水即可恢复状态</span>
+                <span class="mw-col-sub">点击食物或饮水可恢复状态</span>
               </div>
               <div class="mw-backpack-vitals" data-ref="backpackVitals"></div>
               <div class="mw-backpack-gear" data-ref="backpackGear"></div>
-              <div class="mw-backpack-list" data-ref="backpackList"></div>
+              <div class="mw-scroll-fade-wrap mw-backpack-scroll-wrap">
+                <div class="mw-backpack-list" data-ref="backpackList"></div>
+                <div class="mw-scroll-fade-bottom" data-ref="backpackFadeBottom" aria-hidden="true"></div>
+              </div>
             </div>
 
-            <!-- Right Column: Crafting Recipes -->
+            <!-- Right Column: Aged Field-Journal Parchment Crafting Recipes -->
             <div class="mw-craft-col mw-recipes-col">
               <div class="mw-col-heading">
                 <span class="mw-col-ico">${ICONS.axe}</span>
-                <h3>野外制作</h3>
-                <span class="mw-col-sub" data-ref="craftableSummary">可制作 0 项</span>
+                <h3>野外手作图鉴</h3>
+                <span class="mw-col-sub"><span data-ref="craftableSummary">可制作 0 项</span><span class="mw-scroll-inline-hint" data-ref="recipesScrollHint" style="display:none"> · 下滑更多 ↓</span></span>
               </div>
               <div class="mw-category-tabs" data-ref="craftCategoryTabs">
                 <button type="button" class="mw-cat-tab active" data-cat="all">全部</button>
                 <button type="button" class="mw-cat-tab" data-cat="tool">工具</button>
                 <button type="button" class="mw-cat-tab" data-cat="build">建造</button>
-                <button type="button" class="mw-cat-tab" data-cat="survival">生存</button>
-                <button type="button" class="mw-cat-tab" data-cat="cooking">烹饪</button>
+                <button type="button" class="mw-cat-tab" data-cat="survival">衣物生存</button>
+                <button type="button" class="mw-cat-tab" data-cat="cooking">营火烹饪</button>
               </div>
-              <div class="mw-recipes-list" data-ref="recipesList"></div>
+              <div class="mw-scroll-fade-wrap mw-recipes-scroll-wrap">
+                <div class="mw-recipes-list" data-ref="recipesList"></div>
+                <div class="mw-scroll-fade-bottom" data-ref="recipesFadeBottom" aria-hidden="true"></div>
+              </div>
             </div>
           </div>
+
+          <footer class="mw-craft-footer-bar">
+            <span class="mw-craft-foot-tip">在营火旁可煮沸湖水与炙烤猎物 · 缝制鹿皮披肩 / 防雨斗篷 / 皮草护腕可持久抵御高山风寒</span>
+            <span class="mw-craft-foot-keys"><kbd>1–5</kbd> 切换工具 · <kbd>Tab / Esc</kbd> 返回</span>
+          </footer>
         </div>
       </section>
 
-      <!-- 5. FIELD MAP & DISCOVERY JOURNAL MODAL -->
+      <!-- 5. FIELD MAP & DISCOVERY JOURNAL MODAL (ALPINE PARCHMENT + UNCLIPPED 5 LANDMARKS) -->
       <section class="mw-modal-overlay ui-interactive" data-ref="mapModal" style="display:none">
         <div class="mw-journal-modal mw-map-modal">
-          <header class="mw-modal-header">
+          <div class="mw-leather-stitch-frame" aria-hidden="true"></div>
+          <header class="mw-modal-header mw-leather-header">
             <div class="mw-modal-title-group">
               <span class="mw-modal-kicker">TOPOGRAPHIC SURVEY & FIELD JOURNAL</span>
               <h2>雾岭荒野心图与勘察日志</h2>
@@ -898,21 +1022,24 @@ export class UIManager {
               <div class="mw-map-stats-row" data-ref="mapStatsRow"></div>
             </div>
 
-            <!-- Right: Scrollable 5 Landmarks Lore Journal + Compact Wilderness Notes -->
+            <!-- Right: Unclipped 5 Landmarks Lore Journal + Compact Wilderness Notes -->
             <div class="mw-map-right">
               <div class="mw-journal-section-head">
                 <span class="mw-col-ico">${ICONS.book}</span>
                 <h3>五大荒野印记</h3>
                 <div class="mw-journal-progress-dots" data-ref="journalProgressDots"></div>
               </div>
-              <div class="mw-landmarks-scroll-wrap">
+              <div class="mw-landmarks-scroll-wrap mw-scroll-fade-wrap">
                 <div class="mw-landmarks-list" data-ref="landmarksList"></div>
+                <div class="mw-scroll-fade-bottom" data-ref="landmarksFadeBottom" aria-hidden="true">
+                  <span class="mw-scroll-cue">下滑查看更多印记 ↓</span>
+                </div>
               </div>
 
               <div class="mw-survival-notes" data-ref="survivalNotes">
                 <button type="button" class="mw-notes-header-btn" data-ref="btnToggleNotes">
                   <span class="mw-notes-title">${ICONS.flame_lit}<span>荒野生存手记</span></span>
-                  <span class="mw-notes-toggle-label" data-ref="notesToggleLabel">展开 +2</span>
+                  <span class="mw-notes-toggle-label" data-ref="notesToggleLabel">展开 +3</span>
                 </button>
                 <ul class="mw-notes-list" data-ref="notesList"></ul>
               </div>
@@ -924,7 +1051,8 @@ export class UIManager {
       <!-- 6. PAUSE & SETTINGS MODAL -->
       <section class="mw-modal-overlay ui-interactive" data-ref="pausedModal" style="display:none">
         <div class="mw-journal-modal mw-paused-modal">
-          <header class="mw-modal-header">
+          <div class="mw-leather-stitch-frame" aria-hidden="true"></div>
+          <header class="mw-modal-header mw-leather-header">
             <div class="mw-modal-title-group">
               <span class="mw-modal-kicker">PAUSED · EXPEDITION SETTINGS</span>
               <h2>远征暂歇与荒野设置</h2>
@@ -942,13 +1070,7 @@ export class UIManager {
                   <span>山谷天候</span><span class="mw-group-en">WEATHER</span>
                 </div>
                 <div class="mw-segmented mw-weather-grid" data-ref="pauseWeatherBtns">
-                  ${WEATHER_OPTIONS.map(
-                    (w) => `
-                    <button type="button" class="mw-seg-btn" data-weather="${w}">
-                      <span class="mw-seg-ico">${iconForWeather(w)}</span>
-                      <span>${WEATHER_LABELS[w]}</span>
-                    </button>`
-                  ).join('')}
+                  ${weatherButtonsHtml}
                 </div>
               </div>
 
@@ -1033,6 +1155,9 @@ export class UIManager {
                   <button type="button" class="mw-toggle-row" data-toggle="showFps" data-ref="tog_showFps">
                     <span>显示 FPS</span><span class="mw-switch"></span>
                   </button>
+                  <button type="button" class="mw-toggle-row" data-toggle="dynamicWeather" data-ref="tog_dynamicWeather">
+                    <span>动态天气</span><span class="mw-switch"></span>
+                  </button>
                   <button type="button" class="mw-toggle-row" data-toggle="immersiveHud" data-ref="tog_immersiveHud">
                     <span>极简沉浸 [H]</span><span class="mw-switch"></span>
                   </button>
@@ -1100,6 +1225,14 @@ export class UIManager {
             <span class="mw-photo-ctrl-label">曝光 <strong data-ref="photoExpVal">0.0 EV</strong></span>
             <input type="range" class="mw-range" data-ref="photoExp" min="-1.5" max="1.5" step="0.1" />
           </label>
+
+          <div class="mw-photo-sep"></div>
+
+          <div class="mw-photo-grades" data-ref="photoGradeBtns">
+            ${PHOTO_COLOR_GRADES.map(
+              (g) => `<button type="button" class="mw-photo-grade-btn" data-grade="${g.grade}">${g.label}</button>`
+            ).join('')}
+          </div>
 
           <div class="mw-photo-sep"></div>
 
@@ -1189,20 +1322,21 @@ export class UIManager {
 
   private renderSurvivalNotes(): void {
     if (!this.els.notesList || !this.els.notesToggleLabel) return;
+    // Keep collapsed default ultra-compact (1 crisp line) so all 5 landmark cards fit unclipped at 1440x699!
     const notes = this.survivalNotesExpanded
       ? [
           '山雨与深夜会带走体温，靠近点燃的营火可烘干湿衣并迅速回暖。',
-          '砍伐云杉可获原木与枯枝，用以搭建营火、避风木棚与石垒路标。',
-          '水壶储水有限，可在镜水冰湖与山溪按 [E] 补水，或在营火旁煮沸净水。',
-          '缝制鹿皮披肩与防雨斗篷能大幅抵御风寒；登顶霜顶主峰点燃烽火可照亮整座山谷。',
+          '砍伐云杉可获原木与枯枝，用以搭建营火、避风木棚与石垒路标（按 [R] 旋转）。',
+          '水壶灌入生湖水须在营火旁煮沸饮用；缝制鹿皮披肩与防雨斗篷可持久御寒。',
+          '登顶霜顶主峰与古烽火台交互点燃圣火，破云天光将照亮整座雾岭山谷。',
         ]
       : [
-          '寒雨与星夜易失温，靠近营火可烘干湿衣；缝制鹿皮披肩与防雨斗篷能持久御寒。',
-          '镜水冰湖与山溪可补满水壶，西谷苔痕石环盛产草药菌菇，霜顶主峰静候点燃烽火。',
+          '寒雨星夜易失温，营火可烘衣；制御寒衣物、煮沸湖水并登顶点燃霜顶烽火。',
         ];
     this.els.notesList.innerHTML = notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('');
-    this.setText(this.els.notesToggleLabel, this.survivalNotesExpanded ? '收起' : '展开 +2');
+    this.setText(this.els.notesToggleLabel, this.survivalNotesExpanded ? '收起' : '展开 +3');
     this.toggleClass(this.els.survivalNotes, 'expanded', this.survivalNotesExpanded);
+    this.updateScrollFade(this.els.landmarksList, this.els.landmarksFadeBottom);
   }
 
   private listen<K extends keyof HTMLElementEventMap>(
@@ -1215,11 +1349,27 @@ export class UIManager {
     this.listeners.push(() => target.removeEventListener(type, handler));
   }
 
+  private triggerContinueSave(): void {
+    const extWin = window as unknown as {
+      __MISTWILD__?: { continueSave?: () => void; loadSave?: () => void };
+    };
+    if (typeof this.callbacks.onContinueSave === 'function') {
+      this.callbacks.onContinueSave();
+    } else if (typeof extWin.__MISTWILD__?.continueSave === 'function') {
+      extWin.__MISTWILD__.continueSave();
+    } else if (typeof extWin.__MISTWILD__?.loadSave === 'function') {
+      extWin.__MISTWILD__.loadSave();
+    } else {
+      this.callbacks.onStartGame();
+    }
+  }
+
   private triggerReturnToTitle(): void {
     this.internalHasInteracted = false;
     this.activeDiscoveryId = null;
     this.notifFirstSeen.clear();
     this.lastObservedSummitLit = false;
+    this.lastSaveSig = '';
     if (this.summitVictoryHideTimer !== null) {
       window.clearTimeout(this.summitVictoryHideTimer);
       this.summitVictoryHideTimer = null;
@@ -1244,7 +1394,7 @@ export class UIManager {
       }
     });
 
-    // Track first real player interaction in gameplay so pointer-lock hint auto-hides cleanly
+    // Track first real player interaction in gameplay so pointer-lock hint & frame-1 pickup grace clear immediately
     this.listen(window, 'mousedown', (e) => {
       if (this.currentScreen !== 'playing') return;
       const target = e.target as HTMLElement | null;
@@ -1278,6 +1428,7 @@ export class UIManager {
           ke.code === 'Space' ||
           ke.code === 'KeyE' ||
           ke.code === 'KeyF' ||
+          ke.code === 'KeyR' ||
           ke.code.startsWith('Arrow')
         ) {
           this.internalHasInteracted = true;
@@ -1301,6 +1452,7 @@ export class UIManager {
 
     // Title Screen
     bindClick(this.els.btnStartGame, () => this.callbacks.onStartGame());
+    bindClick(this.els.btnContinueSave, () => this.triggerContinueSave());
     this.listen(this.els.titleMoodsGrid, 'click', (ev) => {
       const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('.mw-mood-chip');
       if (!btn) return;
@@ -1335,7 +1487,7 @@ export class UIManager {
       if (slot) this.callbacks.onEquipTool(slot);
     });
 
-    // Crafting Modal
+    // Crafting Modal + Scroll Fade Tracking
     bindClick(this.els.btnCloseCrafting, () => this.callbacks.onCloseCrafting());
     this.listen(this.els.craftCategoryTabs, 'click', (ev) => {
       const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('.mw-cat-tab');
@@ -1347,6 +1499,12 @@ export class UIManager {
         this.lastCraftSig = '';
         if (this.lastSnapshot) this.updateCrafting(this.lastSnapshot, true);
       }
+    });
+    this.listen(this.els.backpackList, 'scroll', () => {
+      this.updateScrollFade(this.els.backpackList, this.els.backpackFadeBottom);
+    });
+    this.listen(this.els.recipesList, 'scroll', () => {
+      this.updateScrollFade(this.els.recipesList, this.els.recipesFadeBottom);
     });
     this.listen(this.els.backpackList, 'click', (ev) => {
       const consumeBtn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-consume-item]');
@@ -1371,11 +1529,14 @@ export class UIManager {
       if (recipeId) this.callbacks.onCraftRecipe(recipeId);
     });
 
-    // Field Map Modal
+    // Field Map Modal + Scroll Fade Tracking
     bindClick(this.els.btnCloseMap, () => this.callbacks.onToggleMap());
     bindClick(this.els.btnToggleNotes, () => {
       this.survivalNotesExpanded = !this.survivalNotesExpanded;
       this.renderSurvivalNotes();
+    });
+    this.listen(this.els.landmarksList, 'scroll', () => {
+      this.updateScrollFade(this.els.landmarksList, this.els.landmarksFadeBottom);
     });
 
     // Pause & Settings Modal
@@ -1420,6 +1581,7 @@ export class UIManager {
       'waterReflections',
       'cameraBob',
       'showFps',
+      'dynamicWeather',
     ] as const) {
       bindClick(this.els[`tog_${key}`], () => {
         if (!this.lastSnapshot) return;
@@ -1464,6 +1626,18 @@ export class UIManager {
     this.bindRange(this.els.photoExp, (v) =>
       this.callbacks.onUpdatePhotoMode({ exposureBias: Math.round(v * 10) / 10 })
     );
+
+    this.listen(this.els.photoGradeBtns, 'click', (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-grade]');
+      if (!btn) return;
+      btn.blur();
+      const grade = parseInt(btn.dataset.grade || '0', 10);
+      this.callbacks.onSetColorGrade?.(grade);
+      if (this.lastSnapshot) {
+        (this.lastSnapshot as ExtendedSnapshot).colorGrade = grade;
+        this.updatePhotoMode(this.lastSnapshot);
+      }
+    });
 
     bindClick(this.els.btnPhotoResetTime, () => this.callbacks.onUpdatePhotoMode({ timeOverride: null }));
     bindClick(this.els.btnPhotoLetterbox, () => {
@@ -1515,7 +1689,6 @@ export class UIManager {
 
     this.toggleClass(this.els.vignetteUnderwater, 'active', playing && v.isUnderwater);
 
-    // Also trigger damage flash on hit pulse
     const pulse = snapshot.lastActionPulse;
     if (playing && pulse && pulse.type === 'hit' && pulse.t !== this.lastHitPulseTime) {
       this.lastHitPulseTime = pulse.t;
@@ -1531,10 +1704,11 @@ export class UIManager {
     this.els.loadingFill.style.width = `${pct}%`;
   }
 
-  private updateTitle(snapshot: GameSnapshot): void {
+  private updateTitle(snapshot: ExtendedSnapshot): void {
     const atmo = snapshot.atmosphere;
     const isNight = Boolean(atmo.isNight);
-    const cond = `${formatDay(atmo.dayCount)} · ${formatTimeOfDay(atmo.timeOfDay)} · ${WEATHER_LABELS[atmo.weather]} · ${formatTemperature(snapshot.vitals.ambientTempC)}`;
+    const weatherLabel = getWeatherLabel(atmo.weather);
+    const cond = `${formatDay(atmo.dayCount)} · ${formatTimeOfDay(atmo.timeOfDay)} · ${weatherLabel} · ${formatTemperature(snapshot.vitals.ambientTempC)}`;
     this.setText(this.els.titleTelemConditions, cond);
     this.setText(this.els.titleTelemQuality, QUALITY_LABELS[snapshot.settings.quality].zh);
     const titleIconKey = `${atmo.weather}_${isNight ? 'night' : 'day'}`;
@@ -1542,6 +1716,19 @@ export class UIManager {
       this.els.titleTelemIcon.dataset.key = titleIconKey;
       this.els.titleTelemIcon.innerHTML = iconForWeather(atmo.weather, isNight);
       this.toggleClass(this.els.titleTelemIcon, 'is-night', isNight);
+    }
+
+    // Continue Save button (shown whenever hasSaveData is true or localStorage save exists)
+    const localSave = detectLocalSaveSummary();
+    const hasSave = Boolean(snapshot.hasSaveData || this.externalHasSaveData || localSave.hasSave);
+    const summary = snapshot.saveSummary || this.externalSaveSummary || localSave.summary || 'CONTINUE EXPEDITION';
+    const saveSig = `${hasSave}#${summary}`;
+    if (saveSig !== this.lastSaveSig) {
+      this.lastSaveSig = saveSig;
+      this.setDisplay(this.els.btnContinueSave, hasSave);
+      if (hasSave) {
+        this.setText(this.els.continueSaveSub, summary);
+      }
     }
 
     let activeMoodId = '';
@@ -1558,7 +1745,7 @@ export class UIManager {
     });
   }
 
-  private updateHud(snapshot: ExtendedSnapshot, nowMs: number): void {
+  private updateHud(snapshot: ExtendedSnapshot, nowMs: number, screenChanged: boolean): void {
     const { vitals, inventory, atmosphere, player, settings, metrics } = snapshot;
     const canteen = extractCanteenReadout(snapshot);
     const clothing = extractClothingReadout(snapshot);
@@ -1580,7 +1767,7 @@ export class UIManager {
 
     this.updateCompassWaypoint(snapshot);
 
-    // Time / day / weather / temp pill — FIXED: ALWAYS render crescent moon + stars at night (e.g. 21:48)!
+    // Time / day / weather / temp pill — renders crescent moon + stars at night & supports snow!
     const weatherKey = atmosphere.weather;
     const isNight = Boolean(atmosphere.isNight);
     const weatherIconKey = `${weatherKey}_${isNight ? 'night' : 'day'}`;
@@ -1591,7 +1778,7 @@ export class UIManager {
     }
     this.setText(this.els.hudClock, formatTimeOfDay(atmosphere.timeOfDay));
     this.setText(this.els.hudDay, formatDay(atmosphere.dayCount));
-    this.setText(this.els.hudWeather, WEATHER_LABELS[weatherKey]);
+    this.setText(this.els.hudWeather, getWeatherLabel(weatherKey));
     this.setText(this.els.hudTemp, formatTemperature(vitals.ambientTempC));
     this.toggleClass(this.els.hudTemp, 'cold', vitals.ambientTempC <= 3.5 || vitals.freezing);
     this.toggleClass(this.els.hudTemp, 'warm', vitals.isWarmingByFire);
@@ -1614,22 +1801,28 @@ export class UIManager {
       this.setDisplay(this.els.hudFps, false);
     }
 
-    // Top-right compact topographic minimap (throttled to ~15fps)
-    if (!this.immersiveHud && (this.lastMinimapDrawMs < 0 || nowMs - this.lastMinimapDrawMs >= 66)) {
+    // Top-right LIVE 110m player-centered local topographic HUD minimap (~16fps, instant snap on enter!)
+    if (!this.immersiveHud && (screenChanged || this.lastMinimapDrawMs < 0 || nowMs - this.lastMinimapDrawMs >= 60)) {
       this.lastMinimapDrawMs = nowMs;
       const mmCanvas = this.els.hudMinimapCanvas as HTMLCanvasElement;
-      this.minimap.render(mmCanvas, snapshot, {
+      this.minimap.renderMinimap(mmCanvas, snapshot, {
         structures: this.structuresProvider ? this.structuresProvider() : undefined,
+        playerPos: player.position,
+        playerYaw: player.yaw,
+        playerWarmingByFire: vitals.isWarmingByFire,
+        nearestFireDistance: snapshot.nearestFireDistance,
+        summitBeaconLit: Boolean(snapshot.summitBeaconLit || snapshot.summitFireLit),
+        snapCenter: screenChanged,
       });
     }
 
     // Center reticle, bow draw ring & contextual interaction prompt
-    this.updateReticleAndInteraction(snapshot);
+    this.updateReticleAndInteraction(snapshot, nowMs);
 
-    // Bottom-left survival vitals + canteen & clothing status chips
+    // Bottom-left survival vitals + canteen & truthful warmth clothing status chips
     this.updateVitals(snapshot, canteen, clothing);
 
-    // Bottom-right resources & quick-tool belt (including canteen water readout)
+    // Bottom-right resources & quick-tool belt (with zero-ambiguity canteen readout)
     this.updateQuickBelt(snapshot, canteen, nowMs);
 
     // Bottom-center placement banner & auto-hiding pointer-lock hint
@@ -1709,7 +1902,7 @@ export class UIManager {
     this.setText(wpEl, `${arrow} ${label} · ${dist}`);
   }
 
-  private updateReticleAndInteraction(snapshot: GameSnapshot): void {
+  private updateReticleAndInteraction(snapshot: ExtendedSnapshot, nowMs: number): void {
     const { interaction, inventory } = snapshot;
     const hasTarget = interaction !== null;
     this.toggleClass(this.els.reticle, 'has-target', hasTarget);
@@ -1726,7 +1919,9 @@ export class UIManager {
       const circ = 2 * Math.PI * 26;
       const draw = clamp(inventory.bowDrawAmount, 0, 1);
       const offset = circ * (1 - draw);
-      this.els.bowDrawArc.style.strokeDashoffset = offset.toFixed(1);
+      if (this.els.bowDrawArc?.style) {
+        this.els.bowDrawArc.style.strokeDashoffset = offset.toFixed(1);
+      }
       this.toggleClass(this.els.bowDrawArc, 'charged', draw >= 0.95);
       const arrows = inventory.items.arrow || 0;
       this.setText(this.els.bowReadout, `蓄力 ${Math.round(draw * 100)}% · 箭 ×${arrows}`);
@@ -1734,6 +1929,20 @@ export class UIManager {
 
     const promptEl = this.els.interactionPrompt;
     if (!interaction) {
+      this.setDisplay(promptEl, false);
+      return;
+    }
+
+    // Suppress passive ground-stone/branch pickup prompt on spawn frame 1 so opening vistas stay pristine!
+    const justSpawned =
+      nowMs - this.playingEnteredAtMs < SPAWN_INTERACTION_GRACE_MS &&
+      !this.internalHasInteracted &&
+      !snapshot.hasInteracted;
+    if (
+      justSpawned &&
+      interaction.type === 'resource' &&
+      (interaction.label.includes('溪石') || interaction.label.includes('枯枝'))
+    ) {
       this.setDisplay(promptEl, false);
       return;
     }
@@ -1792,13 +2001,11 @@ export class UIManager {
     this.setVitalBar('Thirst', thPct, Math.round(v.thirst), thPct < 22);
     this.setVitalBar('Hunger', huPct, Math.round(v.hunger), huPct < 22);
 
-    // Warmth row visual states (warm amber glow by fire vs frosty cyan when freezing)
     this.toggleClass(this.els.rowWarmth, 'warming', v.isWarmingByFire);
     this.toggleClass(this.els.rowWarmth, 'freezing', v.freezing || wmPct < 28);
     this.toggleClass(this.els.vitalsPanel, 'by-fire', v.isWarmingByFire);
     this.toggleClass(this.els.vitalsPanel, 'freezing', v.freezing || wmPct < 22);
 
-    // Alert state for minimalist immersive HUD (always shows clearly when vitals are strained!)
     const vitalAlert =
       hpPct < 42 ||
       wmPct < 36 ||
@@ -1809,14 +2016,12 @@ export class UIManager {
       v.freezing;
     this.toggleClass(this.els.vitalsPanel, 'alert', vitalAlert);
 
-    // Underwater breath bar
     const showBreath = v.isUnderwater || v.breath < 98.5;
     this.setDisplay(this.els.breathPanel, showBreath);
     if (showBreath) {
       this.setVitalBar('Breath', brPct, Math.round(v.breath), brPct < 28);
     }
 
-    // Active condition, canteen & crafted warmth gear chips
     const chips = getVitalStatusChips(v, { clothing, canteen });
     const sig = chips.map((c) => `${c.id}:${c.label}:${c.tone}`).join('|');
     if (this.els.vitalsChips.dataset.sig !== sig) {
@@ -1845,7 +2050,6 @@ export class UIManager {
   ): void {
     const { inventory } = snapshot;
 
-    // Key resource badges with subtle increment flash
     for (const r of QUICK_RESOURCES) {
       const count = inventory.items[r.id] || 0;
       const prev = this.lastResourceCounts[r.id];
@@ -1867,7 +2071,7 @@ export class UIManager {
       }
     }
 
-    // Quick-tool belt slots (with clear canteen water charge readout!)
+    // Quick-tool belt slots (clear, non-clipped canteen water readout!)
     for (const slot of TOOL_ORDER) {
       const btn = this.els[`tool_${slot}`];
       const sub = this.els[`toolsub_${slot}`];
@@ -1878,6 +2082,9 @@ export class UIManager {
       if (btn) {
         this.toggleClass(btn, 'active', active);
         this.toggleClass(btn, 'locked', !owned);
+        if (slot === 'canteen') {
+          btn.title = canteen.label;
+        }
       }
 
       if (sub) {
@@ -1888,6 +2095,7 @@ export class UIManager {
         } else if (slot === 'canteen') {
           label = canteen.shortLabel;
           this.toggleClass(sub, 'canteen-empty', canteen.owned && canteen.isEmpty);
+          this.toggleClass(sub, 'canteen-raw', canteen.hasRawWater);
         } else if (slot === 'axe' || slot === 'torch') {
           label = owned ? '' : '未制作';
         } else {
@@ -1940,11 +2148,14 @@ export class UIManager {
         const combined = `${msg.text || ''} ${msg.subtext || ''}`;
         if (
           (msg.kind === 'discovery' || msg.kind === 'success') &&
-          (combined.includes('烽火') || (combined.includes('霜顶主峰') && (combined.includes('点燃') || combined.includes('点亮'))))
+          (combined.includes('烽火') ||
+            (combined.includes('霜顶主峰') && (combined.includes('点燃') || combined.includes('点亮'))))
         ) {
           this.triggerSummitVictory(
-            msg.text && msg.text.length >= 4 ? msg.text : '霜顶烽火 · 已点亮',
-            msg.subtext || '烽烟穿透群峰风雪，整座雾岭山谷与镜水冰湖皆望见你的光芒。'
+            msg.text && msg.text.length >= 4 ? msg.text : '霜顶烽火已点燃',
+            msg.subtext && msg.subtext.length >= 6
+              ? msg.subtext
+              : '破云天光倾泻雾岭山谷，镜水冰湖映出你的荣光。'
           );
         }
       }
@@ -1965,7 +2176,6 @@ export class UIManager {
       if (!activeIds.has(id)) this.notifFirstSeen.delete(id);
     }
 
-    // Discovery banner (suppressed while summit victory banner is shining so they never stack)
     const discEl = this.els.discoveryBanner;
     const summitShowing = this.els.summitVictoryBanner && this.els.summitVictoryBanner.style.display !== 'none';
     if (activeDiscovery && !summitShowing) {
@@ -1985,7 +2195,6 @@ export class UIManager {
       this.setDisplay(discEl, false);
     }
 
-    // Expedition toasts (keep last 3)
     const stackEl = this.els.toastsStack;
     const visibleToasts = activeToasts.slice(-3);
     if (visibleToasts.length === 0) {
@@ -2017,7 +2226,7 @@ export class UIManager {
   }
 
   // =========================================================================
-  // CRAFTING & BACKPACK MODAL (WITH CANTEEN WATER, CLOTHING & FULL DESCRIPTIONS)
+  // CRAFTING & BACKPACK MODAL (EXPEDITION LEATHER & AGED PARCHMENT CRAFT)
   // =========================================================================
 
   private updateCrafting(snapshot: ExtendedSnapshot, force: boolean): void {
@@ -2025,19 +2234,20 @@ export class UIManager {
     const fireReady = nearestFireLit && nearestFireDistance < 6.5;
     const canteen = extractCanteenReadout(snapshot);
     const clothing = extractClothingReadout(snapshot);
+    const itemsRecord = inventory.items as Record<string, number>;
 
-    // Campfire proximity indicator
+    // Campfire proximity medallion
     const firePill = this.els.craftFireStatus;
     firePill.className = `mw-fire-status-pill ${fireReady ? 'ready' : nearestFireDistance < 8 ? 'unlit' : 'none'}`;
     if (fireReady) {
-      firePill.innerHTML = `${ICONS.fire_nearby}<span>营火就绪 · ${formatDistance(nearestFireDistance)} · 可烹饪与净水</span>`;
+      firePill.innerHTML = `${ICONS.fire_nearby}<span>营火正旺 · ${formatDistance(nearestFireDistance)} · 可煮沸净水与炙烤</span>`;
     } else if (nearestFireDistance < 8) {
       firePill.innerHTML = `${ICONS.fire_nearby}<span>附近有未点燃营火 · ${formatDistance(nearestFireDistance)}</span>`;
     } else {
-      firePill.innerHTML = `${ICONS.fire_nearby}<span>未靠近营火 · 烹饪需点燃篝火</span>`;
+      firePill.innerHTML = `${ICONS.fire_nearby}<span>未靠近营火 · 烹饪与煮沸需点燃篝火</span>`;
     }
 
-    // Compact vitals strip inside backpack
+    // Compact engraved vitals strip inside satchel
     const hp = Math.round(vitals.health);
     const wm = Math.round(vitals.warmth);
     const hu = Math.round(vitals.hunger);
@@ -2053,58 +2263,102 @@ export class UIManager {
       this.els.backpackVitals.innerHTML = vitalsHtml;
     }
 
-    // Canteen water & crafted warmth clothing status readout strip
-    const canteenPipsHtml =
-      canteen.owned && canteen.charges !== null
-        ? `<span class="mw-canteen-pips">${Array.from({ length: canteen.maxCharges }, (_, i) => `<i class="${i < (canteen.charges ?? 0) ? 'filled' : ''}"></i>`).join('')}</span>`
-        : '';
-    const clothingTagsHtml =
-      clothing.items.length > 0
-        ? `<div class="mw-gear-tags">${clothing.items
-            .map(
-              (g) =>
-                `<span class="mw-gear-chip ${g.rainProof ? 'rain' : 'warm'}">${escapeHtml(g.name)} <b>+${g.warmthBonus}°</b></span>`
-            )
-            .join('')}</div>`
-        : `<span class="mw-gear-empty-hint">单层秋装 · 缝制衣物可抵御风寒</span>`;
+    // 1) Canteen Pouch (crystal-clear boiled water vs unmade canteen vs raw lake water!)
+    const totalCanteenFilled = (canteen.charges ?? 0) + canteen.rawCharges;
+    const canteenPipsHtml = canteen.owned
+      ? `<span class="mw-canteen-pips">${Array.from({ length: canteen.maxCharges }, (_, i) => {
+          const isRaw = i >= (canteen.charges ?? 0) && i < totalCanteenFilled;
+          const isSafe = i < (canteen.charges ?? 0);
+          return `<i class="${isSafe ? 'filled' : isRaw ? 'raw' : ''}"></i>`;
+        }).join('')}</span>`
+      : '';
+
+    let canteenDetailHtml = '';
+    if (!canteen.owned) {
+      canteenDetailHtml = `
+        <div class="mw-canteen-lines">
+          <span class="mw-canteen-boiled">${escapeHtml(canteen.waterLabel)}</span>
+          <span class="mw-canteen-state">${escapeHtml(canteen.statusLabel)}</span>
+        </div>`;
+    } else if (canteen.hasRawWater) {
+      canteenDetailHtml = `
+        <div class="mw-canteen-lines">
+          <span class="mw-canteen-raw-label">${escapeHtml(canteen.label)}</span>
+        </div>`;
+    } else {
+      canteenDetailHtml = `<div class="mw-gear-tile-sub">${escapeHtml(canteen.label)}</div>`;
+    }
+
+    // 2) Dedicated 3-Slot Worn Clothing / Warmth Gear Rack (TRUTHFUL bonuses matching catalog.ts!)
+    const clothingSlotsHtml = `
+      <div class="mw-clothing-rack">
+        <div class="mw-clothing-rack-head">
+          <span class="mw-clothing-rack-title">御寒装束 · 穿戴槽</span>
+          <span class="mw-clothing-summary-badge">
+            ${
+              clothing.items.length > 0
+                ? `保暖 ${escapeHtml(clothing.totalWarmthLabel)}${clothing.rainProtection ? ' · 68%防雨' : ''}`
+                : '单层秋装 · 0/3'
+            }
+          </span>
+        </div>
+        <div class="mw-clothing-slots">
+          ${clothing.slots
+            .map((slot) => {
+              const ico = iconForClothingSlot(slot.id, slot.equipped);
+              return `
+                <div class="mw-cloth-slot ${slot.equipped ? 'worn' : 'empty'} ${slot.rainProof ? 'rain' : 'warm'}" title="${escapeHtml(slot.name)}：${escapeHtml(slot.statDesc)}">
+                  <div class="mw-cloth-slot-ico">${ico}</div>
+                  <div class="mw-cloth-slot-info">
+                    <span class="mw-cloth-slot-name">${escapeHtml(slot.name)}</span>
+                    <span class="mw-cloth-slot-bonus">${escapeHtml(slot.bonusText)}</span>
+                  </div>
+                  <span class="mw-cloth-slot-state">${slot.equipped ? '已穿戴' : '未制'}</span>
+                </div>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
 
     const gearHtml = `
-      <div class="mw-gear-tile canteen ${canteen.owned ? 'owned' : 'unowned'} ${canteen.owned && canteen.isEmpty ? 'empty' : ''}">
+      <div class="mw-gear-tile canteen ${canteen.owned ? 'owned' : 'unowned'} ${canteen.owned && canteen.isEmpty ? 'empty' : ''} ${canteen.hasRawWater ? 'has-raw' : ''}">
         <div class="mw-gear-tile-ico">${ICONS.canteen}</div>
         <div class="mw-gear-tile-body">
           <div class="mw-gear-tile-head">
             <span class="mw-gear-tile-title">饮水补给</span>
             ${canteenPipsHtml}
           </div>
-          <div class="mw-gear-tile-sub">${escapeHtml(canteen.label)}</div>
+          ${canteenDetailHtml}
         </div>
       </div>
-      <div class="mw-gear-tile clothing ${clothing.items.length > 0 ? 'equipped' : 'basic'}">
-        <div class="mw-gear-tile-ico">${clothing.rainProtection ? ICONS.alpine_poncho : ICONS.deer_cloak}</div>
-        <div class="mw-gear-tile-body">
-          <div class="mw-gear-tile-head">
-            <span class="mw-gear-tile-title">御寒装束</span>
-            ${clothing.totalWarmthBonus > 0 ? `<span class="mw-gear-bonus">+${clothing.totalWarmthBonus}°</span>` : ''}
-          </div>
-          ${clothingTagsHtml}
-        </div>
-      </div>
+      ${clothingSlotsHtml}
     `;
-    const gearSig = `${canteen.label}#${canteen.charges}#${clothing.items.map((g) => g.id).join(',')}#${clothing.totalWarmthBonus}`;
+
+    const gearSig = `${canteen.label}#${canteen.charges}#${canteen.rawCharges}#${clothing.slots.map((s) => `${s.id}:${s.equipped}`).join(',')}#${clothing.totalWarmthLabel}`;
     if (this.lastCanteenSig + '|' + this.lastClothingSig !== gearSig) {
-      this.lastCanteenSig = canteen.label + String(canteen.charges);
-      this.lastClothingSig = clothing.items.map((g) => g.id).join(',') + String(clothing.totalWarmthBonus);
+      this.lastCanteenSig = canteen.label + String(canteen.charges) + ':' + String(canteen.rawCharges);
+      this.lastClothingSig = clothing.slots.map((s) => `${s.id}:${s.equipped}`).join(',') + clothing.totalWarmthLabel;
       this.els.backpackGear.innerHTML = gearHtml;
     }
 
-    // Compute craftable status for each recipe
+    // Compute craftable status for each recipe (blocking re-crafting already-worn clothing!)
+    const isClothingRecipe = (r: RecipeDefinition): boolean =>
+      Boolean(r.outputItem && isClothingItem(r.outputItem, itemDefs[r.outputItem] as GameSnapshot['itemDefs'][ItemId]));
+
+    const isRecipeAlreadyWornClothing = (r: RecipeDefinition): boolean =>
+      isClothingRecipe(r) && Boolean(r.outputItem && (itemsRecord[r.outputItem] || 0) > 0);
+
     const isRecipeCraftable = (r: RecipeDefinition): { ok: boolean; reason: string } => {
+      if (isRecipeAlreadyWornClothing(r)) {
+        return { ok: false, reason: '已穿戴' };
+      }
       if (r.requiresNearbyFire && !fireReady) {
         return { ok: false, reason: '需靠近点燃营火' };
       }
       for (const [matId, need] of Object.entries(r.costs) as Array<[ItemId, number | undefined]>) {
         if (!need) continue;
-        const have = inventory.items[matId] || 0;
+        const have = itemsRecord[matId] || 0;
         if (have < need) {
           return { ok: false, reason: '材料不足' };
         }
@@ -2115,7 +2369,6 @@ export class UIManager {
     const craftableCount = recipes.filter((r) => isRecipeCraftable(r).ok).length;
     this.setText(this.els.craftableSummary, `当前可制作 ${craftableCount} 项`);
 
-    // Dynamic union of ALL item IDs (supports new clothing/survival items added by SurvivalSystem!)
     const itemIdsSet = new Set<string>([
       ...DEFAULT_ITEM_IDS,
       ...Object.keys(DEFAULT_ITEM_NAMES),
@@ -2124,22 +2377,24 @@ export class UIManager {
     ]);
     const allItemIds = Array.from(itemIdsSet) as ItemId[];
 
-    // Dirty-check backpack & recipes together
-    const invSig = allItemIds.map((id) => `${id}:${(inventory.items as Record<string, number>)[id] || 0}`).join('|');
+    const invSig = allItemIds.map((id) => `${id}:${itemsRecord[id] || 0}`).join('|');
     const recipesSig = recipes
       .map((r) => `${r.id}:${r.name}:${r.description}:${Object.entries(r.costs).map(([k, v]) => `${k}${v}`).join('')}`)
       .join(',');
     const itemsDefsSig = Object.keys(itemDefs || {}).join(',');
-    const sig = `${invSig}#${inventory.equippedTool}#${fireReady}#${this.craftCategory}#${recipesSig}#${itemsDefsSig}#${canteen.charges}`;
-    if (!force && sig === this.lastCraftSig) return;
+    const sig = `${invSig}#${inventory.equippedTool}#${fireReady}#${this.craftCategory}#${recipesSig}#${itemsDefsSig}#${canteen.charges}#${canteen.rawCharges}`;
+    if (!force && sig === this.lastCraftSig) {
+      this.updateScrollFade(this.els.backpackList, this.els.backpackFadeBottom);
+      this.updateScrollFade(this.els.recipesList, this.els.recipesFadeBottom);
+      return;
+    }
     this.lastCraftSig = sig;
 
     // Update category tab active state
     const tabs = this.els.craftCategoryTabs.querySelectorAll<HTMLButtonElement>('.mw-cat-tab');
     tabs.forEach((t) => this.toggleClass(t, 'active', t.dataset.cat === this.craftCategory));
 
-    // Render Left Column: Backpack Items (complete descriptions, zero '...' truncation!)
-    const itemsRecord = inventory.items as Record<string, number>;
+    // Render Left Column: Satchel Backpack Items
     const ownedItems = allItemIds.filter((id) => (itemsRecord[id] || 0) > 0);
     ownedItems.sort((a, b) => {
       const da = itemDefs[a];
@@ -2148,7 +2403,7 @@ export class UIManager {
         if (edible) return 0;
         if (isClothingItem(id, itemDefs[id])) return 1;
         if (equip) return 2;
-        if (id === 'wood' || id === 'stick' || id === 'stone' || id === 'flint') return 3;
+        if (id === 'wood' || id === 'stick' || id === 'stone' || id === 'flint' || (id as string) === 'deer_hide') return 3;
         return 4;
       };
       return rank(a, Boolean(da?.edible), da?.equippable) - rank(b, Boolean(db?.edible), db?.equippable);
@@ -2178,8 +2433,10 @@ export class UIManager {
 
           let actionBtn = `<span class="mw-item-passive-tag">材料</span>`;
           if (id === 'canteen' && edibleInfo) {
-            if (canteen.charges !== null && canteen.charges <= 0) {
-              actionBtn = `<span class="mw-item-passive-tag empty-canteen">空壶 · 湖畔补水</span>`;
+            if (canteen.charges !== null && canteen.charges <= 0 && !canteen.hasRawWater) {
+              actionBtn = `<span class="mw-item-passive-tag empty-canteen">水壶空 · 湖畔装满</span>`;
+            } else if (canteen.hasRawWater && (!canteen.charges || canteen.charges <= 0)) {
+              actionBtn = `<span class="mw-item-passive-tag raw-canteen">壶内生水 · 营火煮沸</span>`;
             } else {
               actionBtn = `
                 <button type="button" class="mw-item-action consume" data-consume-item="${id}">
@@ -2197,20 +2454,19 @@ export class UIManager {
                 ${isEquipped ? '已装备' : '装备'}
               </button>`;
           } else if (isClothing) {
-            actionBtn = `<span class="mw-item-worn-tag">${clothingMeta?.rainProof ? '防雨保暖' : '御寒穿戴'}</span>`;
+            actionBtn = `<span class="mw-item-worn-tag">✓ 穿戴中</span>`;
           } else if (id === 'arrow') {
             actionBtn = `<span class="mw-item-passive-tag">弓矢</span>`;
           } else if ((id as string) === 'deer_hide') {
-            actionBtn = `<span class="mw-item-passive-tag">制衣良材</span>`;
+            actionBtn = `<span class="mw-item-passive-tag hide-mat">制衣良材</span>`;
           }
 
-          // Show complete description (plus water charges / warmth bonus info when applicable!)
+          // Truthful readable descriptions — exact bonuses, zero '+14°' lies!
           let detailText = edibleInfo ? edibleInfo.effect : desc;
           if (id === 'canteen') {
             detailText = `${canteen.label}${desc ? ` · ${desc}` : ''}`;
           } else if (clothingMeta) {
-            const perks = `保暖 +${clothingMeta.warmthBonus}°${clothingMeta.rainProof ? ' · 防雨隔湿' : ''}`;
-            detailText = desc ? `${perks} — ${desc}` : perks;
+            detailText = `${clothingMeta.statDesc} — ${desc}`;
           }
 
           return `
@@ -2230,7 +2486,7 @@ export class UIManager {
         .join('');
     }
 
-    // Render Right Column: Crafting Recipes (complete descriptions, zero '...' truncation!)
+    // Render Right Column: Aged Field-Journal Parchment Crafting Recipes
     const filtered =
       this.craftCategory === 'all'
         ? recipes
@@ -2258,13 +2514,16 @@ export class UIManager {
             })
             .join('');
 
+          const clothingMeta = r.outputItem ? CLOTHING_ITEM_META[r.outputItem] : undefined;
+          const wornClothing = isRecipeAlreadyWornClothing(r);
+
           const outputTag = r.createsStructure
             ? '放置建筑'
+            : clothingMeta
+            ? clothingMeta.bonusText
             : r.outputCount && r.outputCount > 1
             ? `产出 ×${r.outputCount}`
-            : r.outputItem && isClothingItem(r.outputItem, itemDefs[r.outputItem])
-            ? '御寒装束'
-            : '制作装备';
+            : '手作装备';
 
           const fireBadge = r.requiresNearbyFire
             ? `<span class="mw-recipe-fire ${fireReady ? 'ready' : 'needed'}">${ICONS.fire_nearby}${fireReady ? '营火就绪' : '需点燃营火'}</span>`
@@ -2281,23 +2540,27 @@ export class UIManager {
             r.outputItem !== 'herb';
 
           const actionLabel =
-            r.category === 'cooking'
+            wornClothing
+              ? '已穿戴'
+              : r.category === 'cooking'
               ? '烹饪'
               : r.createsStructure
               ? '开始建造'
+              : clothingMeta
+              ? '缝制'
               : alreadyOwned && check.ok
               ? '再制'
               : '制作';
 
           return `
-            <article class="mw-recipe-card ${check.ok ? 'craftable' : 'locked'} ${alreadyOwned ? 'owned' : ''}">
+            <article class="mw-recipe-card ${check.ok ? 'craftable' : 'locked'} ${wornClothing ? 'worn-gear' : alreadyOwned ? 'owned' : ''}">
               <div class="mw-recipe-head">
                 <div class="mw-recipe-icon">${iconForRecipe(r.id)}</div>
                 <div class="mw-recipe-title-wrap">
                   <div class="mw-recipe-title-line">
                     <h4>${escapeHtml(r.name)}</h4>
-                    <span class="mw-recipe-cat">${catInfo.zh} · ${outputTag}</span>
-                    ${alreadyOwned ? `<span class="mw-recipe-owned">${ICONS.check}已备</span>` : ''}
+                    <span class="mw-recipe-cat ${clothingMeta ? 'cloth-bonus' : ''}">${escapeHtml(catInfo.zh)} · ${escapeHtml(outputTag)}</span>
+                    ${wornClothing ? `<span class="mw-recipe-owned">${ICONS.check}已穿戴</span>` : alreadyOwned ? `<span class="mw-recipe-owned">${ICONS.check}已备</span>` : ''}
                     ${fireBadge}
                   </div>
                   <p class="mw-recipe-desc">${escapeHtml(r.description)}</p>
@@ -2320,10 +2583,16 @@ export class UIManager {
         })
         .join('');
     }
+
+    // Update smooth bottom scroll fade affordances after DOM commit
+    requestAnimationFrame(() => {
+      this.updateScrollFade(this.els.backpackList, this.els.backpackFadeBottom);
+      this.updateScrollFade(this.els.recipesList, this.els.recipesFadeBottom);
+    });
   }
 
   // =========================================================================
-  // FIELD MAP & DISCOVERY JOURNAL MODAL (ALL 5 LANDMARKS CLEANLY ACCESSIBLE!)
+  // FIELD MAP & DISCOVERY JOURNAL MODAL (UNCLIPPED 5 LANDMARKS + ZERO DUPLICATES)
   // =========================================================================
 
   private updateMapModal(snapshot: ExtendedSnapshot, nowMs: number, screenChanged: boolean): void {
@@ -2331,7 +2600,6 @@ export class UIManager {
     const discovered = landmarks.filter((l) => l.discovered).length;
     this.setText(this.els.mapProgressBadge, `已勘察地标 ${discovered} / ${landmarks.length}`);
 
-    // Crisp 5-landmark expedition progress pips
     const dotsHtml = landmarks
       .map((l) => `<span class="mw-prog-dot ${l.discovered ? 'done' : ''}" title="${escapeHtml(l.name)}"></span>`)
       .join('');
@@ -2340,7 +2608,7 @@ export class UIManager {
       this.els.journalProgressDots.innerHTML = dotsHtml;
     }
 
-    // Render alpine parchment topographic map canvas cleanly (live pulsing glow throttled to ~15fps)
+    // Render full Swiss Alpine parchment Field Map canvas cleanly
     if (screenChanged || nowMs - this.lastFieldMapDrawMs >= 66) {
       this.lastFieldMapDrawMs = nowMs;
       const mapCanvas = this.els.fieldMapCanvas as HTMLCanvasElement;
@@ -2353,10 +2621,14 @@ export class UIManager {
       }
       this.minimap.render(mapCanvas, snapshot, {
         structures: this.structuresProvider ? this.structuresProvider() : undefined,
+        playerPos: snapshot.player.position,
+        playerYaw: snapshot.player.yaw,
+        playerWarmingByFire: snapshot.vitals.isWarmingByFire,
+        nearestFireDistance: snapshot.nearestFireDistance,
+        summitBeaconLit: Boolean(snapshot.summitBeaconLit || snapshot.summitFireLit),
       });
     }
 
-    // Telemetry footer below map
     const px = snapshot.player.position.x;
     const pz = snapshot.player.position.z;
     const elev = this.heightSampler ? this.heightSampler(px, pz) : estimateValleyHeight(px, pz);
@@ -2367,14 +2639,15 @@ export class UIManager {
       <span>坐标 <b>X ${Math.round(px)} · Z ${Math.round(pz)}</b></span>
       <span>海拔 <b>${estimateElevationLabel(elev)}</b></span>
       <span>朝向 <b>${compass.degreesLabel} ${compass.cardinalZh}</b></span>
-      <span>天候 <b>${formatDay(atmo.dayCount)} ${formatTimeOfDay(atmo.timeOfDay)} · ${WEATHER_LABELS[atmo.weather]} ${formatTemperature(snapshot.vitals.ambientTempC)}</b></span>
+      <span>天候 <b>${formatDay(atmo.dayCount)} ${formatTimeOfDay(atmo.timeOfDay)} · ${getWeatherLabel(atmo.weather)} ${formatTemperature(snapshot.vitals.ambientTempC)}</b></span>
     `;
     if (this.els.mapTelemetry.dataset.html !== telemHtml) {
       this.els.mapTelemetry.dataset.html = telemHtml;
       this.els.mapTelemetry.innerHTML = telemHtml;
     }
 
-    const structureCount = (this.structuresProvider ? this.structuresProvider().length : snapshot.craftedStructuresCount) || 0;
+    const structureCount =
+      (this.structuresProvider ? this.structuresProvider().length : snapshot.craftedStructuresCount) || 0;
     const statsHtml = `
       <div class="mw-stat-tile">
         <span class="mw-stat-label">存活天数</span>
@@ -2398,20 +2671,26 @@ export class UIManager {
       this.els.mapStatsRow.innerHTML = statsHtml;
     }
 
-    // Landmark Journal Cards (distances included in sig so they update smoothly)
-    const lmSig = landmarks
+    // Landmark Journal Cards (all 5 fit cleanly unclipped at 1440x699!)
+    const summitLit = Boolean(snapshot.summitBeaconLit || snapshot.summitFireLit);
+    const lmSig = `${summitLit ? '1' : '0'}#${landmarks
       .map((l) => {
         const d = Math.round(Math.hypot(l.position.x - px, l.position.z - pz));
         return `${l.id}:${l.discovered}:${d}`;
       })
-      .join('|');
+      .join('|')}`;
     if (screenChanged || lmSig !== this.lastMapJournalSig) {
       this.lastMapJournalSig = lmSig;
-      this.els.landmarksList.innerHTML = landmarks.map((lm) => this.renderLandmarkCard(lm, snapshot)).join('');
+      this.els.landmarksList.innerHTML = landmarks
+        .map((lm) => this.renderLandmarkCard(lm, snapshot, summitLit))
+        .join('');
+      requestAnimationFrame(() => {
+        this.updateScrollFade(this.els.landmarksList, this.els.landmarksFadeBottom);
+      });
     }
   }
 
-  private renderLandmarkCard(lm: LandmarkInfo, snapshot: GameSnapshot): string {
+  private renderLandmarkCard(lm: LandmarkInfo, snapshot: ExtendedSnapshot, summitLit: boolean): string {
     const dist = Math.hypot(
       lm.position.x - snapshot.player.position.x,
       lm.position.z - snapshot.player.position.z
@@ -2419,7 +2698,9 @@ export class UIManager {
     if (lm.discovered) {
       const summitExtra =
         lm.id === 'frostspire_summit'
-          ? `<div class="mw-lm-summit-tag">${ICONS.campfire}<span>峰顶烽火台已就绪 · 可在此点燃照亮整座山谷</span></div>`
+          ? `<div class="mw-lm-summit-tag ${summitLit ? 'lit' : ''}">${ICONS.campfire}<span>${
+              summitLit ? '霜顶烽火已点燃 · 光芒照亮整座山谷' : '峰顶烽火台已就绪 · 靠近按 [E] 点燃照亮山谷'
+            }</span></div>`
           : '';
       return `
         <article class="mw-landmark-card discovered">
@@ -2460,7 +2741,7 @@ export class UIManager {
   // PAUSE & SETTINGS MODAL
   // =========================================================================
 
-  private updatePaused(snapshot: GameSnapshot, screenChanged: boolean): void {
+  private updatePaused(snapshot: ExtendedSnapshot, screenChanged: boolean): void {
     const { atmosphere, settings } = snapshot;
 
     const wBtns = this.els.pauseWeatherBtns.querySelectorAll<HTMLButtonElement>('[data-weather]');
@@ -2483,8 +2764,10 @@ export class UIManager {
       'waterReflections',
       'cameraBob',
       'showFps',
+      'dynamicWeather',
     ] as const) {
-      this.toggleClass(this.els[`tog_${key}`], 'on', settings[key]);
+      const val = key === 'dynamicWeather' ? Boolean(settings.dynamicWeather ?? snapshot.dynamicWeatherEnabled ?? true) : Boolean(settings[key]);
+      this.toggleClass(this.els[`tog_${key}`], 'on', val);
     }
     this.toggleClass(this.els.tog_immersiveHud, 'on', this.immersiveHud);
 
@@ -2508,6 +2791,7 @@ export class UIManager {
 
     this.syncRange(this.els.sliderSens, settings.mouseSensitivity, screenChanged);
     this.setText(this.els.valSens, settings.mouseSensitivity.toFixed(2));
+    void WEATHER_LABELS;
   }
 
   // =========================================================================
@@ -2528,6 +2812,10 @@ export class UIManager {
     this.syncRange(this.els.photoExp, pm.exposureBias, false);
     const sign = pm.exposureBias > 0.05 ? '+' : '';
     this.setText(this.els.photoExpVal, `${sign}${pm.exposureBias.toFixed(1)} EV`);
+
+    const curGrade = snapshot.colorGrade ?? 0;
+    const gBtns = this.els.photoGradeBtns?.querySelectorAll<HTMLButtonElement>('[data-grade]');
+    gBtns?.forEach((b) => this.toggleClass(b, 'active', parseInt(b.dataset.grade || '0', 10) === curGrade));
 
     this.toggleClass(this.els.btnPhotoLetterbox, 'active', pm.letterbox);
     this.toggleClass(this.els.btnPhotoHideHud, 'active', pm.hideHud);
@@ -2562,8 +2850,18 @@ export class UIManager {
   }
 
   // =========================================================================
-  // LIGHTWEIGHT DOM DIFFING UTILITIES
+  // LIGHTWEIGHT DOM DIFFING & SCROLL FADE UTILITIES
   // =========================================================================
+
+  private updateScrollFade(listEl: HTMLElement | undefined, fadeEl: HTMLElement | undefined): void {
+    if (!listEl || !fadeEl) return;
+    const remaining = listEl.scrollHeight - listEl.clientHeight - listEl.scrollTop;
+    const canScrollDown = listEl.scrollHeight > listEl.clientHeight + 6 && remaining > 6;
+    this.toggleClass(fadeEl, 'visible', canScrollDown);
+    if (listEl === this.els.recipesList && this.els.recipesScrollHint) {
+      this.setDisplay(this.els.recipesScrollHint, canScrollDown);
+    }
+  }
 
   private setText(el: HTMLElement | undefined, text: string): void {
     if (el && el.textContent !== text) {

@@ -29,7 +29,7 @@ export interface ArrowProjectile {
   stuck?: boolean;
   stuckTimer?: number;
   prevPos?: Vec3;
-  stuckSurface?: 'tree' | 'ground' | 'structure' | 'water';
+  stuckSurface?: 'tree' | 'ground' | 'structure' | 'rock' | 'log' | 'water';
   stuckDir?: Vec3;
   retrievableId?: string;
 }
@@ -39,9 +39,10 @@ export interface RetrievableArrow {
   arrowId: string;
   pos: Vec3;
   stuckDir: Vec3;
-  surface: 'tree' | 'ground' | 'structure';
+  surface: 'tree' | 'ground' | 'structure' | 'rock' | 'log';
   age: number;
   retrieved: boolean;
+  onRetrieve?: () => void;
 }
 
 export interface DynamicPropBody {
@@ -118,8 +119,10 @@ const CROUCH_EYE_HEIGHT = 1.03;
 const SWIM_EYE_HEIGHT = 1.46;
 const STEP_HEIGHT = 0.45; // Real vertical step-up onto stumps, felled logs, boulders & stone rings!
 
-const MAX_WALKABLE_SLOPE = 0.84; // ~48 degrees (allows smooth Frostspire trail ascent)
-const CLIFF_SLIDE_SLOPE = 0.90; // ~51.5 degrees (slides off sheer cliffs)
+const MAX_WALKABLE_SLOPE = 0.88; // ~50.4 degrees (allows smooth Frostspire trail ascent)
+const CLIFF_SLIDE_SLOPE = 0.98; // ~56.2 degrees (prevents accidental sliding on alpine ridges & summit rim)
+const SUMMIT_CORE_PLATEAU_RADIUS = 5.2; // Stable flat summit plateau around (-64, -78) & (-62, -74)
+const SUMMIT_RIM_PROTECT_RADIUS = 8.4; // Gentle rim buffer around Frostspire Summit overlook
 const ARROW_GRAVITY = 9.81;
 const MAX_DYNAMIC_PROPS = 52;
 const MAX_ARROWS = 36;
@@ -160,12 +163,17 @@ export class PhysicsController {
   public dynamicProps: DynamicPropBody[] = [];
   public lastFallDamage = 0;
   public lastHurtFlashIntensity = 0;
+  public lastFallWasDeepWater = false;
   public inMountainCreek = false;
+  public onSummitPlateau = false;
 
   // Integration callbacks for audio, UI flash & survival arrow recovery
   public onFallDamage: ((damage: number) => void) | null = null;
   public onArrowHit:
     | ((surface: 'tree' | 'ground' | 'structure' | 'water', pos: Vec3, arrowId: string) => void)
+    | null = null;
+  public onArrowHitSound:
+    | ((kind: 'wood' | 'flesh' | 'water', pos: Vec3, arrowId: string) => void)
     | null = null;
   public onArrowRetrieved: ((arrow: RetrievableArrow) => void) | null = null;
 
@@ -176,8 +184,12 @@ export class PhysicsController {
   private stumpColliders: CircularCollider[] = [];
   private logCapsuleColliders: CapsuleCollider[] = [];
   private propColliders: CircularCollider[] = [];
+  private wildlifeColliders: CircularCollider[] = [];
   private shelterVolumes: ShelterVolume[] = [];
   private trackedStandingTrees = new Map<string, { x: number; z: number }>();
+  private summitCenters: Array<{ x: number; y: number; z: number }> = [
+    { x: -64, y: 34.0, z: -78 },
+  ];
 
   private verticalVel = 0;
   private currentEyeHeight = STAND_EYE_HEIGHT;
@@ -197,6 +209,8 @@ export class PhysicsController {
   private currentFov = 68;
   private lastDt = 1 / 60;
   private photoActive = false;
+  private wasPhotoActive = false;
+  private exitPhotoGraceTimer = 0;
   private currentSettings: GameSettings | null = null;
   private currentVitals: SurvivalVitals | null = null;
 
@@ -301,8 +315,130 @@ export class PhysicsController {
       });
     }
 
+    // Track Frostspire Summit center(s) so the summit plateau around (-64, -78) is always rock-steady
+    this.summitCenters = [{ x: -64, y: 34.0, z: -78 }];
+    if (extraLandmarkColliders && extraLandmarkColliders.length > 0) {
+      for (const lc of extraLandmarkColliders) {
+        if (Math.hypot(lc.x - (-64), lc.z - (-78)) < 12.0) {
+          this.summitCenters.push({ x: lc.x, y: this.safeHeight(lc.x, lc.z), z: lc.z });
+          break;
+        }
+      }
+    }
+
     this.syncStructureColliders(structures);
     this.setSpawn(WORLD_CONFIG.SPAWN_POS.x, WORLD_CONFIG.SPAWN_POS.z, WORLD_CONFIG.SPAWN_YAW);
+  }
+
+  /**
+   * Register or update a Frostspire Summit plateau anchor (always keeps (-64, -78) stable too!).
+   */
+  public setSummitCenter(x: number, z: number, y?: number): void {
+    const sy = typeof y === 'number' && Number.isFinite(y) ? y : this.safeHeight(x, z);
+    const existing = this.summitCenters.find((c) => Math.hypot(c.x - x, c.z - z) < 1.5);
+    if (existing) {
+      existing.x = x;
+      existing.y = sy;
+      existing.z = z;
+    } else {
+      this.summitCenters.push({ x, y: sy, z });
+    }
+  }
+
+  /**
+   * True when standing proudly on the flat Frostspire Summit plateau around (-64, -78) (radius ~4.8..5.2m).
+   */
+  public isOnSummitPlateau(x: number, z: number): boolean {
+    for (const c of this.summitCenters) {
+      if (Math.hypot(x - c.x, z - c.z) <= SUMMIT_CORE_PLATEAU_RADIUS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isOnSummitRim(x: number, z: number): boolean {
+    for (const c of this.summitCenters) {
+      if (Math.hypot(x - c.x, z - c.z) <= SUMMIT_RIM_PROTECT_RADIUS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public setSpawn(x: number, z: number, yaw: number): void {
+    this.setTeleportedSafe(x, z, yaw);
+    this.state.pitch = -0.05;
+  }
+
+  /**
+   * Cleanly teleport player to (x, z) and guarantee zero residual fall velocity, landing impact,
+   * swimming/wading state, or shelter state! Preserves yaw if omitted.
+   */
+  public setTeleportedSafe(x: number, z: number, yaw?: number): void {
+    let safeX = Number.isFinite(x) ? x : WORLD_CONFIG.SPAWN_POS.x;
+    let safeZ = Number.isFinite(z) ? z : WORLD_CONFIG.SPAWN_POS.z;
+    const bound = WORLD_CONFIG.HALF_SIZE - 5;
+    safeX = clamp(safeX, -bound, bound);
+    safeZ = clamp(safeZ, -bound, bound);
+
+    // Gently nudge out if teleported directly inside a tall non-walkable obstacle
+    for (let pass = 0; pass < 2; pass++) {
+      for (const list of [this.landmarkColliders, this.treeColliders, this.structureColliders]) {
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i];
+          if (c.walkable) continue;
+          const dx = safeX - c.x;
+          const dz = safeZ - c.z;
+          const minD = PLAYER_RADIUS + c.radius + 0.05;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < minD * minD) {
+            const d = Math.sqrt(dSq);
+            const nx = d > 1e-5 ? dx / d : 1;
+            const nz = d > 1e-5 ? dz / d : 0;
+            safeX = c.x + nx * minD;
+            safeZ = c.z + nz * minD;
+          }
+        }
+      }
+    }
+
+    const y = this.safeHeight(safeX, safeZ);
+    const nextYaw = typeof yaw === 'number' && Number.isFinite(yaw) ? yaw : this.state.yaw;
+
+    this.state.position = { x: safeX, y, z: safeZ };
+    this.state.velocity = { x: 0, y: 0, z: 0 };
+    this.state.yaw = nextYaw;
+    this.state.speed = 0;
+    this.state.grounded = true;
+    this.state.crouching = false;
+    this.state.sprinting = false;
+    this.state.swimming = false;
+    this.state.wading = false;
+    this.state.bobPhase = 0;
+    this.state.landingImpact = 0;
+    this.state.lean = 0;
+    this.state.inShelter = false;
+
+    this.verticalVel = 0;
+    this.wasSwimming = false;
+    this.onWalkableSurface = false;
+    this.inMountainCreek = false;
+    this.onSummitPlateau = this.isOnSummitPlateau(safeX, safeZ);
+    this.prevJumpDown = false;
+    this.prevYaw = nextYaw;
+    this.yawTurnVelocity = 0;
+    this.currentEyeHeight = STAND_EYE_HEIGHT;
+    this.playerHeight = STAND_HEIGHT;
+    this.bobAmplitude = 0;
+    this.landingDip = 0;
+    this.landingDipVel = 0;
+    this.landingPitchKick = 0;
+    this.lastFallDamage = 0;
+    this.lastHurtFlashIntensity = 0;
+    this.lastFallWasDeepWater = false;
+    this.exitPhotoGraceTimer = 0;
+    this.wasPhotoActive = this.photoActive;
   }
 
   public addLandmarkColliders(
@@ -328,40 +464,6 @@ export class PhysicsController {
         walkable,
       });
     }
-  }
-
-  public setSpawn(x: number, z: number, yaw: number): void {
-    const y = this.safeHeight(x, z);
-    this.state.position = { x, y, z };
-    this.state.velocity = { x: 0, y: 0, z: 0 };
-    this.state.yaw = yaw as number;
-    this.state.pitch = -0.05;
-    this.state.speed = 0;
-    this.state.grounded = true;
-    this.state.crouching = false;
-    this.state.sprinting = false;
-    this.state.swimming = false;
-    this.state.wading = false;
-    this.state.bobPhase = 0;
-    this.state.landingImpact = 0;
-    this.state.lean = 0;
-    this.state.inShelter = false;
-
-    this.verticalVel = 0;
-    this.wasSwimming = false;
-    this.onWalkableSurface = false;
-    this.inMountainCreek = false;
-    this.prevJumpDown = false;
-    this.prevYaw = yaw as number;
-    this.yawTurnVelocity = 0;
-    this.currentEyeHeight = STAND_EYE_HEIGHT;
-    this.playerHeight = STAND_HEIGHT;
-    this.bobAmplitude = 0;
-    this.landingDip = 0;
-    this.landingDipVel = 0;
-    this.landingPitchKick = 0;
-    this.lastFallDamage = 0;
-    this.lastHurtFlashIntensity = 0;
   }
 
   public updateLook(dx: number, dy: number, sensitivity: number): void {
@@ -395,23 +497,26 @@ export class PhysicsController {
 
   /**
    * Solid, walkable stump collider left behind after felling a tree!
-   * Allows walking up and stepping or jumping directly onto the tree stump.
+   * Automatically removes any standing trunk collider at (x, z) so the old trunk never lingers as an invisible wall,
+   * and lets the player step or jump directly onto the stump!
    */
   public addFelledTreeCollider(
     x: number,
     y: number,
     z: number,
-    radius = 0.36,
+    radius = 0.44,
     height = 0.44
   ): void {
+    this.removeTreeCollider(x, z);
     const groundY = Number.isFinite(y) ? y : this.safeHeight(x, z);
-    const r = clamp(radius, 0.28, 1.1);
+    const r = clamp(radius, 0.26, 1.15);
     const h = clamp(height, 0.26, 1.15);
     for (const c of this.stumpColliders) {
       if (Math.hypot(c.x - x, c.z - z) < 0.55) {
         c.y = groundY;
         c.radius = r;
         c.height = h;
+        c.walkable = true;
         return;
       }
     }
@@ -431,41 +536,62 @@ export class PhysicsController {
 
   /**
    * Solid, walkable capsule log collider along a fallen tree trunk or forest dead log!
-   * Supports either oriented box parameters `(x, y, z, radius, length, angleY)`
-   * or explicit start/end endpoints via `endPos`.
+   * Supports either oriented trunk parameters `(x, y, z, radius, length, angleY, endPos?)`
+   * or explicit start/end endpoints `(startPos: Vec3, endPos: Vec3, radius?: number)`.
    */
   public addLogCollider(
-    x: number,
-    y: number,
-    z: number,
-    radius = 0.26,
-    length = 3.0,
+    xOrStart: number | Vec3,
+    yOrEnd: number | Vec3,
+    zOrRadius?: number,
+    radius = 0.28,
+    length = 4.0,
     angleY = 0,
     endPos?: Vec3
   ): void {
-    const r = clamp(radius, 0.16, 0.85);
     let ax: number;
+    let ay: number;
     let az: number;
     let bx: number;
+    let by: number;
     let bz: number;
+    let r: number;
 
-    if (endPos) {
-      ax = x;
-      az = z;
-      bx = endPos.x;
-      bz = endPos.z;
+    if (typeof xOrStart === 'object' && typeof yOrEnd === 'object') {
+      ax = xOrStart.x;
+      ay = Number.isFinite(xOrStart.y) ? xOrStart.y : this.safeHeight(ax, xOrStart.z);
+      az = xOrStart.z;
+      bx = yOrEnd.x;
+      by = Number.isFinite(yOrEnd.y) ? yOrEnd.y : this.safeHeight(bx, yOrEnd.z);
+      bz = yOrEnd.z;
+      r = clamp(typeof zOrRadius === 'number' ? zOrRadius : 0.28, 0.16, 0.85);
     } else {
-      const halfL = clamp(length, 0.8, 14.0) * 0.5;
-      const dx = Math.cos(angleY) * halfL;
-      const dz = -Math.sin(angleY) * halfL;
-      ax = x - dx;
-      az = z - dz;
-      bx = x + dx;
-      bz = z + dz;
-    }
+      const x = xOrStart as number;
+      const y = yOrEnd as number;
+      const z = typeof zOrRadius === 'number' ? zOrRadius : 0;
+      r = clamp(radius, 0.16, 0.85);
 
-    const ay = Number.isFinite(y) ? y : this.safeHeight(ax, az);
-    const by = endPos && Number.isFinite(endPos.y) ? endPos.y : this.safeHeight(bx, bz);
+      if (endPos) {
+        ax = x;
+        az = z;
+        bx = endPos.x;
+        bz = endPos.z;
+      } else {
+        const halfL = clamp(length, 0.8, 15.0) * 0.5;
+        const dx = Math.cos(angleY) * halfL;
+        const dz = -Math.sin(angleY) * halfL;
+        ax = x - dx;
+        az = z - dz;
+        bx = x + dx;
+        bz = z + dz;
+      }
+
+      const halfExtent = r * 0.78;
+      ay = Number.isFinite(y) ? Math.max(this.safeHeight(ax, az) + halfExtent * 0.45, y) : this.safeHeight(ax, az) + halfExtent;
+      by =
+        endPos && Number.isFinite(endPos.y)
+          ? Math.max(this.safeHeight(bx, bz) + halfExtent * 0.45, endPos.y)
+          : this.safeHeight(bx, bz) + halfExtent;
+    }
 
     if (this.logCapsuleColliders.length >= 44) {
       this.logCapsuleColliders.shift();
@@ -481,6 +607,50 @@ export class PhysicsController {
       source: 'log',
       walkable: true,
     });
+  }
+
+  /**
+   * Clear stump, felled log, dynamic prop & arrow colliders (useful on full expedition reset).
+   */
+  public clearFelledColliders(): void {
+    this.stumpColliders.length = 0;
+    this.logCapsuleColliders.length = 0;
+    this.propColliders.length = 0;
+    this.dynamicProps.length = 0;
+    this.arrows.length = 0;
+    this.retrievableArrows.length = 0;
+    this.wildlifeColliders.length = 0;
+  }
+
+  /**
+   * Optional solid wildlife colliders (living & downed deer) so player cannot walk straight through deer bodies.
+   */
+  public setWildlifeColliders(
+    entities: Array<{
+      x: number;
+      y: number;
+      z: number;
+      species?: string;
+      state?: string;
+      harvested?: boolean;
+    }>
+  ): void {
+    this.wildlifeColliders.length = 0;
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      if (!e || e.harvested) continue;
+      if (e.species && e.species !== 'deer') continue;
+      const isDead = e.state === 'dead';
+      this.wildlifeColliders.push({
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        radius: isDead ? 0.62 : 0.54,
+        height: isDead ? 0.55 : 1.42,
+        source: 'prop',
+        walkable: false,
+      });
+    }
   }
 
   /**
@@ -597,11 +767,121 @@ export class PhysicsController {
     const pos = this.state.position;
     const vel = this.state.velocity;
 
+    // =========================================================================
+    // PHOTO MODE FREE-CAMERA FLIGHT — ZERO GRAVITY, ZERO CLIFF SLIDING!
+    // =========================================================================
+    if (photoActive) {
+      this.photoActive = true;
+      this.wasPhotoActive = true;
+      this.exitPhotoGraceTimer = 0;
+
+      this.state.swimming = false;
+      this.state.wading = false;
+      this.state.sprinting = false;
+      this.state.crouching = false;
+      this.state.grounded = false;
+      this.onWalkableSurface = false;
+      this.onSummitPlateau = false;
+      this.inMountainCreek = false;
+      this.state.inShelter = false;
+      this.verticalVel = 0;
+      this.state.landingImpact = 0;
+      this.state.lean = 0;
+      this.bobAmplitude = 0;
+      this.landingDip = 0;
+      this.landingDipVel = 0;
+      this.landingPitchKick = 0;
+
+      const yaw = this.state.yaw;
+      const fwdX = -Math.sin(yaw);
+      const fwdZ = -Math.cos(yaw);
+      const rightX = Math.cos(yaw);
+      const rightZ = Math.sin(yaw);
+
+      let moveForward = clamp(input.forward, -1, 1);
+      let moveRight = clamp(input.right, -1, 1);
+      let moveMag = Math.hypot(moveForward, moveRight);
+      if (moveMag > 1) {
+        moveForward /= moveMag;
+        moveRight /= moveMag;
+        moveMag = 1;
+      }
+      let dirX = fwdX * moveForward + rightX * moveRight;
+      let dirZ = fwdZ * moveForward + rightZ * moveRight;
+      const dirLen = Math.hypot(dirX, dirZ);
+      if (dirLen > 1e-4) {
+        dirX /= dirLen;
+        dirZ /= dirLen;
+      } else {
+        dirX = 0;
+        dirZ = 0;
+        moveMag = 0;
+      }
+
+      const flySpeed = input.sprint ? 11.0 : 5.4;
+      const targetVx = dirX * flySpeed * moveMag;
+      const targetVz = dirZ * flySpeed * moveMag;
+      vel.x = damp(vel.x, targetVx, 9.5, clampedDt);
+      vel.z = damp(vel.z, targetVz, 9.5, clampedDt);
+
+      // Smooth vertical flight: Space ascends, C / crouch descends — zero gravity fighting!
+      const vertInput = (input.jump ? 1 : 0) - (input.crouch ? 1 : 0);
+      const vertSpeed = input.sprint ? 10.0 : 4.8;
+      vel.y = damp(vel.y, vertInput * vertSpeed, 11.0, clampedDt);
+      this.verticalVel = 0;
+
+      let nextX = pos.x + vel.x * clampedDt;
+      let nextZ = pos.z + vel.z * clampedDt;
+      const boundLimit = WORLD_CONFIG.HALF_SIZE + 55;
+      nextX = clamp(nextX, -boundLimit, boundLimit);
+      nextZ = clamp(nextZ, -boundLimit, boundLimit);
+
+      const terrainY = this.safeHeight(nextX, nextZ);
+      let nextY = pos.y + vel.y * clampedDt;
+      nextY = clamp(nextY, terrainY + 0.42, 112.0);
+
+      pos.x = nextX;
+      pos.y = nextY;
+      pos.z = nextZ;
+      this.state.speed = Math.hypot(vel.x, vel.y, vel.z);
+      this.currentEyeHeight = STAND_EYE_HEIGHT;
+      this.playerHeight = STAND_HEIGHT;
+      this.prevJumpDown = input.jump;
+
+      // Continue arrow & prop updates quietly without camera interference
+      this.updateArrows(clampedDt);
+      this.updateDynamicProps(clampedDt);
+      return events;
+    }
+
+    // Graceful transition out of Photo Mode -> zero phantom fall damage near ground!
+    if (this.wasPhotoActive) {
+      this.wasPhotoActive = false;
+      this.verticalVel = 0;
+      vel.y = 0;
+      this.exitPhotoGraceTimer = 1.25;
+      const gY = this.safeHeight(pos.x, pos.z);
+      if (pos.y - gY <= 2.4) {
+        pos.y = gY;
+        this.state.grounded = true;
+      } else {
+        this.state.grounded = false;
+      }
+    }
+    if (this.exitPhotoGraceTimer > 0) {
+      this.exitPhotoGraceTimer = Math.max(0, this.exitPhotoGraceTimer - clampedDt);
+    }
+
     // Ground & water queries at current position
     const groundY = this.safeHeight(pos.x, pos.z);
     const waterLevel = this.sampleWaterLevel(pos.x, pos.z, groundY);
     const waterDepth = this.sampleWaterDepth(pos.x, pos.z, groundY, waterLevel);
     const hasWater = waterLevel > -50;
+
+    // Frostspire Summit plateau stability check around (-64, -78)
+    const onSummitPlateau = this.isOnSummitPlateau(pos.x, pos.z);
+    const onSummitRim = this.isOnSummitRim(pos.x, pos.z);
+    this.onSummitPlateau = onSummitPlateau;
 
     // Mountain creek current sampling
     const creekFlow = this.sampleCreekCurrent(pos.x, pos.z);
@@ -615,15 +895,15 @@ export class PhysicsController {
     this.playerHeight = damp(this.playerHeight, targetHeight, 12, clampedDt);
     this.currentEyeHeight = damp(this.currentEyeHeight, targetEye, 12, clampedDt);
 
-    // Determine wading and swimming states
+    // Determine wading and swimming states (strictly distinguish shallow <=0.85m vs deep lake plunge!)
     const wasSwimming = this.state.swimming;
-    if (hasWater && waterDepth > 1.18 && pos.y < waterLevel - 0.42) {
+    if (hasWater && waterDepth > 1.05 && pos.y < waterLevel - 0.45) {
       this.state.swimming = true;
       this.state.grounded = false;
-    } else if (hasWater && waterDepth > 1.38 && pos.y < waterLevel - 0.72) {
+    } else if (hasWater && waterDepth > 1.28 && pos.y < waterLevel - 0.72) {
       this.state.swimming = true;
       this.state.grounded = false;
-    } else if (this.state.swimming && (!hasWater || waterDepth < 0.95 || pos.y > waterLevel - 0.12)) {
+    } else if (this.state.swimming && (!hasWater || waterDepth < 0.92 || pos.y > waterLevel - 0.12)) {
       this.state.swimming = false;
     }
 
@@ -634,8 +914,13 @@ export class PhysicsController {
     }
     this.wasSwimming = this.state.swimming;
 
+    // Only grounded surface wading sets wading=true (NOT airborne falling into shallow water!)
     this.state.wading =
-      !this.state.swimming && hasWater && waterDepth > 0.22 && pos.y < waterLevel - 0.03;
+      this.state.grounded &&
+      !this.state.swimming &&
+      hasWater &&
+      waterDepth > 0.22 &&
+      pos.y < waterLevel - 0.03;
 
     // Desired horizontal movement direction from yaw + forward/right input
     const yaw = this.state.yaw;
@@ -799,7 +1084,13 @@ export class PhysicsController {
       const uphillX = nHorizLen > 1e-4 ? normal.x / nHorizLen : 0;
       const uphillZ = nHorizLen > 1e-4 ? normal.z / nHorizLen : 0;
 
-      if (slopeAngle > MAX_WALKABLE_SLOPE && this.state.grounded && !supportHere.onObject && nHorizLen > 1e-4) {
+      if (
+        !onSummitPlateau &&
+        slopeAngle > MAX_WALKABLE_SLOPE &&
+        this.state.grounded &&
+        !supportHere.onObject &&
+        nHorizLen > 1e-4
+      ) {
         const intoUphill = desiredVx * (-uphillX) + desiredVz * (-uphillZ);
         if (intoUphill > 0) {
           desiredVx += uphillX * intoUphill * 1.08;
@@ -835,7 +1126,13 @@ export class PhysicsController {
           }
         }
 
-        if (slopeAngle > CLIFF_SLIDE_SLOPE && !supportHere.onObject && nHorizLen > 1e-4) {
+        if (
+          !onSummitPlateau &&
+          !onSummitRim &&
+          slopeAngle > CLIFF_SLIDE_SLOPE &&
+          !supportHere.onObject &&
+          nHorizLen > 1e-4
+        ) {
           const slideForce = (slopeAngle - CLIFF_SLIDE_SLOPE) * 32.0;
           vel.x += uphillX * slideForce * clampedDt * 2.4;
           vel.z += uphillZ * slideForce * clampedDt * 2.4;
@@ -895,6 +1192,9 @@ export class PhysicsController {
       const nextTerrainY = this.safeHeight(nextX, nextZ);
       const nextWaterLevel = this.sampleWaterLevel(nextX, nextZ, nextTerrainY);
       const nextWaterDepth = this.sampleWaterDepth(nextX, nextZ, nextTerrainY, nextWaterLevel);
+      const nextOnSummitPlateau = this.isOnSummitPlateau(nextX, nextZ);
+      const nextOnSummitRim = this.isOnSummitRim(nextX, nextZ);
+      this.onSummitPlateau = nextOnSummitPlateau;
 
       // Sample real vertical support surface (terrain + stumps + felled logs + boulders + settled logs + shelter mat!)
       const supportNext = this.sampleSupportHeight(
@@ -902,7 +1202,8 @@ export class PhysicsController {
         nextZ,
         pos.y,
         nextTerrainY,
-        this.state.grounded
+        this.state.grounded,
+        nextOnSummitPlateau
       );
       const nextGroundY = supportNext.supportY;
       const wasOnObject = this.onWalkableSurface;
@@ -912,16 +1213,21 @@ export class PhysicsController {
         const heightDelta = nextGroundY - pos.y;
         const nextNorm = this.safeNormal(nextX, nextZ);
         const nextSlope = Math.acos(clamp(nextNorm.y, -1, 1));
-        const onTerrainSteepDrop = !supportNext.onObject && nextSlope > CLIFF_SLIDE_SLOPE + 0.12;
+        const onTerrainSteepDrop =
+          !supportNext.onObject &&
+          !nextOnSummitPlateau &&
+          !nextOnSummitRim &&
+          nextSlope > CLIFF_SLIDE_SLOPE + 0.12;
+        const maxDropDelta = nextOnSummitPlateau ? -0.78 : -0.36;
 
-        if (heightDelta < -0.36 || onTerrainSteepDrop) {
+        if (heightDelta < maxDropDelta || onTerrainSteepDrop) {
           // Stepped off a boulder, log, or sharp ledge -> enter airborne fall
           this.state.grounded = false;
           this.onWalkableSurface = false;
           this.verticalVel = Math.min(0, heightDelta / Math.max(clampedDt, 0.001));
           nextY = Math.max(nextGroundY, pos.y + this.verticalVel * clampedDt);
         } else {
-          // Smooth step-up or grounded surface hugging (onto boulders, felled logs, stumps, terrain!)
+          // Smooth step-up or grounded surface hugging (onto boulders, felled logs, stumps, summit plateau, terrain!)
           if (wasOnObject && !supportNext.onObject && pos.y - nextGroundY > 0.14) {
             // Subtle knee compression stepping down off a log or boulder
             this.landingDipVel -= clamp((pos.y - nextGroundY) * 0.9, 0.08, 0.26);
@@ -947,33 +1253,53 @@ export class PhysicsController {
           supportNext.supportY <= pos.y + 0.09 && nextY <= supportNext.supportY;
         if (canLandOnSupport) {
           const impactSpeed = Math.max(0, -this.verticalVel);
+          // SHALLOW-WATER FALL DAMAGE FIX: ONLY cushion cliff fall damage when plunging into genuinely deep water (> 0.85m)!
+          // Jumping off a cliff into 0.2m shallow water MUST still cause full fall damage!
+          const deepWaterCushion = nextWaterLevel > -50 && nextWaterDepth > 0.85;
+          this.lastFallWasDeepWater = deepWaterCushion;
+          const shallowWaterImpact =
+            nextWaterLevel > -50 && nextWaterDepth > 0.05 && nextWaterDepth <= 0.85;
+          const effectiveImpactSpeed = shallowWaterImpact ? impactSpeed * 0.96 : impactSpeed;
+
           nextY = supportNext.supportY;
           this.verticalVel = 0;
           this.state.grounded = true;
           this.onWalkableSurface = supportNext.onObject;
           events.landed = true;
 
-          const dipStrength = clamp((impactSpeed - 1.8) * 0.045, 0.04, 0.52);
-          this.landingDipVel -= dipStrength * 4.5;
-          this.landingPitchKick -= clamp((impactSpeed - 1.5) * 0.012, 0.01, 0.11);
-          this.state.landingImpact = clamp(impactSpeed / 10.8, 0.15, 1.0);
-          if (impactSpeed > 3.0) {
-            events.landingImpact = this.state.landingImpact;
-          }
-
-          // Hard cliff fall damage + explicit onFallDamage callback for hurt sound & red screen flash!
-          if (!this.state.wading && !this.state.swimming && impactSpeed > 11.2) {
-            const dmg = clamp((impactSpeed - 10.8) * 9.5, 5, 100);
-            this.lastFallDamage = dmg;
-            this.lastHurtFlashIntensity = clamp(dmg / 45, 0.3, 1.0);
-            this.state.landingImpact = clamp(impactSpeed / 9.5, 0.55, 1.0);
-            events.fallDamage = dmg;
-            events.landingImpact = this.state.landingImpact;
-            if (vitals) {
-              vitals.health = Math.max(0, vitals.health - dmg);
+          if (deepWaterCushion) {
+            // Deep lake plunge (>0.85m depth): cushion fall safely!
+            const splashDip = clamp((impactSpeed - 1.8) * 0.028, 0.05, 0.34);
+            this.landingDipVel -= splashDip * 3.8;
+            this.landingPitchKick -= clamp((impactSpeed - 1.5) * 0.007, 0.01, 0.06);
+            this.state.landingImpact = clamp(impactSpeed / 14.0, 0.15, 0.65);
+            if (impactSpeed > 3.0) {
+              events.landingImpact = this.state.landingImpact;
             }
-            if (this.onFallDamage) {
-              this.onFallDamage(dmg);
+          } else {
+            const dipStrength = clamp((effectiveImpactSpeed - 1.8) * 0.045, 0.04, 0.52);
+            this.landingDipVel -= dipStrength * 4.5;
+            this.landingPitchKick -= clamp((effectiveImpactSpeed - 1.5) * 0.012, 0.01, 0.11);
+            this.state.landingImpact = clamp(effectiveImpactSpeed / 10.8, 0.15, 1.0);
+            if (effectiveImpactSpeed > 3.0) {
+              events.landingImpact = this.state.landingImpact;
+            }
+
+            // Hard cliff fall damage on dry ground AND shallow water (<= 0.85m depth)!
+            const dmgThreshold = shallowWaterImpact ? 10.6 : 11.2;
+            if (!photoActive && this.exitPhotoGraceTimer <= 0 && effectiveImpactSpeed > dmgThreshold) {
+              const dmg = clamp((effectiveImpactSpeed - 10.4) * 9.8, 6, 100);
+              this.lastFallDamage = dmg;
+              this.lastHurtFlashIntensity = clamp(dmg / 45, 0.3, 1.0);
+              this.state.landingImpact = clamp(effectiveImpactSpeed / 9.5, 0.55, 1.0);
+              events.fallDamage = dmg;
+              events.landingImpact = this.state.landingImpact;
+              if (vitals) {
+                vitals.health = Math.max(0, vitals.health - dmg);
+              }
+              if (this.onFallDamage) {
+                this.onFallDamage(dmg);
+              }
             }
           }
         }
@@ -984,7 +1310,7 @@ export class PhysicsController {
       pos.z = nextZ;
       vel.y = this.verticalVel;
 
-      if (nextWaterLevel > -50 && nextWaterDepth > 1.25 && pos.y < nextWaterLevel - 0.45) {
+      if (nextWaterLevel > -50 && nextWaterDepth > 1.05 && pos.y < nextWaterLevel - 0.45) {
         this.state.swimming = true;
         this.state.wading = false;
         this.state.grounded = false;
@@ -1101,6 +1427,16 @@ export class PhysicsController {
       }
     }
 
+    if (this.photoActive) {
+      camera.position.set(pos.x, pos.y + this.currentEyeHeight, pos.z);
+      camera.rotation.order = 'YXZ';
+      camera.rotation.y = yaw;
+      camera.rotation.x = clamp(this.state.pitch, -Math.PI * 0.475, Math.PI * 0.475);
+      camera.rotation.z = 0;
+      this.currentFov = camera.fov;
+      return;
+    }
+
     const camX = pos.x + cosY * bobRight;
     const camZ = pos.z - sinY * bobRight;
     let camY = pos.y + this.currentEyeHeight + bobY + this.landingDip + breathY;
@@ -1118,20 +1454,16 @@ export class PhysicsController {
     );
     camera.rotation.z = this.state.lean + bobRoll + shiverRoll;
 
-    if (!this.photoActive) {
-      let targetFov = settings.fov;
-      if (this.state.sprinting) targetFov += 6.2;
-      else if (this.state.crouching) targetFov -= 2.4;
-      if (this.state.swimming && pos.y + this.currentEyeHeight < WORLD_CONFIG.LAKE_LEVEL - 0.05) {
-        targetFov += 3.8;
-      }
-      this.currentFov = damp(this.currentFov, clamp(targetFov, 42, 96), 6.5, this.lastDt);
-      if (Math.abs(camera.fov - this.currentFov) > 0.02) {
-        camera.fov = this.currentFov;
-        camera.updateProjectionMatrix();
-      }
-    } else {
-      this.currentFov = camera.fov;
+    let targetFov = settings.fov;
+    if (this.state.sprinting) targetFov += 6.2;
+    else if (this.state.crouching) targetFov -= 2.4;
+    if (this.state.swimming && pos.y + this.currentEyeHeight < WORLD_CONFIG.LAKE_LEVEL - 0.05) {
+      targetFov += 3.8;
+    }
+    this.currentFov = damp(this.currentFov, clamp(targetFov, 42, 96), 6.5, this.lastDt);
+    if (Math.abs(camera.fov - this.currentFov) > 0.02) {
+      camera.fov = this.currentFov;
+      camera.updateProjectionMatrix();
     }
   }
 
@@ -1224,12 +1556,33 @@ export class PhysicsController {
   }
 
   /**
-   * Pull out and recover an embedded arrow (by id, or nearest to player if omitted).
+   * Pull out and recover an embedded arrow (by id — matching either `retr_*` or `arrow_*` — or nearest to player).
+   * IMMEDIATELY sets `arrow.active = false` so the arrow mesh vanishes from the tree/ground with zero ghost lingering!
    */
-  public retrieveArrow(arrowId?: string, playerPos?: Vec3): RetrievableArrow | null {
+  public retrieveArrow(
+    arrowId?: string,
+    playerPos?: Vec3,
+    silentCallback = false
+  ): RetrievableArrow | null {
     let target: RetrievableArrow | null = null;
     if (arrowId) {
-      target = this.retrievableArrows.find((a) => a.id === arrowId && !a.retrieved) ?? null;
+      target =
+        this.retrievableArrows.find(
+          (a) => !a.retrieved && (a.id === arrowId || a.arrowId === arrowId)
+        ) ?? null;
+      if (!target) {
+        // Fallback: direct match on active ArrowProjectile id
+        const proj = this.arrows.find((a) => a.id === arrowId || a.retrievableId === arrowId);
+        if (proj) {
+          proj.active = false;
+          proj.stuck = false;
+          proj.stuckTimer = 0;
+          proj.life = 0;
+          if (proj.retrievableId) {
+            target = this.retrievableArrows.find((a) => a.id === proj.retrievableId) ?? null;
+          }
+        }
+      }
     } else if (playerPos) {
       target = this.getNearestRetrievableArrow(playerPos)?.arrow ?? null;
     } else {
@@ -1239,10 +1592,14 @@ export class PhysicsController {
     if (!target) return null;
     target.retrieved = true;
 
-    // Also deactivate matching active arrow projectile mesh
-    const proj = this.arrows.find((a) => a.id === target!.arrowId);
-    if (proj) {
-      proj.active = false;
+    // IMMEDIATELY deactivate EVERY matching active arrow projectile mesh so it vanishes cleanly!
+    for (const proj of this.arrows) {
+      if (proj.id === target.arrowId || proj.retrievableId === target.id) {
+        proj.active = false;
+        proj.stuck = false;
+        proj.stuckTimer = 0;
+        proj.life = 0;
+      }
     }
 
     const idx = this.retrievableArrows.indexOf(target);
@@ -1250,7 +1607,7 @@ export class PhysicsController {
       this.retrievableArrows.splice(idx, 1);
     }
 
-    if (this.onArrowRetrieved) {
+    if (!silentCallback && this.onArrowRetrieved) {
       this.onArrowRetrieved(target);
     }
     return target;
@@ -1401,23 +1758,25 @@ export class PhysicsController {
 
   private registerRetrievableArrow(
     arrow: ArrowProjectile,
-    surface: 'tree' | 'ground' | 'structure'
+    surface: 'tree' | 'ground' | 'structure' | 'rock' | 'log',
+    incomingDir?: Vec3
   ): void {
     if (arrow.retrievableId) return;
     if (this.retrievableArrows.length >= MAX_RETRIEVABLE_ARROWS) {
       this.retrievableArrows.shift();
     }
-    const dirLen = Math.hypot(arrow.vel.x, arrow.vel.y, arrow.vel.z);
+    const srcDir = incomingDir ?? arrow.vel;
+    const dirLen = Math.hypot(srcDir.x, srcDir.y, srcDir.z);
     const stuckDir: Vec3 =
       dirLen > 1e-4
-        ? { x: arrow.vel.x / dirLen, y: arrow.vel.y / dirLen, z: arrow.vel.z / dirLen }
+        ? { x: srcDir.x / dirLen, y: srcDir.y / dirLen, z: srcDir.z / dirLen }
         : { x: 0, y: -1, z: 0 };
 
     const id = `retr_${this.retrievableSeq++}`;
     arrow.retrievableId = id;
     arrow.stuckDir = stuckDir;
     arrow.stuckSurface = surface;
-    this.retrievableArrows.push({
+    const entry: RetrievableArrow = {
       id,
       arrowId: arrow.id,
       pos: { ...arrow.pos },
@@ -1425,11 +1784,28 @@ export class PhysicsController {
       surface,
       age: 0,
       retrieved: false,
-    });
+    };
+    // Attaching onRetrieve lets SurvivalSystem trigger clean immediate mesh deactivation with zero double-counting!
+    entry.onRetrieve = () => {
+      this.retrieveArrow(id, undefined, true);
+    };
+    this.retrievableArrows.push(entry);
   }
 
   private updateArrows(dt: number): void {
-    if (this.arrows.length === 0) return;
+    if (this.arrows.length === 0) {
+      if (this.retrievableArrows.length > 0) {
+        for (let i = this.retrievableArrows.length - 1; i >= 0; i--) {
+          const ra = this.retrievableArrows[i];
+          ra.age += dt;
+          if (ra.retrieved || ra.age > ARROW_STUCK_LIFETIME + 1.0) {
+            this.retrievableArrows.splice(i, 1);
+          }
+        }
+      }
+      return;
+    }
+
     const drag = Math.exp(-0.55 * dt);
     const boundLimit = WORLD_CONFIG.HALF_SIZE + 4;
 
@@ -1440,6 +1816,9 @@ export class PhysicsController {
       a.life -= dt;
       if (a.life <= 0) {
         a.active = false;
+        if (a.retrievableId) {
+          this.retrievableArrows = this.retrievableArrows.filter((r) => r.id !== a.retrievableId);
+        }
         continue;
       }
 
@@ -1448,6 +1827,9 @@ export class PhysicsController {
           a.stuckTimer -= dt;
           if (a.stuckTimer <= 0) {
             a.active = false;
+            if (a.retrievableId) {
+              this.retrievableArrows = this.retrievableArrows.filter((r) => r.id !== a.retrievableId);
+            }
             continue;
           }
         }
@@ -1470,17 +1852,46 @@ export class PhysicsController {
       const nextX = a.pos.x + a.vel.x * dt;
       const nextY = a.pos.y + a.vel.y * dt;
       const nextZ = a.pos.z + a.vel.z * dt;
+      const inDir: Vec3 = { x: a.vel.x, y: a.vel.y, z: a.vel.z };
 
       if (Math.abs(nextX) > boundLimit || Math.abs(nextZ) > boundLimit || nextY < -18) {
         a.active = false;
         continue;
       }
 
-      // Check standing tree trunk hit along flight segment
-      let hitSurface: 'tree' | 'structure' | null = null;
+      // 1. Check standing tree trunk hit along flight segment
+      let hitSurface: 'tree' | 'structure' | 'rock' | 'log' | null = null;
+      let hitX = nextX;
+      let hitY = nextY;
+      let hitZ = nextZ;
+
       for (const c of this.treeColliders) {
-        if (
-          this.segmentIntersectsCylinder(
+        const hitT = this.segmentCylinderHitT(
+          a.prevPos.x,
+          a.prevPos.y,
+          a.prevPos.z,
+          nextX,
+          nextY,
+          nextZ,
+          c.x,
+          c.y,
+          c.z,
+          Math.max(0.32, c.radius),
+          c.height
+        );
+        if (hitT >= 0) {
+          hitSurface = 'tree';
+          hitX = lerp(a.prevPos.x, nextX, hitT);
+          hitY = lerp(a.prevPos.y, nextY, hitT);
+          hitZ = lerp(a.prevPos.z, nextZ, hitT);
+          break;
+        }
+      }
+
+      // 2. Check boulders, monoliths & landmark stone colliders!
+      if (!hitSurface) {
+        for (const c of this.landmarkColliders) {
+          const hitT = this.segmentCylinderHitT(
             a.prevPos.x,
             a.prevPos.y,
             a.prevPos.z,
@@ -1490,46 +1901,170 @@ export class PhysicsController {
             c.x,
             c.y,
             c.z,
-            Math.max(0.32, c.radius),
+            c.radius + 0.06,
             c.height
-          )
-        ) {
-          hitSurface = 'tree';
-          break;
+          );
+          if (hitT >= 0) {
+            hitSurface = 'rock';
+            hitX = lerp(a.prevPos.x, nextX, hitT);
+            hitY = lerp(a.prevPos.y, nextY, hitT);
+            hitZ = lerp(a.prevPos.z, nextZ, hitT);
+            break;
+          }
+        }
+      }
+
+      // 3. Check stumps & forest prop boulders
+      if (!hitSurface) {
+        for (const c of this.stumpColliders) {
+          const hitT = this.segmentCylinderHitT(
+            a.prevPos.x,
+            a.prevPos.y,
+            a.prevPos.z,
+            nextX,
+            nextY,
+            nextZ,
+            c.x,
+            c.y,
+            c.z,
+            c.radius + 0.06,
+            c.height
+          );
+          if (hitT >= 0) {
+            hitSurface = 'tree';
+            hitX = lerp(a.prevPos.x, nextX, hitT);
+            hitY = lerp(a.prevPos.y, nextY, hitT);
+            hitZ = lerp(a.prevPos.z, nextZ, hitT);
+            break;
+          }
         }
       }
 
       if (!hitSurface) {
+        for (const c of this.propColliders) {
+          const hitT = this.segmentCylinderHitT(
+            a.prevPos.x,
+            a.prevPos.y,
+            a.prevPos.z,
+            nextX,
+            nextY,
+            nextZ,
+            c.x,
+            c.y,
+            c.z,
+            c.radius + 0.06,
+            c.height
+          );
+          if (hitT >= 0) {
+            hitSurface = 'rock';
+            hitX = lerp(a.prevPos.x, nextX, hitT);
+            hitY = lerp(a.prevPos.y, nextY, hitT);
+            hitZ = lerp(a.prevPos.z, nextZ, hitT);
+            break;
+          }
+        }
+      }
+
+      // 4. Check fallen log capsule colliders (felled trunks & forest dead logs!)
+      if (!hitSurface) {
+        for (const cap of this.logCapsuleColliders) {
+          const segHit = this.segmentIntersectsCapsule(
+            a.prevPos,
+            { x: nextX, y: nextY, z: nextZ },
+            cap.ax,
+            cap.ay,
+            cap.az,
+            cap.bx,
+            cap.by,
+            cap.bz,
+            cap.radius + 0.08
+          );
+          if (segHit) {
+            hitSurface = 'log';
+            const abx = cap.bx - cap.ax;
+            const aby = cap.by - cap.ay;
+            const abz = cap.bz - cap.az;
+            const abLenSq = abx * abx + aby * aby + abz * abz || 1;
+            const frac = clamp(
+              ((nextX - cap.ax) * abx + (nextY - cap.ay) * aby + (nextZ - cap.az) * abz) / abLenSq,
+              0,
+              1
+            );
+            hitX = lerp(cap.ax, cap.bx, frac);
+            hitY = lerp(cap.ay, cap.by, frac) + cap.radius * 0.7;
+            hitZ = lerp(cap.az, cap.bz, frac);
+            break;
+          }
+        }
+      }
+
+      // 5. Check settled dynamic logs & stones on terrain
+      if (!hitSurface) {
+        for (const p of this.dynamicProps) {
+          if (!p.settled) continue;
+          const pr = (p.kind === 'log' ? 0.42 : 0.26) * p.scale;
+          const hitT = this.segmentCylinderHitT(
+            a.prevPos.x,
+            a.prevPos.y,
+            a.prevPos.z,
+            nextX,
+            nextY,
+            nextZ,
+            p.pos.x,
+            p.pos.y - pr,
+            p.pos.z,
+            pr + 0.06,
+            pr * 2.1
+          );
+          if (hitT >= 0) {
+            hitSurface = p.kind === 'stone' ? 'rock' : 'log';
+            hitX = lerp(a.prevPos.x, nextX, hitT);
+            hitY = lerp(a.prevPos.y, nextY, hitT);
+            hitZ = lerp(a.prevPos.z, nextZ, hitT);
+            break;
+          }
+        }
+      }
+
+      // 6. Check player-built structures (shelter posts, cairns, campfires)
+      if (!hitSurface) {
         for (const c of this.structureColliders) {
-          if (
-            this.segmentIntersectsCylinder(
-              a.prevPos.x,
-              a.prevPos.y,
-              a.prevPos.z,
-              nextX,
-              nextY,
-              nextZ,
-              c.x,
-              c.y,
-              c.z,
-              c.radius + 0.08,
-              c.height
-            )
-          ) {
+          const hitT = this.segmentCylinderHitT(
+            a.prevPos.x,
+            a.prevPos.y,
+            a.prevPos.z,
+            nextX,
+            nextY,
+            nextZ,
+            c.x,
+            c.y,
+            c.z,
+            c.radius + 0.08,
+            c.height
+          );
+          if (hitT >= 0) {
             hitSurface = 'structure';
+            hitX = lerp(a.prevPos.x, nextX, hitT);
+            hitY = lerp(a.prevPos.y, nextY, hitT);
+            hitZ = lerp(a.prevPos.z, nextZ, hitT);
             break;
           }
         }
       }
 
       if (hitSurface) {
-        a.pos.x = nextX;
-        a.pos.y = nextY;
-        a.pos.z = nextZ;
+        a.pos.x = hitX;
+        a.pos.y = hitY;
+        a.pos.z = hitZ;
         a.stuck = true;
         a.stuckTimer = ARROW_STUCK_LIFETIME;
-        this.registerRetrievableArrow(a, hitSurface);
-        this.onArrowHit?.(hitSurface, { ...a.pos }, a.id);
+        a.stuckDir = this.normalizeVec3(inDir, { x: 0, y: -1, z: 0 });
+        this.registerRetrievableArrow(a, hitSurface, inDir);
+
+        // Keep GameEngine's playArrowHit('wood'|'flesh'|'water') 100% happy while firing specialized sound too!
+        const engineSurface: 'tree' | 'structure' = hitSurface === 'structure' || hitSurface === 'rock' ? 'structure' : 'tree';
+        this.onArrowHit?.(engineSurface, { ...a.pos }, a.id);
+        this.onArrowHitSound?.('wood', { ...a.pos }, a.id);
         a.vel.x = 0;
         a.vel.y = 0;
         a.vel.z = 0;
@@ -1544,8 +2079,10 @@ export class PhysicsController {
         a.pos.z = nextZ;
         a.stuck = true;
         a.stuckTimer = ARROW_STUCK_LIFETIME;
-        this.registerRetrievableArrow(a, 'ground');
+        a.stuckDir = this.normalizeVec3(inDir, { x: 0, y: -1, z: 0 });
+        this.registerRetrievableArrow(a, 'ground', inDir);
         this.onArrowHit?.('ground', { ...a.pos }, a.id);
+        this.onArrowHitSound?.('wood', { ...a.pos }, a.id);
         a.vel.x = 0;
         a.vel.y = 0;
         a.vel.z = 0;
@@ -1557,6 +2094,7 @@ export class PhysicsController {
       if (waterLevel > -50 && nextY < waterLevel - 0.04 && groundY < waterLevel - 0.15) {
         if (a.prevPos.y >= waterLevel - 0.04) {
           this.onArrowHit?.('water', { x: nextX, y: waterLevel, z: nextZ }, a.id);
+          this.onArrowHitSound?.('water', { x: nextX, y: waterLevel, z: nextZ }, a.id);
         }
         a.pos.x = nextX;
         a.pos.y = nextY;
@@ -1772,13 +2310,15 @@ export class PhysicsController {
     z: number,
     currentFootY: number,
     terrainY: number,
-    playerGrounded: boolean
+    playerGrounded: boolean,
+    onSummitPlateau = false
   ): SupportSample {
     let bestY = terrainY;
     let surface: SurfaceType = this.terrain ? this.terrain.getSurfaceType(x, z) : 'grass';
     let onObject = false;
 
-    const maxStepUp = playerGrounded ? currentFootY + STEP_HEIGHT : currentFootY + 0.07;
+    const stepBudget = onSummitPlateau ? 0.72 : STEP_HEIGHT;
+    const maxStepUp = playerGrounded ? currentFootY + stepBudget : currentFootY + 0.07;
 
     // 1. Circular walkable colliders (boulders, stumps, cairns, campfire stone rings)
     const groups = [
@@ -1918,6 +2458,7 @@ export class PhysicsController {
       this.structureColliders,
       this.stumpColliders,
       this.propColliders,
+      this.wildlifeColliders,
     ];
 
     for (let pass = 0; pass < 2; pass++) {
@@ -2039,6 +2580,25 @@ export class PhysicsController {
     radius: number,
     height: number
   ): boolean {
+    return this.segmentCylinderHitT(x0, y0, z0, x1, y1, z1, cx, cy, cz, radius, height) >= 0;
+  }
+
+  /**
+   * Returns parametric hit fraction t in [0..1] if segment (x0,y0,z0)->(x1,y1,z1) intersects vertical cylinder, else -1.
+   */
+  private segmentCylinderHitT(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    radius: number,
+    height: number
+  ): number {
     const vx = x1 - x0;
     const vz = z1 - z0;
     const wx = cx - x0;
@@ -2051,10 +2611,50 @@ export class PhysicsController {
     const px = x0 + vx * t;
     const py = y0 + (y1 - y0) * t;
     const pz = z0 + vz * t;
-    if (py < cy - 0.1 || py > cy + height) return false;
+    if (py < cy - 0.1 || py > cy + height) return -1;
     const dx = px - cx;
     const dz = pz - cz;
-    return dx * dx + dz * dz <= radius * radius;
+    return dx * dx + dz * dz <= radius * radius ? t : -1;
+  }
+
+  private segmentIntersectsCapsule(
+    p0: Vec3,
+    p1: Vec3,
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    radius: number
+  ): boolean {
+    // Sample 4 sub-points along arrow segment and measure min distance to capsule centerline
+    const abx = bx - ax;
+    const aby = by - ay;
+    const abz = bz - az;
+    const abLenSq = abx * abx + aby * aby + abz * abz || 1;
+    const rSq = radius * radius;
+    for (let s = 1; s <= 4; s++) {
+      const frac = s * 0.25;
+      const px = lerp(p0.x, p1.x, frac);
+      const py = lerp(p0.y, p1.y, frac);
+      const pz = lerp(p0.z, p1.z, frac);
+      const t = clamp(((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / abLenSq, 0, 1);
+      const cx = ax + abx * t;
+      const cy = ay + aby * t;
+      const cz = az + abz * t;
+      const dx = px - cx;
+      const dy = py - cy;
+      const dz = pz - cz;
+      if (dx * dx + dy * dy + dz * dz <= rSq) return true;
+    }
+    return false;
+  }
+
+  private normalizeVec3(v: Vec3, fallback: Vec3): Vec3 {
+    const len = Math.hypot(v.x, v.y, v.z);
+    if (len < 1e-5) return { ...fallback };
+    return { x: v.x / len, y: v.y / len, z: v.z / len };
   }
 
   private safeHeight(x: number, z: number): number {

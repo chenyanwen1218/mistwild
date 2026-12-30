@@ -24,6 +24,7 @@ import { DEFAULT_LANDMARKS, WORLD_CONFIG } from '../types/game';
 import type { ITerrainSystem } from '../world/TerrainSystem';
 import {
   CLOTHING_BONUSES,
+  CLOTHING_DISPLAY_META,
   CLOTHING_IDS,
   EXTENDED_ITEM_DEFINITIONS,
   EXTENDED_RECIPE_BY_ID,
@@ -38,27 +39,30 @@ import {
   type ExtendedRecipeDefinition,
 } from './catalog';
 
-export interface PlayerActionInput {
-  interactPressed?: boolean;
-  primaryPressed?: boolean;
-  primaryHeld?: boolean;
-  bowDrawHeld?: boolean;
-  bowRelease?: boolean;
-  placePressed?: boolean;
-  cancelPressed?: boolean;
-  toggleFirePressed?: boolean;
-  // Optional aliases
-  interact?: boolean;
-  primaryAction?: boolean;
-  toggleFire?: boolean;
-}
+export const SAVE_STORAGE_KEY = 'mistwild_expedition_save_v3';
+export const SAVE_SCHEMA_VERSION = 3;
+
+export type CanteenWaterKind = 'boiled' | 'creek' | 'lake';
 
 export interface RetrievableArrowLike {
   id: string;
   arrowId?: string;
   pos: Vec3;
-  surface?: 'tree' | 'ground' | 'structure';
+  surface?: 'tree' | 'ground' | 'structure' | 'rock' | 'log';
   retrieved?: boolean;
+  onRetrieve?: () => void;
+}
+
+export interface FelledLogRecord {
+  id: string;
+  treeId: string;
+  x: number;
+  y: number;
+  z: number;
+  endX: number;
+  endZ: number;
+  species: TreeInstance['species'];
+  harvested: boolean;
 }
 
 export interface ClothingState {
@@ -76,6 +80,8 @@ export interface ActionResult {
     | 'refill_canteen'
     | 'open_rust_cache'
     | 'place_structure'
+    | 'dismantle_structure'
+    | 'rest_shelter'
     | 'stoke_fire'
     | 'toggle_fire'
     | 'harvest_wildlife'
@@ -97,6 +103,10 @@ export interface ActionResult {
   collectResourceId?: string;
   harvestWildlifeId?: string;
   retrievedArrowId?: string;
+  retrievedArrow?: boolean;
+  dismantledStructureId?: string;
+  advanceTimeHours?: number;
+  targetTimeOfDay?: number;
   rustCacheOpened?: boolean;
   placedStructure?: PlacedStructure;
   discoveryPos?: Vec3;
@@ -123,6 +133,7 @@ export interface CraftResult {
   reason?: string;
   craftedClothing?: ClothingItemId;
   refilledCanteen?: boolean;
+  alreadyOwned?: boolean;
 }
 
 export interface StructurePreview {
@@ -145,6 +156,47 @@ export interface InstantTemperatureOptions {
 export interface InstantTemperatureResult {
   ambientC: number;
   perceivedC: number;
+}
+
+export interface ExpeditionSaveData {
+  version: number;
+  savedAt: number;
+  timeOfDay: number;
+  dayCount: number;
+  weather: WeatherType;
+  weatherIntensity: number;
+  wetness: number;
+  player?: {
+    position: Vec3;
+    yaw: number;
+    pitch: number;
+  };
+  vitals: {
+    health: number;
+    stamina: number;
+    warmth: number;
+    hunger: number;
+    thirst: number;
+    breath: number;
+  };
+  inventory: {
+    items: Partial<Record<AnyItemId, number>>;
+    equippedTool: ToolSlot;
+  };
+  canteen: {
+    charges: number;
+    rawCharges: number;
+    waterTypes: CanteenWaterKind[];
+  };
+  clothing: ClothingState;
+  structures: PlacedStructure[];
+  discoveredLandmarkIds: string[];
+  rustCacheOpened: boolean;
+  summitBeaconLit: boolean;
+  craftedStructuresCount: number;
+  daysSurvived: number;
+  weatherLocked: boolean;
+  currentFrontWeather: WeatherType;
 }
 
 interface PendingTimberDrop {
@@ -176,8 +228,11 @@ const MAX_CANTEEN_CHARGES = 3;
 const SURVEYOR_CAMP_POS: Vec3 = { x: 34.0, y: 3.5, z: -38.0 };
 const SURVEYOR_TARP_POS: Vec3 = { x: 34.3, y: 3.55, z: -39.4 };
 const SURVEYOR_SHELTER_RADIUS = 3.6;
+const FROSTSPIRE_BEACON_DEFAULT_POS: Vec3 = { x: -64, y: 34.0, z: -78 };
+const OVERLOOK_CAIRN_POS: Vec3 = { x: -18.5, y: 6.5, z: 35.5 };
 
 const INITIAL_SPAWN_Y = 6.5;
+const SPAWN_INTERACTION_GRACE_SECONDS = 2.5;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -208,9 +263,10 @@ function treeSpeciesName(species: TreeInstance['species']): string {
  * - Morning 07:30 (clear, y=6.5): ~10.5°C
  * - Noon 13:00 (clear): ~19.2–19.5°C
  * - Golden Hour 17:18 (clear): ~15.5°C
- * - Dusk 18:42 (rain): ~6.3–6.5°C (strictly clamped >= 3.5°C for liquid rain!)
+ * - Dusk 18:42 (rain): ~6.3–6.5°C (liquid rain in valley >= 3.5°C!)
  * - Starry Night 21:48 (clear): ~6.0°C
  * - Frostspire Summit 16:48 (clear, y=34): ~7.5°C (never -17°C!)
+ * - Frostspire Summit in rain/storm/snow: can drop < 1.8°C -> converts precipitation to 'snow' flurries!
  */
 export function computeInstantTemperature(
   atmo: AtmosphereState,
@@ -247,20 +303,27 @@ export function computeInstantTemperature(
   const snowlineDrop = Math.max(0, safeY - SNOWLINE_START_Y) * SNOWLINE_CHILL_PER_M;
   ambientC -= altY * ALTITUDE_LAPSE_C_PER_M + snowlineDrop;
 
-  // Weather front ambient modulation
+  // Weather front ambient modulation (including freezing 'snow' when ambientTempC < 1.8°C!)
   const rain = clamp(atmo.rainIntensity || 0, 0, 1);
   const wInt = clamp(atmo.weatherIntensity ?? 0.4, 0, 1);
+  const aboveSnowline = safeY >= 20.0;
   if (atmo.weather === 'misty') {
     ambientC -= 1.55 * (0.4 + 0.6 * wInt);
   } else if (atmo.weather === 'overcast') {
     ambientC -= 2.1 * (0.4 + 0.6 * wInt);
   } else if (atmo.weather === 'rain') {
-    ambientC -= 5.5 + 2.3 * rain;
-    // Clamp liquid rain strictly >= 3.5°C so rain NEVER falls at sub-zero temperatures!
-    ambientC = Math.max(3.5, ambientC);
+    const precipExtra = aboveSnowline ? (safeY - 18.0) * 0.22 : 0;
+    const unclampedRainC = ambientC - (5.5 + 2.3 * rain) - precipExtra;
+    // In valley basin liquid rain stays >= 3.5°C; on freezing Frostspire summit / cold nights (< 1.8°C), allow freezing snow!
+    ambientC = aboveSnowline ? Math.min(unclampedRainC, 1.5) : unclampedRainC < 1.8 ? unclampedRainC : Math.max(3.5, unclampedRainC);
   } else if (atmo.weather === 'storm') {
-    ambientC -= 6.8 + 2.5 * rain;
-    ambientC = Math.max(2.2, ambientC);
+    const precipExtra = aboveSnowline ? (safeY - 18.0) * 0.24 : 0;
+    const unclampedStormC = ambientC - (6.8 + 2.5 * rain) - precipExtra;
+    // Allow freezing alpine blizzard when altitude pushes temp < 1.8°C
+    ambientC = aboveSnowline ? Math.min(unclampedStormC, 1.0) : unclampedStormC < 1.8 ? unclampedStormC : Math.max(2.2, unclampedStormC);
+  } else if (atmo.weather === 'snow') {
+    const precipExtra = aboveSnowline ? (safeY - 18.0) * 0.16 : 0;
+    ambientC -= 4.8 + 2.0 * wInt + precipExtra;
   } else if (atmo.weather === 'clear') {
     if (!atmo.isNight && h >= 9.0 && h <= 15.5) {
       ambientC += 0.35;
@@ -282,6 +345,7 @@ export function computeInstantTemperature(
   else if (atmo.weather === 'overcast') weatherDelta = -1.5 * (0.4 + 0.6 * wInt);
   else if (atmo.weather === 'rain') weatherDelta = -1.4 - 1.4 * rain;
   else if (atmo.weather === 'storm') weatherDelta = -3.4 - 2.4 * rain - 1.4 * (atmo.windSpeed || 0);
+  else if (atmo.weather === 'snow') weatherDelta = -2.8 - 1.8 * wInt - 0.8 * (atmo.windSpeed || 0);
 
   const windResist = clamp(clothing?.windResist ?? 0, 0, 0.8);
   const rainProt = clamp(clothing?.rainProtection ?? 0, 0, 0.85);
@@ -319,6 +383,22 @@ export function computeInstantTemperature(
   };
 }
 
+export interface PlayerActionInput {
+  interactPressed?: boolean;
+  primaryPressed?: boolean;
+  primaryHeld?: boolean;
+  bowDrawHeld?: boolean;
+  bowRelease?: boolean;
+  placePressed?: boolean;
+  rotatePressed?: boolean;
+  cancelPressed?: boolean;
+  toggleFirePressed?: boolean;
+  // Optional aliases
+  interact?: boolean;
+  primaryAction?: boolean;
+  toggleFire?: boolean;
+}
+
 export class SurvivalSystem {
   public vitals: SurvivalVitals;
   public inventory: InventoryState;
@@ -333,12 +413,18 @@ export class SurvivalSystem {
   } | null = null;
   public rustCacheOpened = false;
   public summitBeaconLit = false;
+  public isSnowing = false;
   public nearestFireDistance = 999;
   public nearestFireLit = false;
   public torchLit = false;
+  public felledLogs: FelledLogRecord[] = [];
+  public extraPlacementObstacles: Array<{ x: number; z: number; radius: number }> = [];
 
-  // Wave 1 survival upgrades: canteen charges, warm clothing, dynamic weather fronts
+  // Wave 1/2 survival upgrades: canteen charges (boiled vs creek vs raw lake water), warm clothing, dynamic weather fronts & saves
   public canteenCharges = 0;
+  public canteenRawCharges = 0;
+  public canteenCreekCharges = 0;
+  public canteenWaterTypes: CanteenWaterKind[] = [];
   public readonly maxCanteenCharges = MAX_CANTEEN_CHARGES;
   public clothing: ClothingState = {
     deer_cloak: false,
@@ -353,6 +439,17 @@ export class SurvivalSystem {
   public suggestedWeather: WeatherType | null = null;
   public retrievableArrowsProvider: (() => RetrievableArrowLike[]) | null = null;
   public onArrowRetrieveCallback: ((arrowId: string) => void) | null = null;
+  public physicsRetriever: ((arrowId: string) => void) | null = null;
+  public worldStateProvider:
+    | (() => {
+        timeOfDay: number;
+        dayCount: number;
+        weather: WeatherType;
+        weatherIntensity: number;
+        wetness: number;
+        player?: { position: Vec3; yaw: number; pitch: number };
+      })
+    | null = null;
 
   public readonly recipes: RecipeDefinition[] = RECIPE_DEFINITIONS;
   public readonly extendedRecipes: ExtendedRecipeDefinition[] = EXTENDED_RECIPE_DEFINITIONS;
@@ -365,16 +462,25 @@ export class SurvivalSystem {
   private structureSeq = 1;
   private actionCooldown = 0;
   private arrowWarnCooldown = 0;
+  private shelterRestCooldown = 0;
   private wetnessLevel = 0;
   private simTime = 0;
   private elapsedPlayTime = 0;
+  private lastElapsed = 0;
+  private gameplayActive = false;
   private pendingTimberDrops: PendingTimberDrop[] = [];
   private pendingPlacementCosts: Partial<Record<AnyItemId, number>> | null = null;
   private lastActivePlacement: StructureType | null = null;
+  private placementYawOffset = 0;
+  private pendingTimeAdvanceHours: number | null = null;
+  private pendingClearStormSky = false;
+  private lastKnownTrees: TreeInstance[] = [];
+  private lastRetrievableArrows: RetrievableArrowLike[] = [];
   private treeChopHits = new Map<string, number>();
   private fireStokeBoost = new Map<string, number>();
   private fireStormExposure = new Map<string, number>();
-  private lastSummitPos: Vec3 = { x: -64, y: 34.0, z: -78 };
+  private lastSummitPos: Vec3 = { ...FROSTSPIRE_BEACON_DEFAULT_POS };
+  private summitBeaconOverridePos: Vec3 | null = null;
   private pendingSummitGlowPos: Vec3 | null = null;
   private spawnAnchor: Vec3 = { ...WORLD_CONFIG.SPAWN_POS, y: INITIAL_SPAWN_Y };
   private movedFromSpawn = false;
@@ -425,6 +531,9 @@ export class SurvivalSystem {
     this.vitals = this.createInitialVitals(initialAtmo, INITIAL_SPAWN_Y);
     this.inventory = this.createInitialInventory();
     this.canteenCharges = 0;
+    this.canteenRawCharges = 0;
+    this.canteenCreekCharges = 0;
+    this.canteenWaterTypes = [];
     this.clothing = {
       deer_cloak: false,
       alpine_poncho: false,
@@ -433,6 +542,8 @@ export class SurvivalSystem {
     this.syncInventoryCanteenField();
 
     this.structures = [];
+    this.felledLogs = [];
+    this.isSnowing = false;
     // Mutate and retain the exact passed landmark objects directly so GameEngine sees live discovery!
     if (Array.isArray(landmarks) && landmarks.length > 0) {
       this.sourceLandmarks = landmarks;
@@ -470,12 +581,20 @@ export class SurvivalSystem {
 
     this.actionCooldown = 0;
     this.arrowWarnCooldown = 0;
+    this.shelterRestCooldown = 0;
     this.wetnessLevel = 0;
     this.simTime = 0;
     this.elapsedPlayTime = 0;
+    this.lastElapsed = 0;
+    this.gameplayActive = false;
     this.pendingTimberDrops = [];
     this.pendingPlacementCosts = null;
     this.lastActivePlacement = null;
+    this.placementYawOffset = 0;
+    this.pendingTimeAdvanceHours = null;
+    this.pendingClearStormSky = false;
+    this.lastKnownTrees = [];
+    this.lastRetrievableArrows = [];
     this.treeChopHits.clear();
     this.fireStokeBoost.clear();
     this.fireStormExposure.clear();
@@ -484,11 +603,37 @@ export class SurvivalSystem {
     this.movedFromSpawn = false;
     this.surveyorShelterNotifyCooldown = 0;
     this.rawWaterChillCount = 0;
+    this.summitBeaconOverridePos = null;
 
     const summit = this.landmarks.find((l) => l.id === 'frostspire_summit');
     if (summit) {
       this.lastSummitPos = { ...summit.position };
+    } else {
+      this.lastSummitPos = { ...FROSTSPIRE_BEACON_DEFAULT_POS };
     }
+  }
+
+  public setSummitBeaconPos(pos: Vec3): void {
+    this.summitBeaconOverridePos = { x: pos.x, y: pos.y, z: pos.z };
+    this.lastSummitPos = { x: pos.x, y: pos.y, z: pos.z };
+  }
+
+  public consumePendingTimeAdvance(): number | null {
+    const val = this.pendingTimeAdvanceHours;
+    this.pendingTimeAdvanceHours = null;
+    return val;
+  }
+
+  public isClothingWorn(id: ClothingItemId): boolean {
+    return Boolean(this.clothing[id] || this.getItemCount(id) > 0);
+  }
+
+  public getClothingDisplayInfo(id: ClothingItemId) {
+    const meta = CLOTHING_DISPLAY_META[id];
+    return {
+      ...meta,
+      worn: this.isClothingWorn(id),
+    };
   }
 
   public setWeatherLocked(locked: boolean): void {
@@ -513,15 +658,59 @@ export class SurvivalSystem {
   public getCanteenInfo(): {
     owned: boolean;
     charges: number;
+    rawCharges: number;
+    creekCharges: number;
+    boiledCharges: number;
     maxCharges: number;
     boiledWater: number;
   } {
+    const owned = this.getItemCount('canteen') > 0;
+    const rawCharges = owned ? this.canteenRawCharges : 0;
+    const creekCharges = owned ? this.canteenCreekCharges : 0;
+    const charges = owned ? this.canteenCharges : 0;
     return {
-      owned: this.getItemCount('canteen') > 0,
-      charges: this.canteenCharges,
+      owned,
+      charges,
+      rawCharges,
+      creekCharges,
+      boiledCharges: Math.max(0, charges - rawCharges - creekCharges),
       maxCharges: this.maxCanteenCharges,
       boiledWater: this.getItemCount('boiled_water'),
     };
+  }
+
+  private syncCanteenCountsFromTypes(): void {
+    this.canteenWaterTypes = this.canteenWaterTypes.slice(0, this.maxCanteenCharges);
+    this.canteenCharges = this.canteenWaterTypes.length;
+    let raw = 0;
+    let creek = 0;
+    for (const k of this.canteenWaterTypes) {
+      if (k === 'lake') raw += 1;
+      else if (k === 'creek') creek += 1;
+    }
+    this.canteenRawCharges = raw;
+    this.canteenCreekCharges = creek;
+    this.syncInventoryCanteenField();
+  }
+
+  public boilCanteenAtFire(): boolean {
+    if (this.getItemCount('canteen') <= 0) {
+      this.notify('尚未持有水壶', 'warning', '请先制作水壶');
+      return false;
+    }
+    if (this.canteenRawCharges <= 0 && this.canteenCharges >= this.maxCanteenCharges) {
+      return false;
+    }
+    this.canteenWaterTypes = ['boiled', 'boiled', 'boiled'];
+    this.syncCanteenCountsFromTypes();
+    this.rawWaterChillCount = 0;
+    this.vitals.warmth = clamp(this.vitals.warmth + 5, 0, this.vitals.maxWarmth);
+    this.notify(
+      '已在营火旁煮沸水壶',
+      'success',
+      `生湖水已彻底净化 · 洁净温水 ${this.canteenCharges}/${this.maxCanteenCharges} · 寒意驱散`
+    );
+    return true;
   }
 
   public getClothingBonuses(): ClothingBonus & { equippedNames: ClothingItemId[] } {
@@ -557,21 +746,317 @@ export class SurvivalSystem {
       this.notify('尚未持有水壶', 'warning', '在制作界面 [Tab] 制作水壶即可储水');
       return false;
     }
-    const prev = this.canteenCharges;
-    this.canteenCharges = this.maxCanteenCharges;
-    this.syncInventoryCanteenField();
-    this.lastActionPulse = { type: 'eat', t: 1 };
     if (source === 'campfire') {
+      this.canteenWaterTypes = ['boiled', 'boiled', 'boiled'];
+      this.syncCanteenCountsFromTypes();
+      this.lastActionPulse = { type: 'eat', t: 1 };
       this.notify('已灌满洁净温水', 'success', `水壶水量 ${this.canteenCharges}/${this.maxCanteenCharges} · 安全温润`);
-    } else {
-      const srcLabel = source === 'creek' ? '山溪清泉' : '镜水冰湖';
+      return true;
+    }
+
+    const waterKind: CanteenWaterKind = source === 'creek' ? 'creek' : 'lake';
+    const prevCharges = this.canteenCharges;
+    // Explicit refill fills all 3 canteen slots from the chosen source (lake -> raw lake water, creek -> crisp creek water)
+    this.canteenWaterTypes = [waterKind, waterKind, waterKind];
+    this.syncCanteenCountsFromTypes();
+    this.lastActionPulse = { type: 'eat', t: 1 };
+
+    if (source === 'creek') {
       this.notify(
-        prev >= this.maxCanteenCharges ? `水壶已装满 ${srcLabel}` : `已用水壶盛满${srcLabel}`,
+        prevCharges >= this.maxCanteenCharges ? '水壶已换装山溪清泉' : '已用水壶盛满山溪清泉',
         'success',
-        `水壶水量 ${this.canteenCharges}/${this.maxCanteenCharges} · 建议在营火旁煮沸饮用`
+        `水壶水量 ${this.canteenCharges}/${this.maxCanteenCharges} · 山溪洁净微凉（营火煮沸更温润）`
+      );
+    } else {
+      this.notify(
+        prevCharges >= this.maxCanteenCharges ? '水壶已装满生湖水' : '已用水壶装满镜水生湖水',
+        'warning',
+        `生湖水 ${this.canteenRawCharges}/${this.maxCanteenCharges} · 直接饮下易腹泻受寒，请在营火旁煮沸净化`
       );
     }
     return true;
+  }
+
+  // ============================================================================
+  // Expedition Persistence (localStorage Save / Load)
+  // ============================================================================
+
+  public serializeSave(
+    extra?: Partial<Pick<ExpeditionSaveData, 'timeOfDay' | 'weather' | 'weatherIntensity' | 'wetness' | 'player'>>
+  ): ExpeditionSaveData {
+    const provided = this.worldStateProvider?.() ?? null;
+    const playerData = extra?.player ?? provided?.player;
+    const timeOfDay =
+      typeof extra?.timeOfDay === 'number'
+        ? extra.timeOfDay
+        : typeof provided?.timeOfDay === 'number'
+          ? provided.timeOfDay
+          : 7.65;
+    const dayCount = typeof provided?.dayCount === 'number' ? provided.dayCount : this.daysSurvived;
+    const weather = extra?.weather ?? provided?.weather ?? this.currentFrontWeather;
+    const weatherIntensity =
+      typeof extra?.weatherIntensity === 'number'
+        ? extra.weatherIntensity
+        : typeof provided?.weatherIntensity === 'number'
+          ? provided.weatherIntensity
+          : 0.14;
+    const wetness =
+      typeof extra?.wetness === 'number'
+        ? extra.wetness
+        : typeof provided?.wetness === 'number'
+          ? provided.wetness
+          : this.wetnessLevel;
+
+    const itemsCopy: Partial<Record<AnyItemId, number>> = {};
+    for (const [k, v] of Object.entries(this.inventory.items as unknown as Record<string, number>)) {
+      if (typeof v === 'number' && v > 0) {
+        itemsCopy[k as AnyItemId] = Math.floor(v);
+      }
+    }
+
+    return {
+      version: SAVE_SCHEMA_VERSION,
+      savedAt: Date.now(),
+      timeOfDay: ((timeOfDay % 24) + 24) % 24,
+      dayCount: Math.max(1, Math.floor(dayCount)),
+      weather,
+      weatherIntensity: clamp(weatherIntensity, 0, 1),
+      wetness: clamp(wetness, 0, 1),
+      player: playerData
+        ? {
+            position: { ...playerData.position },
+            yaw: playerData.yaw,
+            pitch: playerData.pitch,
+          }
+        : undefined,
+      vitals: {
+        health: this.vitals.health,
+        stamina: this.vitals.stamina,
+        warmth: this.vitals.warmth,
+        hunger: this.vitals.hunger,
+        thirst: this.vitals.thirst,
+        breath: this.vitals.breath,
+      },
+      inventory: {
+        items: itemsCopy,
+        equippedTool: this.inventory.equippedTool,
+      },
+      canteen: {
+        charges: this.canteenCharges,
+        rawCharges: this.canteenRawCharges,
+        waterTypes: [...this.canteenWaterTypes],
+      },
+      clothing: { ...this.clothing },
+      structures: this.structures.map((s) => ({ ...s })),
+      discoveredLandmarkIds: this.landmarks.filter((l) => l.discovered).map((l) => l.id),
+      rustCacheOpened: this.rustCacheOpened,
+      summitBeaconLit: this.summitBeaconLit,
+      craftedStructuresCount: this.craftedStructuresCount,
+      daysSurvived: this.daysSurvived,
+      weatherLocked: this.weatherLocked,
+      currentFrontWeather: this.currentFrontWeather,
+    };
+  }
+
+  public applySave(data: Partial<ExpeditionSaveData> | string): {
+    success: boolean;
+    applied?: ExpeditionSaveData;
+  } {
+    let parsed: Partial<ExpeditionSaveData> | null = null;
+    try {
+      parsed = typeof data === 'string' ? (JSON.parse(data) as Partial<ExpeditionSaveData>) : data;
+    } catch {
+      return { success: false };
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      return { success: false };
+    }
+
+    // 1. Inventory & clothing
+    if (parsed.inventory && parsed.inventory.items && typeof parsed.inventory.items === 'object') {
+      const itemsMap = this.inventory.items as unknown as Record<string, number>;
+      for (const key of Object.keys(itemsMap)) {
+        itemsMap[key] = 0;
+      }
+      for (const [k, v] of Object.entries(parsed.inventory.items)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          itemsMap[k] = Math.floor(v);
+        }
+      }
+      const eq = parsed.inventory.equippedTool;
+      if (eq && (eq === 'hands' || this.getItemCount(eq as ItemId) > 0)) {
+        this.inventory.equippedTool = eq;
+      } else {
+        this.inventory.equippedTool = 'hands';
+      }
+      this.inventory.bowDrawAmount = 0;
+      this.inventory.activePlacement = null;
+    }
+
+    // 2. Clothing
+    this.clothing = {
+      deer_cloak: Boolean(parsed.clothing?.deer_cloak || this.getItemCount('deer_cloak') > 0),
+      alpine_poncho: Boolean(parsed.clothing?.alpine_poncho || this.getItemCount('alpine_poncho') > 0),
+      fur_wrap: Boolean(parsed.clothing?.fur_wrap || this.getItemCount('fur_wrap') > 0),
+    };
+
+    // 3. Canteen (boiled vs creek vs raw lake water)
+    if (parsed.canteen && Array.isArray(parsed.canteen.waterTypes)) {
+      this.canteenWaterTypes = parsed.canteen.waterTypes
+        .filter((k): k is CanteenWaterKind => k === 'boiled' || k === 'creek' || k === 'lake')
+        .slice(0, this.maxCanteenCharges);
+      this.syncCanteenCountsFromTypes();
+    } else if (parsed.canteen && typeof parsed.canteen.charges === 'number') {
+      const total = clamp(Math.round(parsed.canteen.charges), 0, this.maxCanteenCharges);
+      const raw = clamp(Math.round(parsed.canteen.rawCharges ?? 0), 0, total);
+      const arr: CanteenWaterKind[] = [];
+      for (let i = 0; i < total - raw; i++) arr.push('boiled');
+      for (let i = 0; i < raw; i++) arr.push('lake');
+      this.canteenWaterTypes = arr;
+      this.syncCanteenCountsFromTypes();
+    } else {
+      this.canteenWaterTypes = [];
+      this.syncCanteenCountsFromTypes();
+    }
+
+    // 4. Vitals
+    if (parsed.vitals && typeof parsed.vitals === 'object') {
+      const pv = parsed.vitals;
+      if (typeof pv.health === 'number' && Number.isFinite(pv.health)) {
+        this.vitals.health = clamp(pv.health, 1, this.vitals.maxHealth);
+      }
+      if (typeof pv.stamina === 'number' && Number.isFinite(pv.stamina)) {
+        this.vitals.stamina = clamp(pv.stamina, 0, this.vitals.maxStamina);
+        this.vitals.exhausted = this.vitals.stamina <= 3.5;
+      }
+      if (typeof pv.warmth === 'number' && Number.isFinite(pv.warmth)) {
+        this.vitals.warmth = clamp(pv.warmth, 0, this.vitals.maxWarmth);
+        this.vitals.freezing = this.vitals.warmth < 22;
+      }
+      if (typeof pv.hunger === 'number' && Number.isFinite(pv.hunger)) {
+        this.vitals.hunger = clamp(pv.hunger, 0, 100);
+      }
+      if (typeof pv.thirst === 'number' && Number.isFinite(pv.thirst)) {
+        this.vitals.thirst = clamp(pv.thirst, 0, 100);
+      }
+      if (typeof pv.breath === 'number' && Number.isFinite(pv.breath)) {
+        this.vitals.breath = clamp(pv.breath, 0, 100);
+      }
+    }
+    if (typeof parsed.wetness === 'number' && Number.isFinite(parsed.wetness)) {
+      this.wetnessLevel = clamp(parsed.wetness, 0, 1);
+      this.vitals.isWet = this.wetnessLevel > 0.22;
+    }
+
+    // 5. Structures
+    this.structures = [];
+    if (Array.isArray(parsed.structures)) {
+      for (const s of parsed.structures) {
+        if (!s || typeof s.x !== 'number' || typeof s.z !== 'number') continue;
+        if (s.type !== 'campfire' && s.type !== 'shelter' && s.type !== 'cairn') continue;
+        this.structures.push({
+          id: s.id || `struct_${s.type}_${this.structureSeq++}`,
+          type: s.type,
+          x: s.x,
+          y: typeof s.y === 'number' && Number.isFinite(s.y) ? s.y : this.terrain?.getHeight(s.x, s.z) ?? 0,
+          z: s.z,
+          rotationY: typeof s.rotationY === 'number' ? s.rotationY : 0,
+          fuel: clamp(typeof s.fuel === 'number' ? s.fuel : s.type === 'campfire' ? 0.7 : 0, 0, 1),
+          lit: Boolean(s.lit),
+          warmthRadius: typeof s.warmthRadius === 'number' ? s.warmthRadius : s.type === 'campfire' ? 7.4 : s.type === 'shelter' ? 3.4 : 0,
+          heatOutput: clamp(typeof s.heatOutput === 'number' ? s.heatOutput : s.lit ? 0.85 : 0, 0, 1),
+        });
+      }
+    }
+
+    // 6. Landmarks (mutate live shared landmarks in place!)
+    if (Array.isArray(parsed.discoveredLandmarkIds)) {
+      const discSet = new Set(parsed.discoveredLandmarkIds);
+      for (const lm of this.landmarks) {
+        lm.discovered = discSet.has(lm.id);
+      }
+    }
+
+    this.rustCacheOpened = Boolean(parsed.rustCacheOpened);
+    this.summitBeaconLit = Boolean(parsed.summitBeaconLit);
+    this.craftedStructuresCount = Math.max(
+      this.structures.length,
+      typeof parsed.craftedStructuresCount === 'number' ? Math.floor(parsed.craftedStructuresCount) : 0
+    );
+    this.daysSurvived = Math.max(
+      1,
+      typeof parsed.daysSurvived === 'number'
+        ? Math.floor(parsed.daysSurvived)
+        : typeof parsed.dayCount === 'number'
+          ? Math.floor(parsed.dayCount)
+          : 1
+    );
+    if (typeof parsed.weatherLocked === 'boolean') {
+      this.weatherLocked = parsed.weatherLocked;
+      this.dynamicWeatherEnabled = !parsed.weatherLocked;
+    }
+    if (parsed.currentFrontWeather) {
+      this.currentFrontWeather = parsed.currentFrontWeather;
+      this.lastObservedWeather = parsed.weather ?? parsed.currentFrontWeather;
+    }
+    this.gameplayActive = true;
+    this.elapsedPlayTime = SPAWN_INTERACTION_GRACE_SECONDS + 1.0; // Restored saves skip spawn silence!
+
+    return {
+      success: true,
+      applied: this.serializeSave({
+        timeOfDay: parsed.timeOfDay,
+        weather: parsed.weather,
+        weatherIntensity: parsed.weatherIntensity,
+        wetness: parsed.wetness,
+        player: parsed.player,
+      }),
+    };
+  }
+
+  public saveToStorage(
+    extra?: Partial<Pick<ExpeditionSaveData, 'timeOfDay' | 'weather' | 'weatherIntensity' | 'wetness' | 'player'>>
+  ): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    try {
+      const payload = this.serializeSave(extra);
+      localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public loadFromStorage(): { success: boolean; applied?: ExpeditionSaveData } {
+    if (typeof localStorage === 'undefined') return { success: false };
+    try {
+      const raw = localStorage.getItem(SAVE_STORAGE_KEY);
+      if (!raw) return { success: false };
+      return this.applySave(raw);
+    } catch {
+      return { success: false };
+    }
+  }
+
+  public hasStoredSave(): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    try {
+      const raw = localStorage.getItem(SAVE_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Partial<ExpeditionSaveData>;
+      return Boolean(parsed && typeof parsed === 'object' && parsed.vitals);
+    } catch {
+      return false;
+    }
+  }
+
+  public clearStoredSave(): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.removeItem(SAVE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
   }
 
   public notify(
@@ -623,7 +1108,7 @@ export class SurvivalSystem {
     const recipe = EXTENDED_RECIPE_BY_ID[recipeId as AnyRecipeId];
     if (!recipe) return '未知配方';
 
-    if (recipe.isClothing && recipe.outputItem) {
+    if ((recipe.isClothing || CLOTHING_IDS.includes(recipeId as ClothingItemId)) && recipe.outputItem) {
       const clothId = recipe.outputItem as ClothingItemId;
       if (this.clothing[clothId] || this.getItemCount(clothId) > 0) {
         return '已穿戴此衣物';
@@ -667,8 +1152,16 @@ export class SurvivalSystem {
 
     const blockReason = this.getCraftBlockReason(recipeId, nearestFireDist, nearestFireLit);
     if (blockReason) {
-      this.notify(`无法制作「${recipe.name}」`, 'warning', blockReason);
-      return { success: false, reason: blockReason };
+      const isWornClothing = blockReason === '已穿戴此衣物';
+      if (isWornClothing && recipe.outputItem && CLOTHING_IDS.includes(recipe.outputItem as ClothingItemId)) {
+        const clothId = recipe.outputItem as ClothingItemId;
+        this.clothing[clothId] = true;
+        const meta = CLOTHING_DISPLAY_META[clothId];
+        this.notify(`已穿戴「${meta.name}」`, 'info', `无需重复制作 · ${meta.bonusSummary}`);
+      } else {
+        this.notify(`无法制作「${recipe.name}」`, 'warning', blockReason);
+      }
+      return { success: false, reason: blockReason, alreadyOwned: isWornClothing };
     }
 
     // Deduct costs
@@ -687,10 +1180,11 @@ export class SurvivalSystem {
       this.pendingPlacementCosts = paidCosts;
       this.inventory.activePlacement = recipe.createsStructure;
       this.lastActivePlacement = recipe.createsStructure;
+      this.placementYawOffset = 0;
       this.notify(
         `已备妥「${recipe.name}」`,
         'success',
-        '返回世界后左键放置于平坦地面 · [Q] 取消并退还材料'
+        '返回世界后左键放置于平坦空地 · [R] 旋转 · [Q / 右键] 取消并退还材料'
       );
       return { success: true, structureToPlace: recipe.createsStructure };
     }
@@ -704,31 +1198,30 @@ export class SurvivalSystem {
       } else if (recipeId === 'bow' && this.inventory.equippedTool === 'hands') {
         this.inventory.equippedTool = 'bow';
       } else if (recipeId === 'canteen') {
-        this.canteenCharges = this.maxCanteenCharges;
-        this.syncInventoryCanteenField();
-        this.notify('制作完成：水壶', 'success', `获得水壶×1 · 已装满洁净水 (${this.canteenCharges}/${this.maxCanteenCharges})`);
-        return { success: true, refilledCanteen: true };
+        // Newly crafted canteen starts empty (0/3) so players fill at lake/creek and experience boiling at campfire!
+        this.canteenWaterTypes = [];
+        this.syncCanteenCountsFromTypes();
+        this.notify('制作完成：水壶', 'success', '获得水壶×1 · 可前往湖畔或山溪按 [E] 装水，并在营火旁煮沸净水');
+        return { success: true, refilledCanteen: false };
       } else if (recipeId === 'boiled_water') {
-        // Boiling lake water at a lit campfire produces boiled_water AND refills safe water in the canteen!
-        this.canteenCharges = this.maxCanteenCharges;
-        this.syncInventoryCanteenField();
-        this.vitals.warmth = clamp(this.vitals.warmth + 4, 0, this.vitals.maxWarmth);
+        // Boiling at a lit campfire purifies raw lake water in canteen into crisp boiled water (3/3) AND yields boiled_water×1!
+        const hadRaw = this.canteenRawCharges > 0;
+        this.canteenWaterTypes = ['boiled', 'boiled', 'boiled'];
+        this.syncCanteenCountsFromTypes();
+        this.rawWaterChillCount = 0;
+        this.vitals.warmth = clamp(this.vitals.warmth + 6, 0, this.vitals.maxWarmth);
         this.notify(
-          '煮沸湖水并灌满水壶',
+          hadRaw ? '生湖水已彻底煮沸净化' : '煮沸湖水并灌满水壶',
           'success',
-          `获得煮沸净水×${qty} · 水壶已注满安全温水 (${this.canteenCharges}/${this.maxCanteenCharges})`
+          `获得煮沸净水×${qty} (+48 水分/+6 生命/+6 体温) · 水壶已注满洁净温水 (${this.canteenCharges}/${this.maxCanteenCharges})`
         );
         return { success: true, refilledCanteen: true };
       } else if (recipe.isClothing) {
         const clothId = recipe.outputItem as ClothingItemId;
         this.clothing[clothId] = true;
         this.vitals.warmth = clamp(this.vitals.warmth + 8, 0, this.vitals.maxWarmth);
-        const bonuses = CLOTHING_BONUSES[clothId];
-        const bonusText =
-          bonuses.rainProtection >= 0.5
-            ? `防雨 ${Math.round(bonuses.rainProtection * 100)}% · 保暖 +${bonuses.warmthRetentionC}°C`
-            : `保暖 +${bonuses.warmthRetentionC}°C · 风寒减免 ${Math.round(bonuses.windResist * 100)}%`;
-        this.notify(`已穿戴「${recipe.name}」`, 'success', bonusText);
+        const meta = CLOTHING_DISPLAY_META[clothId];
+        this.notify(`已穿戴「${meta.name}」`, 'success', meta.bonusSummary);
         return { success: true, craftedClothing: clothId };
       } else if (recipeId === 'herb_poultice') {
         this.vitals.health = clamp(this.vitals.health + 30, 0, this.vitals.maxHealth);
@@ -756,13 +1249,16 @@ export class SurvivalSystem {
     }
     this.inventory.activePlacement = null;
     this.lastActivePlacement = null;
+    this.placementYawOffset = 0;
     this.notify('已取消建造', 'info', '材料已退回背包');
   }
 
   public getStructurePreviewPos(
     playerPos: Vec3,
     lookDir: Vec3,
-    terrain: ITerrainSystem
+    terrain: ITerrainSystem,
+    trees?: TreeInstance[],
+    extraRotationY?: number
   ): StructurePreview {
     const placing = this.inventory.activePlacement ?? 'campfire';
     const hLen = Math.hypot(lookDir.x, lookDir.z);
@@ -777,18 +1273,26 @@ export class SurvivalSystem {
     pz = clamp(pz, -(WORLD_CONFIG.HALF_SIZE - 6), WORLD_CONFIG.HALF_SIZE - 6);
     const py = terrain.getHeight(px, pz);
 
+    const rotOffset =
+      typeof extraRotationY === 'number' && Number.isFinite(extraRotationY)
+        ? extraRotationY
+        : this.placementYawOffset;
+
     let rotationY: number;
     if (placing === 'shelter') {
-      rotationY = Math.atan2(playerPos.x - px, playerPos.z - pz);
+      rotationY = Math.atan2(playerPos.x - px, playerPos.z - pz) + rotOffset;
     } else {
-      rotationY = Math.atan2(fx, fz);
+      rotationY = Math.atan2(fx, fz) + rotOffset;
     }
 
+    const activeTrees = trees && trees.length > 0 ? trees : this.lastKnownTrees;
     const valid = this.isValidStructurePlacement(
       { x: px, y: Number.isFinite(py) ? py : groundY, z: pz },
       placing,
       playerPos,
-      terrain
+      terrain,
+      activeTrees,
+      rotationY
     );
 
     return {
@@ -803,7 +1307,8 @@ export class SurvivalSystem {
     type: StructureType,
     playerPos: Vec3,
     terrain: ITerrainSystem,
-    trees?: TreeInstance[]
+    trees?: TreeInstance[],
+    rotationY = 0
   ): boolean {
     if (!terrain.isInsideBounds(pos.x, pos.z)) return false;
 
@@ -839,14 +1344,44 @@ export class SurvivalSystem {
     // Avoid landmark monuments (cairn, Surveyor Camp tarp, Frostspire Beacon, Standing Stones center)
     if (Math.hypot(pos.x - SURVEYOR_TARP_POS.x, pos.z - SURVEYOR_TARP_POS.z) < 2.2) return false;
     if (Math.hypot(pos.x - this.lastSummitPos.x, pos.z - this.lastSummitPos.z) < 2.6) return false;
-    if (Math.hypot(pos.x - (-18.5), pos.z - 35.5) < 1.6) return false;
+    if (Math.hypot(pos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, pos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) < 2.4) {
+      return false;
+    }
+    if (Math.hypot(pos.x - OVERLOOK_CAIRN_POS.x, pos.z - OVERLOOK_CAIRN_POS.z) < 1.6) return false;
 
-    // Avoid clipping into standing trees if tree list supplied
-    if (trees && trees.length > 0) {
-      const clearR = type === 'shelter' ? 2.1 : 1.35;
-      for (const t of trees) {
+    // Avoid clipping into standing trees (checks center + shelter corners!) — falls back to lastKnownTrees too!
+    const checkTrees = trees && trees.length > 0 ? trees : this.lastKnownTrees;
+    if (checkTrees.length > 0) {
+      const cosR = Math.cos(rotationY);
+      const sinR = Math.sin(rotationY);
+      const samplePts: Array<[number, number]> =
+        type === 'shelter'
+          ? [
+              [pos.x, pos.z],
+              [pos.x - 1.1 * cosR - 0.95 * sinR, pos.z + 1.1 * sinR - 0.95 * cosR],
+              [pos.x + 1.1 * cosR - 0.95 * sinR, pos.z - 1.1 * sinR - 0.95 * cosR],
+              [pos.x - 1.1 * cosR + 0.95 * sinR, pos.z + 1.1 * sinR + 0.95 * cosR],
+              [pos.x + 1.1 * cosR + 0.95 * sinR, pos.z - 1.1 * sinR + 0.95 * cosR],
+            ]
+          : [[pos.x, pos.z]];
+
+      const clearR = type === 'shelter' ? 1.95 : type === 'campfire' ? 1.35 : 1.25;
+      for (const t of checkTrees) {
         if (t.state !== 'standing') continue;
-        if (Math.hypot(pos.x - t.x, pos.z - t.z) < clearR + Math.min(0.5, t.radius)) {
+        const trunkR = Math.min(0.65, Math.max(0.3, t.radius));
+        for (const [sx, sz] of samplePts) {
+          if (Math.hypot(sx - t.x, sz - t.z) < clearR + trunkR) {
+            return false;
+          }
+        }
+      }
+    }
+
+    // Avoid clipping into large landmark boulders / standing stones
+    if (this.extraPlacementObstacles.length > 0) {
+      const pad = type === 'shelter' ? 1.55 : 0.9;
+      for (const obs of this.extraPlacementObstacles) {
+        if (Math.hypot(pos.x - obs.x, pos.z - obs.z) < pad + obs.radius) {
           return false;
         }
       }
@@ -912,6 +1447,7 @@ export class SurvivalSystem {
     this.craftedStructuresCount += 1;
     this.inventory.activePlacement = null;
     this.lastActivePlacement = null;
+    this.placementYawOffset = 0;
     this.pendingPlacementCosts = null;
 
     if (type === 'campfire') {
@@ -925,12 +1461,172 @@ export class SurvivalSystem {
       );
       this.checkSummitSignalFire(structure.x, structure.y, structure.z);
     } else if (type === 'shelter') {
-      this.notify('木棚庇护所已建成', 'success', '步入棚内可挡风遮雨并反射营火热量');
+      this.notify('木棚庇护所已建成', 'success', '步入棚内按 [E] 可歇息恢复，装备石斧可按 [E] 拆除回收材料');
     } else if (type === 'cairn') {
-      this.notify('石垒路标已筑立', 'success', '雾岭山谷又多了一处归途印记');
+      this.notify('石垒路标已筑立', 'success', '雾岭山谷又多了一处归途印记 · 装备石斧可按 [E] 拆除回收材料');
     }
 
     return structure;
+  }
+
+  /**
+   * Dismantle a built shelter, cairn, or extinguished campfire while holding a stone axe,
+   * refunding half of the construction materials cleanly!
+   */
+  public dismantleStructure(id: string): {
+    success: boolean;
+    structure?: PlacedStructure;
+    refunded?: Partial<Record<AnyItemId, number>>;
+    reason?: string;
+  } {
+    const idx = this.structures.findIndex((s) => s.id === id);
+    if (idx < 0) {
+      return { success: false, reason: '未找到该建筑' };
+    }
+    const st = this.structures[idx];
+    const hasAxe = this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0;
+    if (!hasAxe) {
+      this.notify('需要装备石斧', 'warning', '按 [2] 装备石斧后即可拆除建筑并回收半数材料');
+      return { success: false, reason: '需要装备石斧' };
+    }
+    if (st.type === 'campfire' && st.lit) {
+      this.notify('请先熄灭营火再拆除', 'warning', '靠近营火按 [F] 熄灭余火后即可用石斧清理回收石料与薪柴');
+      return { success: false, reason: '请先熄灭营火' };
+    }
+
+    let refund: Partial<Record<AnyItemId, number>> = {};
+    let name = '建筑';
+    if (st.type === 'shelter') {
+      refund = { wood: 2, stick: 1, stone: 1 };
+      name = '木棚庇护所';
+    } else if (st.type === 'cairn') {
+      refund = { stone: 2, stick: 1 };
+      name = '石垒路标';
+    } else if (st.type === 'campfire') {
+      refund = { wood: 1, stone: 1, stick: 1 };
+      name = '熄灭的营火塘';
+    }
+
+    this.structures.splice(idx, 1);
+    this.fireStokeBoost.delete(st.id);
+    this.fireStormExposure.delete(st.id);
+    for (const [item, qty] of Object.entries(refund) as Array<[AnyItemId, number]>) {
+      this.addItemCount(item, qty);
+    }
+
+    const parts = (Object.entries(refund) as Array<[AnyItemId, number]>).map(
+      ([k, q]) => `${EXTENDED_ITEM_DEFINITIONS[k]?.name ?? k}×${q}`
+    );
+    this.lastActionPulse = { type: 'chop', t: 1 };
+    this.notify(`已拆除${name}`, 'info', `回收半数材料：${parts.join(' · ')}`);
+    return { success: true, structure: st, refunded: refund };
+  }
+
+  /**
+   * Rest & wait inside a built lean-to shelter (or Surveyor Camp canvas tarp):
+   * Restores +25 health, +15 warmth, +25 stamina, dries damp clothing, and advances time toward dawn/dusk!
+   */
+  public restAtShelter(shelterId?: string, atmo?: AtmosphereState): ActionResult | null {
+    if (this.shelterRestCooldown > 0.1) return null;
+
+    const v = this.vitals;
+    v.health = clamp(v.health + 25, 0, v.maxHealth);
+    v.warmth = clamp(v.warmth + 15, 0, v.maxWarmth);
+    v.stamina = clamp(v.stamina + 25, 0, v.maxStamina);
+    v.freezing = v.warmth < 22;
+    v.exhausted = v.stamina <= 3.5;
+    this.wetnessLevel = Math.max(0, this.wetnessLevel - 0.45);
+    v.isWet = this.wetnessLevel > 0.22;
+    this.rawWaterChillCount = Math.max(0, this.rawWaterChillCount - 1);
+
+    // Compute optional time skip: rest toward sunrise (06:45) if evening/night, or toward golden dusk (17:45) if daytime
+    const curHour = atmo ? ((atmo.timeOfDay % 24) + 24) % 24 : 12.0;
+    let targetHour: number;
+    if (curHour >= 16.5 || curHour < 5.2) {
+      targetHour = 6.75; // Rest through cold night into crisp alpine dawn!
+    } else {
+      targetHour = 17.65; // Rest through afternoon into warm golden dusk!
+    }
+    let deltaHours = targetHour - curHour;
+    if (deltaHours < 0) deltaHours += 24;
+    // Cap single rest advance smoothly to 3.5..8.5h
+    const advanceHours = clamp(deltaHours, 2.0, 8.5);
+    this.pendingTimeAdvanceHours = advanceHours;
+    if (atmo) {
+      atmo.timeOfDay = (curHour + advanceHours) % 24;
+    }
+
+    this.shelterRestCooldown = 1.25;
+    this.lastActionPulse = { type: 'eat', t: 1 };
+    this.notify(
+      '在木棚庇护所安稳歇息',
+      'success',
+      '生命 +25 · 体温 +15 · 体力 +25 · 风寒渐退，静候山谷天光流转'
+    );
+
+    const shelter = shelterId ? this.structures.find((s) => s.id === shelterId) : undefined;
+    return {
+      type: 'rest_shelter',
+      targetId: shelterId,
+      advanceTimeHours: advanceHours,
+      targetTimeOfDay: targetHour,
+      sound: 'ui_open',
+      position: shelter ? { x: shelter.x, y: shelter.y, z: shelter.z } : undefined,
+      text: '棚内歇息',
+      subtext: '生命 +25 · 体温 +15',
+    };
+  }
+
+  /**
+   * Direct `[E]` ignition of the ancient Frostspire Summit Beacon brazier at (-64, -78)!
+   * Triggers `summitVictory: true`, clears storms immediately into radiant clear skies, and heals/warms player.
+   */
+  public igniteSummitBeacon(): ActionResult | null {
+    if (this.summitBeaconLit) {
+      this.vitals.warmth = this.vitals.maxWarmth;
+      this.vitals.stamina = this.vitals.maxStamina;
+      return null;
+    }
+
+    this.summitBeaconLit = true;
+    this.discoverLandmark('frostspire_summit');
+    this.vitals.warmth = this.vitals.maxWarmth;
+    this.vitals.health = this.vitals.maxHealth;
+    this.vitals.stamina = this.vitals.maxStamina;
+    this.vitals.freezing = false;
+    this.vitals.exhausted = false;
+    this.wetnessLevel = 0;
+    this.vitals.isWet = false;
+    this.rawWaterChillCount = 0;
+
+    // Immediately clear any storm, rain, snow, mist, or overcast sky break!
+    this.currentFrontWeather = 'clear';
+    this.suggestedWeather = 'clear';
+    this.weatherFrontBlend = 0;
+    this.frontTargetIntensity = 0.14;
+    this.weatherFrontTimer = 240;
+    this.pendingClearStormSky = true;
+    this.isSnowing = false;
+    this.lastActionPulse = { type: 'ignite', t: 1 };
+
+    const sp = this.summitBeaconOverridePos ?? this.lastSummitPos ?? FROSTSPIRE_BEACON_DEFAULT_POS;
+    this.notify(
+      '霜顶烽火已点燃 · 山谷守望者',
+      'discovery',
+      '破云天光倾泻雾岭山谷 · 风暴平息、群山皆见你的光芒！按 [P] 定格电影瞬间'
+    );
+
+    return {
+      type: 'summit_beacon_lit',
+      summitVictory: true,
+      nextWeather: 'clear',
+      weatherIntensity: 0.14,
+      discoveryPos: { x: sp.x, y: sp.y + 1.0, z: sp.z },
+      position: { x: sp.x, y: sp.y, z: sp.z },
+      sound: 'fire_ignite',
+      text: '霜顶烽火已点燃',
+      subtext: '破云天光倾泻雾岭山谷 · 群山皆见你的光芒',
+    };
   }
 
   public stokeCampfire(id: string): boolean {
@@ -1005,8 +1701,8 @@ export class SurvivalSystem {
     if (!def) return false;
 
     if (itemId === 'canteen') {
-      // FIX infinite-drink exploit: drinking from canteen strictly consumes 1 charge (0..3)!
-      if (this.canteenCharges <= 0) {
+      // FIX Unboiled Canteen Water Exploit: distinguish safe boiled water, crisp creek water, & raw lake water!
+      if (this.canteenCharges <= 0 || this.canteenWaterTypes.length === 0) {
         this.notify(
           '水壶已空',
           'warning',
@@ -1014,23 +1710,65 @@ export class SurvivalSystem {
         );
         return false;
       }
-      this.canteenCharges = Math.max(0, this.canteenCharges - 1);
-      this.syncInventoryCanteenField();
-      const canteenThirst = def.edible?.thirst ?? 32;
-      this.vitals.thirst = clamp(this.vitals.thirst + canteenThirst, 0, 100);
-      this.vitals.health = clamp(this.vitals.health + (def.edible?.health ?? 1), 0, this.vitals.maxHealth);
+
+      // Prefer drinking safe boiled water first, then crisp mountain creek water, then raw lake water
+      let pickedIdx = this.canteenWaterTypes.indexOf('boiled');
+      if (pickedIdx < 0) pickedIdx = this.canteenWaterTypes.indexOf('creek');
+      if (pickedIdx < 0) pickedIdx = 0;
+      const kind = this.canteenWaterTypes.splice(pickedIdx, 1)[0] ?? 'lake';
+      this.syncCanteenCountsFromTypes();
       this.lastActionPulse = { type: 'eat', t: 1 };
-      const hint =
-        this.canteenCharges === 0
-          ? '水壶已空 · 可在湖畔或山溪按 [E] 装满'
-          : `水分 +${Math.round(canteenThirst)} · 剩余水量 ${this.canteenCharges}/${this.maxCanteenCharges}`;
-      this.notify('用水壶饮水', this.canteenCharges === 0 ? 'info' : 'success', hint);
+
+      if (kind === 'boiled') {
+        this.vitals.thirst = clamp(this.vitals.thirst + 44, 0, 100);
+        this.vitals.health = clamp(this.vitals.health + 4, 0, this.vitals.maxHealth);
+        this.vitals.warmth = clamp(this.vitals.warmth + 4, 0, this.vitals.maxWarmth);
+        this.rawWaterChillCount = Math.max(0, this.rawWaterChillCount - 1);
+        this.notify(
+          '饮下水壶中的煮沸温水',
+          'success',
+          this.canteenCharges === 0
+            ? '水分 +44 · 生命 +4 · 体温 +4 · 水壶已空'
+            : `水分 +44 · 生命 +4 · 体温 +4 · 剩余水量 ${this.canteenCharges}/${this.maxCanteenCharges}（洁净温水）`
+        );
+        return true;
+      }
+
+      if (kind === 'creek') {
+        // Clear mountain creek water: slightly safer, mild -2 warmth, NO sickness!
+        this.vitals.thirst = clamp(this.vitals.thirst + 34, 0, 100);
+        this.vitals.warmth = clamp(this.vitals.warmth - 2, 0, this.vitals.maxWarmth);
+        this.notify(
+          '饮下高山溪泉',
+          'info',
+          `水分 +34 · 体温 -2（山溪清冽洁净，无不适） · 剩余水量 ${this.canteenCharges}/${this.maxCanteenCharges}`
+        );
+        return true;
+      }
+
+      // RAW LAKE WATER: +24 hydration, causes chill & sickness unless boiled at a lit campfire!
+      this.vitals.thirst = clamp(this.vitals.thirst + 24, 0, 100);
+      this.vitals.health = clamp(this.vitals.health - 6, 0, this.vitals.maxHealth);
+      this.vitals.stamina = clamp(this.vitals.stamina - 15, 0, this.vitals.maxStamina);
+      this.vitals.warmth = clamp(this.vitals.warmth - 6, 0, this.vitals.maxWarmth);
+      this.vitals.perceivedTempC = Math.round((this.vitals.perceivedTempC - 1.5) * 10) / 10;
+      this.rawWaterChillCount += 1;
+      this.notify(
+        '饮下生湖水 · 寒意侵体，久饮易腹泻生病（营火旁煮沸更安全）',
+        'warning',
+        `水分 +24 · 生命 -6 · 体力 -15 · 体温 -6（剩余生水 ${this.canteenCharges}/${this.maxCanteenCharges}，请在营火旁煮沸）`
+      );
       return true;
     }
 
     if (def.wearable) {
       // Clicking wearable in backpack reminds player it is already worn
-      this.notify(`已穿戴「${def.name}」`, 'info', def.description);
+      const meta = CLOTHING_DISPLAY_META[itemId as ClothingItemId];
+      this.notify(
+        `已穿戴「${meta ? meta.name : def.name}」`,
+        'info',
+        meta ? meta.bonusSummary : def.description
+      );
       return false;
     }
 
@@ -1068,46 +1806,62 @@ export class SurvivalSystem {
     // Refill canteen if owned and not already full!
     let refilled = false;
     if (ownsCanteen && this.canteenCharges < this.maxCanteenCharges) {
-      this.canteenCharges = this.maxCanteenCharges;
-      this.syncInventoryCanteenField();
+      const room = this.maxCanteenCharges - this.canteenWaterTypes.length;
+      const waterKind: CanteenWaterKind = source === 'creek' ? 'creek' : 'lake';
+      for (let i = 0; i < room; i++) {
+        this.canteenWaterTypes.push(waterKind);
+      }
+      this.syncCanteenCountsFromTypes();
       refilled = true;
-    }
-
-    const thirstGain = source === 'creek' ? 30 : ownsCanteen ? 30 : 26;
-    const warmthLoss = source === 'creek' ? 1.6 : ownsCanteen ? 1.8 : 2.6;
-
-    this.vitals.thirst = clamp(this.vitals.thirst + thirstGain, 0, 100);
-    this.vitals.warmth = clamp(this.vitals.warmth - warmthLoss, 0, 100);
-    this.vitals.perceivedTempC -= 1.0;
-    this.rawWaterChillCount += 1;
-
-    // Repeatedly drinking raw unboiled lake water without resting induces mild chill/nausea
-    if (!ownsCanteen && this.rawWaterChillCount >= 3) {
-      this.vitals.health = clamp(this.vitals.health - 3, 0, this.vitals.maxHealth);
-      this.vitals.warmth = clamp(this.vitals.warmth - 2.0, 0, 100);
     }
 
     this.lastActionPulse = { type: 'eat', t: 1 };
 
+    if (source === 'creek') {
+      // Clear mountain creek water is safer: mild -2 warmth, NO sickness!
+      const thirstGain = 34;
+      const warmthLoss = 2.0;
+      this.vitals.thirst = clamp(this.vitals.thirst + thirstGain, 0, 100);
+      this.vitals.warmth = clamp(this.vitals.warmth - warmthLoss, 0, this.vitals.maxWarmth);
+      if (refilled) {
+        this.notify(
+          '掬饮山溪清泉并灌满水壶',
+          'success',
+          `水分 +${thirstGain} · 体温 -2 · 水壶已装满洁净溪水 (${this.canteenCharges}/${this.maxCanteenCharges})`
+        );
+      } else {
+        this.notify(
+          '饮下高山溪泉',
+          'info',
+          `水分 +${thirstGain} · 体温 -2（山溪洁净安全，营火煮沸更温润）`
+        );
+      }
+      return true;
+    }
+
+    // Raw Mirrorwater Tarn lake water: +24 thirst, chill & sickness unless boiled at campfire!
+    const thirstGain = 24;
+    this.vitals.thirst = clamp(this.vitals.thirst + thirstGain, 0, 100);
+    this.vitals.health = clamp(this.vitals.health - 5, 0, this.vitals.maxHealth);
+    this.vitals.stamina = clamp(this.vitals.stamina - 12, 0, this.vitals.maxStamina);
+    this.vitals.warmth = clamp(this.vitals.warmth - 6, 0, this.vitals.maxWarmth);
+    this.vitals.perceivedTempC = Math.round((this.vitals.perceivedTempC - 1.5) * 10) / 10;
+    this.rawWaterChillCount += 1;
+
     if (refilled) {
       this.notify(
-        `掬饮${sourceName}并装满水壶`,
-        'success',
-        `水分 +${thirstGain} · 水壶已灌满 (${this.canteenCharges}/${this.maxCanteenCharges})`
-      );
-    } else if (ownsCanteen) {
-      this.notify(
-        `掬饮${sourceName}`,
-        'success',
-        `水分 +${thirstGain} · 水壶已满 (${this.canteenCharges}/${this.maxCanteenCharges}) · 营火旁煮沸更暖`
+        '掬饮镜水生湖水并灌满水壶',
+        'warning',
+        `水分 +24 · 生命 -5 · 体力 -12 · 体温 -6 · 水壶已灌入生湖水 (${this.canteenRawCharges}/${this.maxCanteenCharges})，须在营火旁煮沸`
       );
     } else {
       this.notify(
-        `饮下冰冷${source === 'creek' ? '溪水' : '湖水'}`,
-        'info',
-        `水分 +${thirstGain} · 寒意微侵，制作水壶并在营火旁煮沸更温润安全`
+        '饮下生湖水 · 寒意侵体，久饮易腹泻生病（营火旁煮沸更安全）',
+        'warning',
+        `水分 +24 · 生命 -5 · 体力 -12 · 体温 -6${ownsCanteen ? ` · 水壶已满 (${this.canteenCharges}/${this.maxCanteenCharges})` : ' · 建议制壶并在营火旁煮沸'}`
       );
     }
+    void sourceName;
     return true;
   }
 
@@ -1128,8 +1882,8 @@ export class SurvivalSystem {
     }
     if (this.getItemCount('canteen') === 0) {
       this.setItemCount('canteen', 1);
-      this.canteenCharges = this.maxCanteenCharges;
-      this.syncInventoryCanteenField();
+      this.canteenWaterTypes = ['boiled', 'boiled'];
+      this.syncCanteenCountsFromTypes();
     } else if (this.getItemCount('bow') === 0) {
       this.setItemCount('bow', 1);
     }
@@ -1154,6 +1908,32 @@ export class SurvivalSystem {
     return true;
   }
 
+  /**
+   * Ensure living deer use clean archery HP = 2.0 (never 3-HP bullet sponges!).
+   */
+  public normalizeWildlifeStats(wildlife: WildlifeEntity[]): void {
+    for (const w of wildlife) {
+      if (!w || w.state === 'harvested') continue;
+      if (w.species === 'deer') {
+        if (w.maxHealth !== 2.0) {
+          w.maxHealth = 2.0;
+          if (w.state !== 'dead') {
+            w.health = w.health > 2.0 ? 2.0 : clamp(w.health, 0.1, 2.0);
+          } else {
+            w.health = 0;
+          }
+        } else if (w.state !== 'dead' && w.health > 2.0) {
+          w.health = 2.0;
+        }
+      } else if (w.species === 'fish' || w.species === 'bird') {
+        if (w.maxHealth !== 1) {
+          w.maxHealth = 1;
+          if (w.state !== 'dead') w.health = clamp(w.health, 0.1, 1);
+        }
+      }
+    }
+  }
+
   public updateInteractionTarget(
     playerPos: Vec3,
     lookDir: Vec3,
@@ -1162,26 +1942,47 @@ export class SurvivalSystem {
     wildlife: WildlifeEntity[],
     rustCachePos: Vec3,
     terrain: ITerrainSystem,
-    retrievableArrows?: RetrievableArrowLike[]
+    retrievableArrows?: RetrievableArrowLike[],
+    elapsed?: number
   ): InteractionTarget | null {
+    // ZERO frame-1 spawn popup: enforce >= 2.5s spawn interaction grace!
+    const activeElapsed = typeof elapsed === 'number' ? elapsed : this.lastElapsed;
+    if (
+      (typeof elapsed === 'number' && elapsed < SPAWN_INTERACTION_GRACE_SECONDS) ||
+      (this.gameplayActive && this.elapsedPlayTime < SPAWN_INTERACTION_GRACE_SECONDS)
+    ) {
+      return null;
+    }
+
+    if (trees && trees.length > 0) {
+      this.lastKnownTrees = trees;
+    }
+
     const look = this.normalize(lookDir);
     let bestTarget: InteractionTarget | null = null;
     let bestScore = -Infinity;
 
     const consider = (target: InteractionTarget, coneDot: number, maxReach: number, priorityBonus: number) => {
       if (target.distance > maxReach) return;
-      const minDot = target.distance < 1.45 ? 0.16 : 0.54;
-      if (coneDot < minDot) return;
-      const score = coneDot * 3.2 - target.distance * 0.42 + priorityBonus;
+      const isCloseIntimate =
+        target.distance < 1.85 &&
+        (target.id.startsWith('struct_shelter_') ||
+          target.id === 'landmark_frostspire_beacon' ||
+          target.id === 'landmark_frostspire_beacon_lit');
+      const minDot = isCloseIntimate ? -0.5 : target.distance < 1.45 ? 0.16 : 0.54;
+      if (!isCloseIntimate && coneDot < minDot) return;
+      const score = Math.max(0, coneDot) * 3.2 - target.distance * 0.42 + priorityBonus;
       if (score > bestScore) {
         bestScore = score;
         bestTarget = target;
       }
     };
 
-    const arrowsList = retrievableArrows ?? this.retrievableArrowsProvider?.() ?? [];
+    const arrowsList =
+      retrievableArrows ?? this.retrievableArrowsProvider?.() ?? this.lastRetrievableArrows;
+    this.lastRetrievableArrows = arrowsList;
 
-    // 0. Retrievable stuck arrows embedded in trees or ground!
+    // 0. Retrievable stuck arrows embedded in trees, rocks, logs, structures or ground!
     for (const a of arrowsList) {
       if (a.retrieved) continue;
       const dx = a.pos.x - playerPos.x;
@@ -1190,12 +1991,20 @@ export class SurvivalSystem {
       const dist = Math.hypot(dx, dy, dz);
       if (dist <= 2.85) {
         const dot = this.dotDir(dx, dy, dz, look);
+        const sub =
+          a.surface === 'tree'
+            ? '钉入树干/木桩的箭矢 · 可拔回复用'
+            : a.surface === 'rock'
+              ? '嵌入岩石的箭矢 · 可拔回复用'
+              : a.surface === 'log'
+                ? '钉入倒木的箭矢 · 可拔回复用'
+                : '插入地面的箭矢 · 可回收';
         consider(
           {
             type: 'resource',
             id: `arrow_pickup_${a.id}`,
             label: '嵌入的燧石箭矢',
-            sublabel: a.surface === 'tree' ? '钉入树干的箭矢 · 可拔回复用' : '插入地面的箭矢 · 可回收',
+            sublabel: sub,
             actionHint: '[E] 拔回箭矢 (+1)',
             distance: dist,
           },
@@ -1206,7 +2015,60 @@ export class SurvivalSystem {
       }
     }
 
-    // 0b. Undiscovered Overlook Cairn [E] inspect near trailhead
+    // 0b. Ancient Frostspire Summit Beacon brazier (-64, -78) within 4.5m -> direct `[E] 点燃霜顶烽火台`!
+    const summitTargets: Vec3[] = [FROSTSPIRE_BEACON_DEFAULT_POS];
+    if (this.summitBeaconOverridePos) summitTargets.push(this.summitBeaconOverridePos);
+    if (this.lastSummitPos && Math.hypot(this.lastSummitPos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, this.lastSummitPos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) > 0.8) {
+      summitTargets.push(this.lastSummitPos);
+    }
+    let bestSummitDist = 999;
+    let activeSummitPos: Vec3 | null = null;
+    for (const sp of summitTargets) {
+      const dh = Math.hypot(playerPos.x - sp.x, playerPos.z - sp.z);
+      const dy = Math.abs(playerPos.y - sp.y);
+      if (dh <= 4.5 && dy <= 4.8 && dh < bestSummitDist) {
+        bestSummitDist = dh;
+        activeSummitPos = sp;
+      }
+    }
+    if (activeSummitPos) {
+      const dx = activeSummitPos.x - playerPos.x;
+      const dy = activeSummitPos.y + 0.85 - (playerPos.y + 1.45);
+      const dz = activeSummitPos.z - playerPos.z;
+      const dist = Math.hypot(dx, dy, dz);
+      const dot = this.dotDir(dx, dy, dz, look);
+      if (!this.summitBeaconLit) {
+        consider(
+          {
+            type: 'structure',
+            id: 'landmark_frostspire_beacon',
+            label: '霜顶古烽火台',
+            sublabel: '霜顶主峰古老烽火祭坛 · 亲手点燃将刺破风暴、照亮整座雾岭山谷',
+            actionHint: '[E] 点燃霜顶烽火台',
+            distance: dist,
+          },
+          Math.max(0.32, dot),
+          4.5,
+          1.15
+        );
+      } else {
+        consider(
+          {
+            type: 'structure',
+            id: 'landmark_frostspire_beacon_lit',
+            label: '熊熊燃烧的霜顶烽火',
+            sublabel: '山谷守望者 · 烽火已点亮整座雾岭荒野，群山皆见你的光芒',
+            actionHint: '[E] 守望山谷 (恢复体温)',
+            distance: dist,
+          },
+          Math.max(0.25, dot),
+          4.5,
+          0.25
+        );
+      }
+    }
+
+    // 0c. Undiscovered Overlook Cairn [E] inspect near trailhead
     const cairnLm = this.landmarks.find((l) => l.id === 'overlook_cairn' && !l.discovered);
     if (cairnLm) {
       const cx = -18.5;
@@ -1256,34 +2118,48 @@ export class SurvivalSystem {
       }
     }
 
-    // 2. Harvestable downed wildlife (deer & fallen birds!)
+    // 2. Harvestable downed wildlife (deer, fallen birds & floating dead lake fish!)
     for (const w of wildlife) {
       if (w.harvested || w.state !== 'dead') continue;
-      if (w.species !== 'deer' && w.species !== 'bird') continue;
+      if (w.species !== 'deer' && w.species !== 'bird' && w.species !== 'fish') continue;
       const dx = w.x - playerPos.x;
-      const dy = w.y + (w.species === 'deer' ? 0.6 : 0.25) - (playerPos.y + 1.45);
+      const dy = w.y + (w.species === 'deer' ? 0.6 : w.species === 'fish' ? 0.12 : 0.25) - (playerPos.y + 1.35);
       const dz = w.z - playerPos.z;
       const dist = Math.hypot(dx, dy, dz);
-      const maxR = w.species === 'deer' ? 3.4 : 2.8;
+      const maxR = w.species === 'deer' ? 3.4 : 3.2;
       if (dist <= maxR) {
         const dot = this.dotDir(dx, dy, dz, look);
+        let label = '林鹿猎物';
+        let sublabel = '可剥取生肉×3 · 鹿皮×2 · 草药×1';
+        let actionHint = '[E] 处理猎物';
+        if (w.species === 'bird') {
+          label = '山鸟猎物';
+          sublabel = '可拾取山禽肉×2';
+          actionHint = '[E] 拾取山鸟';
+        } else if (w.species === 'fish') {
+          label = '漂浮的死湖鱼';
+          sublabel = '刚猎获的冰湖鲜鱼 · 可捞起在营火旁烤制烤湖鱼';
+          actionHint = '[E] 捞起鲜湖鱼 (+1)';
+        }
         consider(
           {
             type: 'wildlife',
             id: w.id,
-            label: w.species === 'deer' ? '林鹿猎物' : '山鸟猎物',
-            sublabel: w.species === 'deer' ? '可剥取生肉×3 · 鹿皮×2 · 草药×1' : '可拾取山禽肉×2',
-            actionHint: w.species === 'deer' ? '[E] 处理猎物' : '[E] 拾取山鸟',
+            label,
+            sublabel,
+            actionHint,
             distance: dist,
           },
           dot,
           maxR,
-          0.84
+          w.species === 'fish' ? 0.9 : 0.84
         );
       }
     }
 
-    // 3. Placed structures (campfires, shelters, cairns)
+    // 3. Placed structures (campfires, shelters with rest & axe dismantle, cairns with axe dismantle)
+    const hasAxe = this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0;
+    const hasStick = this.getItemCount('stick') >= 1;
     for (const s of this.structures) {
       const dx = s.x - playerPos.x;
       const dy = s.y + 0.5 - (playerPos.y + 1.45);
@@ -1296,14 +2172,27 @@ export class SurvivalSystem {
         const fuelPct = Math.round(s.fuel * 100);
         const sheltered = this.isPositionSheltered(s);
         const label = s.lit ? (sheltered ? '棚下营火' : '燃烧的营火') : '熄灭的营火堆';
-        const weakening = s.lit && !sheltered && this.currentFrontWeather === 'rain';
+        const weakening =
+          s.lit &&
+          !sheltered &&
+          (this.currentFrontWeather === 'rain' || this.currentFrontWeather === 'storm');
         const sublabel = s.lit
-          ? weakening
-            ? `雨中火势减弱 · 燃料 ${fuelPct}%`
-            : `燃料 ${fuelPct}% · ${sheltered ? '避雨稳燃' : '温暖宜人'}`
+          ? this.canteenRawCharges > 0 && hasStick
+            ? `燃料 ${fuelPct}% · 水壶含生湖水，可直接煮沸净化`
+            : weakening
+              ? `雨中火势减弱 · 燃料 ${fuelPct}%`
+              : `燃料 ${fuelPct}% · ${sheltered ? '避雨稳燃' : '温暖宜人'}`
           : `余薪 ${fuelPct}% · 未点燃`;
-        const actionHint = s.lit ? '[E] 添柴 (+燃料)' : '[E] 击石点燃营火';
-        const secondaryHint = s.lit ? '[F] 熄灭营火' : '[F] 快速点燃';
+        const actionHint = !s.lit
+          ? '[E] 击石点燃营火'
+          : this.canteenRawCharges > 0 && hasStick
+            ? '[E] 营火煮沸水壶 (耗1枯枝)'
+            : '[E] 添柴 (+燃料)';
+        const secondaryHint = !s.lit
+          ? hasAxe
+            ? '[F] 点燃 · 斧按 [E] 拆除'
+            : '[F] 快速点燃'
+          : '[F] 熄灭营火';
         consider(
           {
             type: 'structure',
@@ -1321,18 +2210,31 @@ export class SurvivalSystem {
         );
       } else if (s.type === 'shelter') {
         const inside = this.isInsideShelterVolume(playerPos, s);
+        let sublabel = '步入棚内可避风遮雨与聚热';
+        let actionHint = '从正面步入木棚避风';
+        let secondaryHint: string | undefined;
+        if (inside) {
+          sublabel = '正处庇护所内 · 已阻挡山风冷雨，可歇息恢复';
+          actionHint = '[E] 棚内歇息 (恢复 +25 生命 / +15 体温)';
+          secondaryHint = hasAxe ? '[F] 拆除木棚 (返还半数材料)' : undefined;
+        } else if (hasAxe) {
+          sublabel = '手持石斧可拆除回收半数建材';
+          actionHint = '[E] 拆除木棚 (返还原木×2 · 枯枝×1 · 溪石×1)';
+          secondaryHint = '步入棚内按 [E] 歇息恢复';
+        }
         consider(
           {
             type: 'structure',
             id: s.id,
-            label: '木棚庇护所',
-            sublabel: inside ? '正处庇护所内 · 已阻挡山风冷雨' : '步入棚内可避风遮雨与聚热',
-            actionHint: inside ? '[E] 短暂歇息 (恢复体温)' : '从正面步入木棚避风',
+            label: inside ? '木棚庇护所 · 歇息处' : '木棚庇护所',
+            sublabel,
+            actionHint,
+            secondaryHint,
             distance: dist,
           },
           dot,
           3.4,
-          0.35
+          inside ? 0.62 : 0.35
         );
       } else if (s.type === 'cairn') {
         consider(
@@ -1340,8 +2242,8 @@ export class SurvivalSystem {
             type: 'structure',
             id: s.id,
             label: '石垒路标',
-            sublabel: '你亲手垒砌的山径印记',
-            actionHint: '[E] 铭记方位',
+            sublabel: hasAxe ? '手持石斧可拆除回收半数石料' : '你亲手垒砌的山径印记',
+            actionHint: hasAxe ? '[E] 拆除石垒 (返还溪石×2 · 枯枝×1)' : '[E] 铭记方位',
             distance: dist,
           },
           dot,
@@ -1351,9 +2253,43 @@ export class SurvivalSystem {
       }
     }
 
-    // 4. Forageable wilderness resources
+    // 3b. Harvestable felled logs on ground (walk up to fallen trunk to split extra firewood!)
+    for (const log of this.felledLogs) {
+      if (log.harvested) continue;
+      const midX = (log.x + log.endX) * 0.5;
+      const midZ = (log.z + log.endZ) * 0.5;
+      const dx = midX - playerPos.x;
+      const dy = log.y + 0.35 - (playerPos.y + 1.35);
+      const dz = midZ - playerPos.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist <= 3.2) {
+        const dot = this.dotDir(dx, dy, dz, look);
+        consider(
+          {
+            type: 'resource',
+            id: `felled_log_${log.id}`,
+            label: `倒伏的${treeSpeciesName(log.species)}原木`,
+            sublabel: '坚实倒木实体 · 可截取额外原木与枯枝',
+            actionHint: '[E] 截取倒木薪柴 (+1 原木 +2 枯枝)',
+            distance: dist,
+          },
+          dot,
+          3.2,
+          0.65
+        );
+      }
+    }
+
+    // 4. Forageable wilderness resources (suppress frame-1 spawn pebble right at (-14, 38)!)
+    const stillAtSpawn =
+      !this.movedFromSpawn &&
+      Math.hypot(playerPos.x - this.spawnAnchor.x, playerPos.z - this.spawnAnchor.z) < 2.4 &&
+      this.elapsedPlayTime < 4.5;
     for (const r of resources) {
       if (r.collected || r.kind === 'rust_cache') continue;
+      if (stillAtSpawn && r.kind === 'stone' && Math.hypot(r.x - this.spawnAnchor.x, r.z - this.spawnAnchor.z) < 3.6) {
+        continue;
+      }
       const dx = r.x - playerPos.x;
       const dy = r.y + 0.32 - (playerPos.y + 1.45);
       const dz = r.z - playerPos.z;
@@ -1377,7 +2313,6 @@ export class SurvivalSystem {
     }
 
     // 5. Choppable standing trees
-    const hasAxe = this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0;
     for (const t of trees) {
       if (t.state !== 'standing' || t.health <= 0.001 || !t.isChoppable) continue;
       const dx = t.x - playerPos.x;
@@ -1428,19 +2363,25 @@ export class SurvivalSystem {
           waterHit.checkZ - playerPos.z
         )
       );
+      const isLake = waterHit.source === 'lake';
+      const rawTag = isLake && (needsRefill || !ownsCanteen) ? '（生湖水，营火煮沸更安全）' : '';
       consider(
         {
           type: 'water',
           id: waterHit.source === 'creek' ? 'creek_water' : 'lake_water',
           label: waterHit.source === 'creek' ? '雾岭山溪' : '镜水冰湖',
           sublabel: ownsCanteen
-            ? `冰川融水 · 水壶水量 ${this.canteenCharges}/${this.maxCanteenCharges}`
-            : '冰川融水 · 清澈冰冷（建议制壶煮沸）',
+            ? isLake && this.canteenRawCharges > 0
+              ? `生湖水 · 水壶生水 ${this.canteenRawCharges}/${this.maxCanteenCharges}（营火旁煮沸安全）`
+              : `冰川融水 · 水壶水量 ${this.canteenCharges}/${this.maxCanteenCharges}`
+            : isLake
+              ? '冰川湖水 · 生冷易侵体，建议制壶并在营火旁煮沸'
+              : '高山溪泉 · 清冽洁净（营火煮沸更温润）',
           actionHint: needsRefill
             ? `[E] 装满水壶并饮水 (${this.canteenCharges}/${this.maxCanteenCharges})`
             : ownsCanteen
               ? `[E] 掬水饮用 (水壶 ${this.canteenCharges}/${this.maxCanteenCharges})`
-              : '[E] 掬水饮用',
+              : `[E] 掬水饮用${rawTag}`,
           secondaryHint: needsRefill ? '[F] 仅灌满水壶' : undefined,
           distance: distToSurface,
         },
@@ -1468,12 +2409,25 @@ export class SurvivalSystem {
   ): ActionResult[] {
     const clampedDt = clamp(dt, 0.001, 0.05);
     this.simTime += clampedDt;
-    this.elapsedPlayTime += clampedDt;
+    if (clampedDt > 0) {
+      this.gameplayActive = true;
+      this.elapsedPlayTime += clampedDt;
+    }
+    this.lastElapsed = elapsed;
+    if (trees && trees.length > 0) {
+      this.lastKnownTrees = trees;
+    }
+    if (retrievableArrows && retrievableArrows.length >= 0) {
+      this.lastRetrievableArrows = retrievableArrows;
+    }
+    this.normalizeWildlifeStats(wildlife);
+
     const results: ActionResult[] = [];
     this.suggestedWeather = null;
 
     if (this.actionCooldown > 0) this.actionCooldown = Math.max(0, this.actionCooldown - clampedDt);
     if (this.arrowWarnCooldown > 0) this.arrowWarnCooldown = Math.max(0, this.arrowWarnCooldown - clampedDt);
+    if (this.shelterRestCooldown > 0) this.shelterRestCooldown = Math.max(0, this.shelterRestCooldown - clampedDt);
     if (this.surveyorShelterNotifyCooldown > 0) {
       this.surveyorShelterNotifyCooldown = Math.max(0, this.surveyorShelterNotifyCooldown - clampedDt);
     }
@@ -1498,6 +2452,7 @@ export class SurvivalSystem {
         this.pendingPlacementCosts = null;
         this.notify('已取消建造，材料已退回背包', 'info');
       }
+      this.placementYawOffset = 0;
       this.lastActivePlacement = null;
     } else if (this.inventory.activePlacement !== this.lastActivePlacement) {
       this.lastActivePlacement = this.inventory.activePlacement;
@@ -1519,7 +2474,7 @@ export class SurvivalSystem {
     this.torchLit = this.inventory.equippedTool === 'torch' && this.getItemCount('torch') > 0;
 
     // Update dynamic weather fronts smoothly unless locked by player
-    this.updateDynamicWeatherFronts(clampedDt, atmo, results);
+    this.updateDynamicWeatherFronts(clampedDt, atmo, player.position.y, results);
 
     // Update campfires (rain weakening / storm extinguishing / shelter protection!)
     this.updateCampfires(clampedDt, player.position, atmo);
@@ -1539,13 +2494,15 @@ export class SurvivalSystem {
       }
     }
 
-    // Emit pending Frostspire Summit beacon event
+    // Emit pending Frostspire Summit beacon event (e.g. from campfire ignition on summit)
     if (this.pendingSummitGlowPos) {
       const glowPos = this.pendingSummitGlowPos;
       this.pendingSummitGlowPos = null;
       results.push({
         type: 'summit_beacon_lit',
         summitVictory: true,
+        nextWeather: 'clear',
+        weatherIntensity: 0.14,
         discoveryPos: { ...glowPos },
         sound: 'discovery',
         position: { ...glowPos },
@@ -1554,15 +2511,16 @@ export class SurvivalSystem {
       });
     }
 
-    // Realistic alpine wilderness thermodynamics & survival vitals
+    // Realistic alpine wilderness thermodynamics & survival vitals (+ automatic snow flurries < 1.8°C!)
     this.updateThermodynamicsAndVitals(clampedDt, elapsed, atmo, player, input);
 
     // Landmark discovery check (synced directly to shared landmarks array, no instant spawn popup!)
     this.checkLandmarkDiscoveries(elapsed, player.position, Boolean(input.interactPressed || input.interact), results);
 
-    // Handle explicit player actions (toggleFire [F], interact [E], chop, forage, drink/refill, retrieve arrow, harvest)
+    // Handle explicit player actions (toggleFire [F], interact [E], chop, forage, drink/refill, retrieve arrow, harvest, dismantle, rest, summit beacon)
     this.handlePlayerActions(
       input,
+      atmo,
       player,
       lookDir,
       trees,
@@ -1573,8 +2531,18 @@ export class SurvivalSystem {
       results
     );
 
-    // If Frostspire Summit Beacon was just lit during a storm/rain, immediately calm the sky into a golden break!
-    if (this.summitBeaconLit && (atmo.weather === 'rain' || atmo.weather === 'storm')) {
+    // If Frostspire Summit Beacon was just lit, IMMEDIATELY clear storm / rain / snow / overcast into clear sky break!
+    if (
+      this.summitBeaconLit &&
+      (this.pendingClearStormSky ||
+        atmo.weather === 'rain' ||
+        atmo.weather === 'storm' ||
+        atmo.weather === 'snow' ||
+        atmo.weather === 'overcast' ||
+        atmo.weather === 'misty')
+    ) {
+      this.pendingClearStormSky = false;
+      this.isSnowing = false;
       this.applyWeatherToAtmosphere(atmo, 'clear', 0.14);
       this.lastObservedWeather = 'clear';
     }
@@ -1587,6 +2555,7 @@ export class SurvivalSystem {
     wildlife: WildlifeEntity[]
   ): ActionResult[] {
     const results: ActionResult[] = [];
+    this.normalizeWildlifeStats(wildlife);
 
     for (const arrow of arrows) {
       if (!arrow.active || arrow.stuck) continue;
@@ -1602,15 +2571,32 @@ export class SurvivalSystem {
 
       for (const w of wildlife) {
         if (w.state === 'dead' || w.state === 'harvested' || w.harvested) continue;
-        // Allow skilled archers to hunt soaring birds too! (removed `if (w.species === 'bird') continue;`)
 
         const targetY = w.species === 'deer' ? w.y + 1.05 : w.y;
-        const hitRadius = w.species === 'deer' ? 1.02 : w.species === 'bird' ? 1.08 : 0.62;
+        const hitRadius = w.species === 'deer' ? 1.02 : w.species === 'bird' ? 1.08 : 0.72;
 
         const distSq = this.segmentPointDistSq(x0, y0, z0, x1, y1, z1, w.x, targetY, w.z);
         if (distSq <= hitRadius * hitRadius) {
-          const dmg = clamp(Math.round(speed * 2.2), 36, 98);
-          w.health = Math.max(0, w.health - dmg);
+          let dmg: number;
+          if (w.species === 'deer') {
+            // Clean archery hunting against deer.health = 2.0!
+            const charge = clamp((speed - 18) / 27, 0.15, 1.0);
+            const inTorso = Math.abs(y1 - (w.y + 1.05)) <= 0.44;
+            if (charge >= 0.76 && inTorso) {
+              // Fully drawn heart/lung shot -> clean skilled one-shot kill on 2.0 HP deer!
+              dmg = 2.05;
+            } else if (charge >= 0.45 && inTorso) {
+              // Solid torso shot -> wounds deer to ~0.75 HP, deer bolts & 2nd shot finishes cleanly!
+              dmg = 1.25;
+            } else {
+              // Glancing graze or hasty snap-shot
+              dmg = clamp(0.78 + charge * 0.45, 0.75, 1.2);
+            }
+          } else {
+            dmg = 1.05;
+          }
+
+          w.health = Math.max(0, Number((w.health - dmg).toFixed(2)));
           this.lastActionPulse = { type: 'hit', t: 1 };
 
           if (w.health <= 0) {
@@ -1618,14 +2604,14 @@ export class SurvivalSystem {
             w.velocityX = 0;
             w.velocityZ = 0;
             if (w.species === 'fish') {
-              w.harvested = true;
-              w.state = 'harvested';
-              this.addItemCount('raw_fish', 1);
-              this.notify('猎获冰湖游鱼', 'success', '获得鲜湖鱼×1 · 可在营火旁烤制烤湖鱼');
+              // Floating dead fish stays on lake surface for player to wade over & press [E] to harvest!
+              w.harvested = false;
+              w.y = Math.max(w.y, WORLD_CONFIG.LAKE_LEVEL + 0.04);
+              this.notify('一箭射中湖鱼！', 'success', '湖鱼已翻白浮上水面，涉水靠近按 [E] 捞起鲜湖鱼');
               results.push({
-                type: 'harvest_wildlife',
+                type: 'hit_wildlife',
                 sound: 'splash',
-                harvestWildlifeId: w.id,
+                targetId: w.id,
                 position: { x: w.x, y: w.y, z: w.z },
                 damage: dmg,
               });
@@ -1640,7 +2626,7 @@ export class SurvivalSystem {
                 damage: dmg,
               });
             } else {
-              this.notify('成功猎获林鹿！', 'success', '靠近猎物按 [E] 可剥取生肉与鹿皮');
+              this.notify('成功猎获林鹿！', 'success', '靠近猎物按 [E] 可剥取生肉×3 · 鹿皮×2 · 草药×1');
               results.push({
                 type: 'hit_wildlife',
                 sound: 'arrow_hit',
@@ -1652,6 +2638,9 @@ export class SurvivalSystem {
             }
           } else {
             w.state = 'fleeing';
+            if (w.species === 'deer') {
+              this.notify('箭矢命中林鹿！', 'info', '受伤林鹿正在逃窜，追踪补射一箭即可猎获');
+            }
             results.push({
               type: 'hit_wildlife',
               sound: 'arrow_hit',
@@ -1765,8 +2754,14 @@ export class SurvivalSystem {
   }
 
   private syncInventoryCanteenField(): void {
-    (this.inventory as InventoryState & { canteenCharges?: number }).canteenCharges =
-      this.canteenCharges;
+    const invExt = this.inventory as InventoryState & {
+      canteenCharges?: number;
+      canteenRawCharges?: number;
+      maxCanteenCharges?: number;
+    };
+    invExt.canteenCharges = this.canteenCharges;
+    invExt.canteenRawCharges = this.canteenRawCharges;
+    invExt.maxCanteenCharges = this.maxCanteenCharges;
   }
 
   private refundCosts(costs: Partial<Record<AnyItemId, number>>): void {
@@ -1777,12 +2772,13 @@ export class SurvivalSystem {
 
   /**
    * Dynamic alpine weather front evolution:
-   * Smoothly transitions Clear → Misty Dawn → Overcast Breeze → Rain Shower → Storm → Clearing
+   * Smoothly transitions Clear → Misty Dawn → Overcast Breeze → Rain / Cold Snow Flurries → Storm → Clearing
    * unless player manually selected/locked weather in settings.
    */
   private updateDynamicWeatherFronts(
     dt: number,
     atmo: AtmosphereState,
+    playerY: number,
     results: ActionResult[]
   ): void {
     // Detect external manual weather switch (e.g. player clicked a preset in Pause Menu or debug API)
@@ -1808,7 +2804,8 @@ export class SurvivalSystem {
 
     this.weatherFrontTimer -= dt;
     if (this.weatherFrontTimer <= 0) {
-      const nextWeather = this.chooseNextWeatherFront(atmo);
+      const estTemp = computeInstantTemperature(atmo, playerY).ambientC;
+      const nextWeather = this.chooseNextWeatherFront(atmo, estTemp, playerY);
       this.currentFrontWeather = nextWeather;
       this.suggestedWeather = nextWeather;
       this.weatherFrontBlend = 0;
@@ -1845,14 +2842,21 @@ export class SurvivalSystem {
     }
   }
 
-  private chooseNextWeatherFront(atmo: AtmosphereState): WeatherType {
+  private chooseNextWeatherFront(atmo: AtmosphereState, ambientTempC: number, playerY: number): WeatherType {
     // Frostspire Summit Beacon calms storms into clear golden sky break!
-    if (this.summitBeaconLit && (this.currentFrontWeather === 'rain' || this.currentFrontWeather === 'storm')) {
+    if (this.summitBeaconLit && (this.currentFrontWeather === 'rain' || this.currentFrontWeather === 'storm' || this.currentFrontWeather === 'snow')) {
       return 'clear';
     }
 
     const h = ((atmo.timeOfDay % 24) + 24) % 24;
     const r = Math.random();
+
+    // Freezing alpine conditions (< 1.8°C, e.g. Frostspire Summit or bitter alpine night) -> 'snow' flurries!
+    if (ambientTempC < 1.8 || (playerY > 24.0 && r < 0.34)) {
+      if (this.currentFrontWeather === 'snow') return r < 0.35 ? 'clear' : r < 0.75 ? 'overcast' : 'snow';
+      if (this.currentFrontWeather === 'clear') return r < 0.45 ? 'snow' : r < 0.78 ? 'overcast' : 'clear';
+      return r < 0.65 ? 'snow' : 'overcast';
+    }
 
     if (h >= 5.4 && h < 8.8) {
       // Dawn / Morning: Clear <-> Misty Dawn <-> Breeze Clouds
@@ -1875,14 +2879,14 @@ export class SurvivalSystem {
       if (this.currentFrontWeather === 'misty') return r < 0.65 ? 'overcast' : 'clear';
       if (this.currentFrontWeather === 'overcast') return r < 0.52 ? 'rain' : r < 0.82 ? 'clear' : 'storm';
       if (this.currentFrontWeather === 'rain') return r < 0.45 ? 'clear' : r < 0.78 ? 'overcast' : 'storm';
-      // Storm clears into rain or clear sky!
       return r < 0.6 ? 'rain' : 'clear';
     }
 
-    // Starry Night: Clear <-> Lake Mist <-> Night Rain
-    if (this.currentFrontWeather === 'clear') return r < 0.62 ? 'misty' : r < 0.84 ? 'rain' : 'clear';
+    // Starry Night: Clear <-> Lake Mist <-> Night Rain (or Snow if freezing!)
+    if (this.currentFrontWeather === 'clear') return r < 0.62 ? 'misty' : r < 0.8 ? 'rain' : 'clear';
     if (this.currentFrontWeather === 'misty') return r < 0.72 ? 'clear' : 'overcast';
     if (this.currentFrontWeather === 'rain') return r < 0.7 ? 'clear' : 'misty';
+    if (this.currentFrontWeather === 'snow') return r < 0.55 ? 'overcast' : 'snow';
     return 'clear';
   }
 
@@ -1898,37 +2902,58 @@ export class SurvivalSystem {
         return 0.76;
       case 'storm':
         return 0.96;
+      case 'snow':
+        return 0.62;
     }
   }
 
   private applyWeatherToAtmosphere(atmo: AtmosphereState, w: WeatherType, intensity: number): void {
+    const atmoExt = atmo as AtmosphereState & { snowIntensity?: number; isSnowing?: boolean; ambientTempC?: number };
     atmo.weather = w;
     atmo.weatherIntensity = clamp(intensity, 0.05, 1);
     if (w === 'clear') {
       atmo.rainIntensity = Math.max(0, atmo.rainIntensity * 0.85);
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
       atmo.cloudCover = Math.min(atmo.cloudCover, 0.3);
       atmo.fogDensity = atmo.isNight ? 0.0045 : atmo.timeOfDay < 7.8 ? 0.0075 : 0.0038;
       atmo.windSpeed = clamp(atmo.windSpeed * 0.9, 0.16, 0.34);
     } else if (w === 'misty') {
       atmo.rainIntensity = 0;
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
       atmo.cloudCover = Math.max(atmo.cloudCover, 0.54);
       atmo.fogDensity = atmo.isNight ? 0.0135 : 0.0165;
       atmo.windSpeed = 0.18;
     } else if (w === 'overcast') {
       atmo.rainIntensity = 0;
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
       atmo.cloudCover = Math.max(atmo.cloudCover, 0.76);
       atmo.fogDensity = 0.009;
       atmo.windSpeed = 0.44;
     } else if (w === 'rain') {
       atmo.rainIntensity = clamp(intensity * 0.92, 0.35, 0.84);
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
       atmo.cloudCover = 0.88;
       atmo.fogDensity = 0.012;
       atmo.windSpeed = 0.62;
     } else if (w === 'storm') {
       atmo.rainIntensity = 1.0;
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
       atmo.cloudCover = 1.0;
       atmo.fogDensity = 0.015;
       atmo.windSpeed = 0.92;
+    } else if (w === 'snow') {
+      // Freezing alpine snow flurries!
+      atmo.rainIntensity = 0;
+      atmoExt.snowIntensity = clamp(intensity, 0.32, 0.95);
+      atmoExt.isSnowing = true;
+      atmo.cloudCover = 0.84;
+      atmo.fogDensity = 0.0135;
+      atmo.windSpeed = 0.56;
     }
   }
 
@@ -1966,6 +2991,12 @@ export class SurvivalSystem {
         return {
           title: '高山雷暴压境！',
           subtext: '狂风骤雨侵袭山谷，尽快寻找庇护所并护好火种',
+          kind: 'warning',
+        };
+      case 'snow':
+        return {
+          title: '寒潮越岭 · 飘起高山细雪',
+          subtext: '气温跌破 1.8°C，风雪掠过松林与霜顶雪脊，注意体温保暖',
           kind: 'warning',
         };
     }
@@ -2076,10 +3107,27 @@ export class SurvivalSystem {
         const stickYield = drop.species === 'snag' ? 3 : 2;
         this.addItemCount('wood', woodYield);
         this.addItemCount('stick', stickYield);
+        const fallingTree = trees.find((t) => t.id === drop.treeId);
+        const len = Math.min(9.5, Math.max(4.2, (fallingTree?.height ?? 8.0) * 0.62));
+        const dirX = fallingTree?.fallDirX || 0.7;
+        const dirZ = fallingTree?.fallDirZ || 0.7;
+        const dl = Math.hypot(dirX, dirZ) || 1;
+        if (this.felledLogs.length >= 24) this.felledLogs.shift();
+        this.felledLogs.push({
+          id: `log_${drop.treeId}_${Math.round(this.simTime * 10)}`,
+          treeId: drop.treeId,
+          x: drop.x,
+          y: drop.y,
+          z: drop.z,
+          endX: drop.x + (dirX / dl) * len,
+          endZ: drop.z + (dirZ / dl) * len,
+          species: drop.species,
+          harvested: false,
+        });
         this.notify(
           '伐木收获',
           'success',
-          `获得原木×${woodYield} · 枯枝×${stickYield}`
+          `获得原木×${woodYield} · 枯枝×${stickYield}（倒木可走近截取额外薪柴）`
         );
         results.push({
           type: 'fell_tree',
@@ -2151,13 +3199,18 @@ export class SurvivalSystem {
     // 3. Warm clothing bonuses
     const clothingBonus = this.getClothingBonuses();
 
-    // 4. Wetness accumulation & drying (blunted by shelter & alpine poncho!)
+    // 4. Wetness accumulation & drying (blunted by shelter, alpine poncho; gentler in snow!)
     const rain = atmo.rainIntensity || 0;
+    const snowInt = (atmo as AtmosphereState & { snowIntensity?: number }).snowIntensity ?? (atmo.weather === 'snow' ? (atmo.weatherIntensity || 0.55) : 0);
     if (player.swimming || atmo.isUnderwater) {
       this.wetnessLevel = clamp(this.wetnessLevel + dt * 0.24, 0, 1);
     } else if (rain > 0.08) {
       const rainShelterFactor = isSheltered ? 0.015 : 0.105 * rain * (1 - clothingBonus.rainProtection);
       this.wetnessLevel = clamp(this.wetnessLevel + dt * rainShelterFactor, 0, 1);
+    } else if (snowInt > 0.08 && atmo.weather === 'snow') {
+      // Dry alpine snow accumulates far less wetness than pouring rain, yet still chills!
+      const snowWetFactor = isSheltered ? 0.004 : 0.032 * snowInt * (1 - clothingBonus.rainProtection * 0.5);
+      this.wetnessLevel = clamp(this.wetnessLevel + dt * snowWetFactor, 0, 1);
     } else {
       const sunDry = !atmo.isNight ? 0.024 + Math.max(0, atmo.sunElevation) * 0.02 : 0.007;
       const windDry = !isSheltered ? atmo.windSpeed * 0.01 : 0;
@@ -2184,6 +3237,40 @@ export class SurvivalSystem {
 
     v.ambientTempC = ambientC;
     v.perceivedTempC = perceivedC;
+
+    // 5b. 'snow' Weather Support: when ambientTempC < 1.8°C (Frostspire Summit or bitter cold),
+    // cold precipitation automatically becomes 'snow' / snow flurries!
+    const atmoExt = atmo as AtmosphereState & { snowIntensity?: number; isSnowing?: boolean; ambientTempC?: number };
+    atmoExt.ambientTempC = ambientC;
+    if (!this.summitBeaconLit) {
+      if (atmo.weather === 'rain' && ambientC < 1.8) {
+        atmo.weather = 'snow';
+        atmo.rainIntensity = 0;
+        this.currentFrontWeather = 'snow';
+        this.isSnowing = true;
+        atmoExt.snowIntensity = clamp((1.8 - ambientC) * 0.2 + 0.55, 0.4, 0.95);
+        atmoExt.isSnowing = true;
+        this.notify('气温跌破 1.8°C · 山雨化为高山飘雪', 'info', '霜顶与雪线寒风卷起细雪，注意防风保暖');
+      } else if (atmo.weather === 'storm' && ambientC < 1.8) {
+        // Freezing alpine thunderstorm -> blizzard snow flurries while keeping storm lightning!
+        this.isSnowing = true;
+        atmoExt.snowIntensity = clamp((1.8 - ambientC) * 0.22 + 0.5, 0.35, 0.95);
+        atmoExt.isSnowing = true;
+      } else if (atmo.weather === 'snow') {
+        this.isSnowing = true;
+        atmo.rainIntensity = 0;
+        atmoExt.snowIntensity = Math.max(atmoExt.snowIntensity ?? 0.55, 0.4);
+        atmoExt.isSnowing = true;
+      } else {
+        this.isSnowing = false;
+        if (typeof atmoExt.snowIntensity === 'number') atmoExt.snowIntensity = 0;
+        atmoExt.isSnowing = false;
+      }
+    } else {
+      this.isSnowing = false;
+      atmoExt.snowIntensity = 0;
+      atmoExt.isSnowing = false;
+    }
 
     // 6. Core warmth (0..100) change (enhanced by clothing warmthRetentionC & chillResist!)
     const chillResist = clothingBonus.chillResist;
@@ -2319,7 +3406,10 @@ export class SurvivalSystem {
     interactPressed: boolean,
     results: ActionResult[]
   ): void {
-    if (elapsed < 2.2) return; // Clean opening vista grace
+    const playElapsed = this.gameplayActive ? this.elapsedPlayTime : elapsed;
+    if (elapsed < SPAWN_INTERACTION_GRACE_SECONDS || playElapsed < SPAWN_INTERACTION_GRACE_SECONDS) {
+      return; // Clean opening vista grace (>= 2.5s)
+    }
 
     for (const lm of this.landmarks) {
       if (lm.discovered) continue;
@@ -2327,7 +3417,7 @@ export class SurvivalSystem {
       // Overlook Cairn sits right at spawn (-14, 38) — require moving >= 5m OR pressing [E] near cairn
       // so there is NEVER a face-blocking instant discovery popup on frame 1!
       if (lm.id === 'overlook_cairn') {
-        const distToCairn = Math.hypot(playerPos.x - (-18.5), playerPos.z - 35.5);
+        const distToCairn = Math.hypot(playerPos.x - OVERLOOK_CAIRN_POS.x, playerPos.z - OVERLOOK_CAIRN_POS.z);
         const pressedInspect = interactPressed && distToCairn <= 4.2;
         const walkedOutAndExplored =
           this.movedFromSpawn &&
@@ -2339,8 +3429,8 @@ export class SurvivalSystem {
         results.push({
           type: 'landmark_discovered',
           targetId: lm.id,
-          discoveryPos: { x: -18.5, y: lm.position.y, z: 35.5 },
-          position: { x: -18.5, y: lm.position.y, z: 35.5 },
+          discoveryPos: { ...OVERLOOK_CAIRN_POS, y: lm.position.y },
+          position: { ...OVERLOOK_CAIRN_POS, y: lm.position.y },
           sound: 'discovery',
           text: lm.name,
           subtext: lm.storyNote,
@@ -2368,8 +3458,24 @@ export class SurvivalSystem {
     }
   }
 
+  private isNearFrostspireBeacon(playerPos: Vec3, maxDist = 4.5): boolean {
+    if (Math.abs(playerPos.y - FROSTSPIRE_BEACON_DEFAULT_POS.y) > 4.8) return false;
+    if (Math.hypot(playerPos.x - FROSTSPIRE_BEACON_DEFAULT_POS.x, playerPos.z - FROSTSPIRE_BEACON_DEFAULT_POS.z) <= maxDist) {
+      return true;
+    }
+    if (
+      this.summitBeaconOverridePos &&
+      Math.abs(playerPos.y - this.summitBeaconOverridePos.y) <= 4.8 &&
+      Math.hypot(playerPos.x - this.summitBeaconOverridePos.x, playerPos.z - this.summitBeaconOverridePos.z) <= maxDist
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   private handlePlayerActions(
     input: PlayerActionInput,
+    atmo: AtmosphereState,
     player: PlayerTransform,
     lookDir: Vec3,
     trees: TreeInstance[],
@@ -2381,6 +3487,7 @@ export class SurvivalSystem {
   ): void {
     const cancel = Boolean(input.cancelPressed);
     const place = Boolean(input.placePressed);
+    const rotate = Boolean(input.rotatePressed);
     const interact = Boolean(input.interactPressed || input.interact);
     const toggleFire = Boolean(input.toggleFirePressed || input.toggleFire);
     const primary = Boolean(input.primaryPressed || input.primaryAction);
@@ -2391,13 +3498,24 @@ export class SurvivalSystem {
       return;
     }
 
-    // 2. Place active structure
+    // Rotate active structure preview 45 degrees with [R]
+    if (this.inventory.activePlacement && rotate) {
+      this.placementYawOffset = (this.placementYawOffset + Math.PI / 4) % (Math.PI * 2);
+    }
+
+    // 2. Place active structure (with explicit standing tree collision check!)
     if (this.inventory.activePlacement && place) {
       const terrain = this.terrain;
       if (!terrain) return;
-      const preview = this.getStructurePreviewPos(player.position, lookDir, terrain);
+      const preview = this.getStructurePreviewPos(
+        player.position,
+        lookDir,
+        terrain,
+        trees,
+        this.placementYawOffset
+      );
       if (!preview.valid) {
-        this.notify('此处无法建造', 'warning', '请寻找平坦干燥的空地，避开湖水、陡坡与树木');
+        this.notify('此处无法建造', 'warning', '请寻找平坦干燥的空地，避开湖水、陡坡与站立树木');
         return;
       }
       const placed = this.placeActiveStructure(preview.pos, preview.rotationY);
@@ -2415,8 +3533,7 @@ export class SurvivalSystem {
 
     if (this.inventory.activePlacement) return;
 
-    // 3. Dedicated [F] Toggle Campfire ignite/extinguish (separate from [E] interact/stoke!)
-    // Also supports [F] quick-refill canteen when standing beside Mirrorwater Tarn / mountain creek!
+    // 3. Dedicated [F] Toggle Campfire ignite/extinguish (or axe-dismantle shelter inside / quick-refill canteen!)
     if (toggleFire) {
       const activeTerrain = this.terrain;
       const target = activeTerrain
@@ -2432,7 +3549,27 @@ export class SurvivalSystem {
           )
         : null;
 
-      if (target && target.type === 'structure' && target.id !== 'landmark_overlook_cairn') {
+      // Allow [F] with axe while inside shelter to dismantle it without conflicting with [E] rest!
+      if (
+        target &&
+        target.type === 'structure' &&
+        this.inventory.equippedTool === 'axe' &&
+        target.id.startsWith('struct_shelter_') &&
+        this.structures.some((s) => s.id === target.id && this.isInsideShelterVolume(player.position, s))
+      ) {
+        const dis = this.dismantleStructure(target.id);
+        if (dis.success && dis.structure) {
+          results.push({
+            type: 'dismantle_structure',
+            dismantledStructureId: dis.structure.id,
+            sound: 'chop_wood',
+            position: { x: dis.structure.x, y: dis.structure.y, z: dis.structure.z },
+          });
+        }
+        return;
+      }
+
+      if (target && target.type === 'structure' && target.id !== 'landmark_overlook_cairn' && !target.id.startsWith('landmark_frostspire_beacon')) {
         const st = this.structures.find((s) => s.id === target.id);
         if (st && st.type === 'campfire') {
           const wasLit = st.lit;
@@ -2496,8 +3633,19 @@ export class SurvivalSystem {
       return;
     }
 
-    // 5. Interact key [E] (forage, harvest, retrieve arrow, drink/refill, stoke campfire, open crate, inspect cairn)
+    // 5. Interact key [E] (ignite Summit Beacon, forage, harvest/dead fish, retrieve arrow, drink/refill, boil/stoke campfire, shelter rest/dismantle, open crate, inspect cairn)
     if (interact) {
+      // 5-0. Direct Frostspire Summit Beacon ignition if standing within 4.5m of (-64, -78) even without exact aim!
+      if (!this.summitBeaconLit && this.isNearFrostspireBeacon(player.position, 4.5)) {
+        const victoryRes = this.igniteSummitBeacon();
+        if (victoryRes) {
+          this.applyWeatherToAtmosphere(atmo, 'clear', 0.14);
+          this.lastObservedWeather = 'clear';
+          results.push(victoryRes);
+        }
+        return;
+      }
+
       const activeTerrain = this.terrain;
       const target = activeTerrain
         ? this.updateInteractionTarget(
@@ -2513,20 +3661,42 @@ export class SurvivalSystem {
         : null;
 
       if (target) {
-        // 5a. Retrieve stuck arrow from tree or ground
+        // 5a. Direct Frostspire Summit Beacon ignition via targeted [E]
+        if (target.id === 'landmark_frostspire_beacon') {
+          const victoryRes = this.igniteSummitBeacon();
+          if (victoryRes) {
+            this.applyWeatherToAtmosphere(atmo, 'clear', 0.14);
+            this.lastObservedWeather = 'clear';
+            results.push(victoryRes);
+          }
+          return;
+        }
+        if (target.id === 'landmark_frostspire_beacon_lit') {
+          this.vitals.warmth = this.vitals.maxWarmth;
+          this.vitals.stamina = this.vitals.maxStamina;
+          this.notify('守望霜顶烽火 · 雾岭山谷', 'info', '烽火温热周身 · 按 [P] 开启电影摄影定格山谷全景');
+          return;
+        }
+
+        // 5b. Retrieve stuck arrow from tree, rock, log or ground -> IMMEDIATELY hides mesh & triggers pull animation!
         if (target.id.startsWith('arrow_pickup_')) {
           const arrowId = target.id.slice('arrow_pickup_'.length);
-          const list = retrievableArrows ?? this.retrievableArrowsProvider?.() ?? [];
-          const found = list.find((a) => a.id === arrowId && !a.retrieved);
+          const list =
+            retrievableArrows ?? this.retrievableArrowsProvider?.() ?? this.lastRetrievableArrows;
+          const found = list.find((a) => !a.retrieved && (a.id === arrowId || a.arrowId === arrowId));
           if (found) {
             found.retrieved = true;
+            // Call arrow's onRetrieve hook -> PhysicsController immediately sets arrow.active = false!
+            found.onRetrieve?.();
+            this.physicsRetriever?.(found.arrowId ?? found.id);
             this.onArrowRetrieveCallback?.(found.arrowId ?? found.id);
             this.addItemCount('arrow', 1);
             this.lastActionPulse = { type: 'gather', t: 1 };
             this.notify('已拔回燧石箭矢', 'success', '箭矢状态良好，已放回箭袋 (+1)');
             results.push({
               type: 'retrieve_arrow',
-              retrievedArrowId: arrowId,
+              retrievedArrowId: found.arrowId ?? arrowId,
+              retrievedArrow: true,
               sound: 'wood_snap',
               position: { ...found.pos },
             });
@@ -2534,15 +3704,15 @@ export class SurvivalSystem {
           return;
         }
 
-        // 5b. Inspect Overlook Cairn landmark
+        // 5c. Inspect Overlook Cairn landmark
         if (target.id === 'landmark_overlook_cairn') {
           const cairn = this.landmarks.find((l) => l.id === 'overlook_cairn');
           if (cairn && this.discoverLandmark('overlook_cairn')) {
             results.push({
               type: 'landmark_discovered',
               targetId: 'overlook_cairn',
-              discoveryPos: { x: -18.5, y: cairn.position.y, z: 35.5 },
-              position: { x: -18.5, y: cairn.position.y, z: 35.5 },
+              discoveryPos: { x: OVERLOOK_CAIRN_POS.x, y: cairn.position.y, z: OVERLOOK_CAIRN_POS.z },
+              position: { x: OVERLOOK_CAIRN_POS.x, y: cairn.position.y, z: OVERLOOK_CAIRN_POS.z },
               sound: 'discovery',
               text: cairn.name,
               subtext: cairn.storyNote,
@@ -2573,6 +3743,10 @@ export class SurvivalSystem {
               this.addItemCount('raw_meat', 2);
               this.lastActionPulse = { type: 'gather', t: 1 };
               this.notify('已拾取山鸟猎物', 'success', '获得生兽肉×2 · 可在营火旁烤制');
+            } else if (w.species === 'fish') {
+              this.addItemCount('raw_fish', 1);
+              this.lastActionPulse = { type: 'gather', t: 1 };
+              this.notify('已捞起冰湖鲜鱼', 'success', '获得鲜湖鱼×1 · 可在燃烧营火旁烤制烤湖鱼');
             } else {
               // Deer drops raw_meat ×3 + deer_hide ×2 (for warm alpine clothing!) + herb ×1
               this.addItemCount('raw_meat', 3);
@@ -2584,7 +3758,7 @@ export class SurvivalSystem {
             results.push({
               type: 'harvest_wildlife',
               harvestWildlifeId: w.id,
-              sound: 'forage',
+              sound: w.species === 'fish' ? 'splash' : 'forage',
               position: { x: w.x, y: w.y, z: w.z },
             });
           }
@@ -2595,7 +3769,34 @@ export class SurvivalSystem {
           const st = this.structures.find((s) => s.id === target.id);
           if (st) {
             if (st.type === 'campfire') {
-              // [E] ALWAYS stokes/adds fuel when lit, or lights if unlit with fuel (never accidentally extinguishes!)
+              // If lit campfire and canteen holds raw lake water + player has stick -> boil canteen cleanly!
+              if (st.lit && this.canteenRawCharges > 0 && this.getItemCount('stick') >= 1) {
+                this.addItemCount('stick', -1);
+                this.boilCanteenAtFire();
+                results.push({
+                  type: 'stoke_fire',
+                  targetId: st.id,
+                  sound: 'drink',
+                  position: { x: st.x, y: st.y, z: st.z },
+                });
+                return;
+              }
+
+              // Unlit campfire + holding axe -> dismantle campfire & refund materials!
+              if (!st.lit && this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0) {
+                const dis = this.dismantleStructure(st.id);
+                if (dis.success && dis.structure) {
+                  results.push({
+                    type: 'dismantle_structure',
+                    dismantledStructureId: dis.structure.id,
+                    sound: 'chop_wood',
+                    position: { x: dis.structure.x, y: dis.structure.y, z: dis.structure.z },
+                  });
+                  return;
+                }
+              }
+
+              // [E] stokes/adds fuel when lit, or lights if unlit with fuel
               const wasLit = st.lit;
               const hadFuel = st.fuel > 0.04;
               if (!wasLit && hadFuel) {
@@ -2621,17 +3822,68 @@ export class SurvivalSystem {
                 }
               }
             } else if (st.type === 'shelter') {
-              this.vitals.warmth = clamp(this.vitals.warmth + 5, 0, this.vitals.maxWarmth);
-              this.vitals.stamina = clamp(this.vitals.stamina + 14, 0, this.vitals.maxStamina);
-              this.notify('在木棚下稍作休整', 'info', '体温 +5 · 体力 +14');
+              const inside = this.isInsideShelterVolume(player.position, st);
+              const hasAxe = this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0;
+              if (inside) {
+                // Rest / wait inside shelter -> +25 health, +15 warmth & optional dawn/dusk advance!
+                const restRes = this.restAtShelter(st.id, atmo);
+                if (restRes) results.push(restRes);
+              } else if (hasAxe) {
+                // Outside shelter holding axe -> dismantle shelter & refund half materials!
+                const dis = this.dismantleStructure(st.id);
+                if (dis.success && dis.structure) {
+                  results.push({
+                    type: 'dismantle_structure',
+                    dismantledStructureId: dis.structure.id,
+                    sound: 'chop_wood',
+                    position: { x: dis.structure.x, y: dis.structure.y, z: dis.structure.z },
+                  });
+                }
+              } else {
+                this.vitals.warmth = clamp(this.vitals.warmth + 5, 0, this.vitals.maxWarmth);
+                this.vitals.stamina = clamp(this.vitals.stamina + 14, 0, this.vitals.maxStamina);
+                this.notify('在木棚下稍作休整', 'info', '步入棚内按 [E] 可深度歇息 (+25 生命 / +15 体温)');
+              }
             } else if (st.type === 'cairn') {
-              this.notify('石垒路标 · 雾岭印记', 'info', '循山径望远方雪峰，你已记下此处方位');
+              const hasAxe = this.inventory.equippedTool === 'axe' && this.getItemCount('axe') > 0;
+              if (hasAxe) {
+                const dis = this.dismantleStructure(st.id);
+                if (dis.success && dis.structure) {
+                  results.push({
+                    type: 'dismantle_structure',
+                    dismantledStructureId: dis.structure.id,
+                    sound: 'chop_wood',
+                    position: { x: dis.structure.x, y: dis.structure.y, z: dis.structure.z },
+                  });
+                }
+              } else {
+                this.notify('石垒路标 · 雾岭印记', 'info', '循山径望远方雪峰，你已记下此处方位 · 装备石斧可拆除回收');
+              }
             }
           }
           return;
         }
 
         if (target.type === 'resource') {
+          // Harvest extra firewood from felled log!
+          if (target.id.startsWith('felled_log_')) {
+            const logId = target.id.slice('felled_log_'.length);
+            const log = this.felledLogs.find((l) => l.id === logId && !l.harvested);
+            if (log) {
+              log.harvested = true;
+              this.addItemCount('wood', 1);
+              this.addItemCount('stick', 2);
+              this.lastActionPulse = { type: 'chop', t: 1 };
+              this.notify('劈取倒伏原木', 'success', '获得原木×1 · 枯枝×2');
+              results.push({
+                type: 'collect_resource',
+                collectResourceId: target.id,
+                sound: 'chop_wood',
+                position: { x: (log.x + log.endX) * 0.5, y: log.y + 0.3, z: (log.z + log.endZ) * 0.5 },
+              });
+            }
+            return;
+          }
           const node = resources.find((r) => r.id === target.id);
           if (node && !node.collected) {
             this.collectResourceNode(node, player.position, results);
@@ -3034,27 +4286,10 @@ export class SurvivalSystem {
   private checkSummitSignalFire(x: number, y: number, z: number): void {
     if (this.summitBeaconLit) return;
     const summit = this.landmarks.find((l) => l.id === 'frostspire_summit');
-    const sp = summit ? summit.position : this.lastSummitPos;
+    const sp = this.summitBeaconOverridePos ?? (summit ? summit.position : this.lastSummitPos);
     const dist = Math.hypot(x - sp.x, z - sp.z);
     if (dist < 13.5 && y > 21) {
-      this.summitBeaconLit = true;
-      this.discoverLandmark('frostspire_summit');
-      this.vitals.warmth = this.vitals.maxWarmth;
-      this.vitals.health = clamp(this.vitals.health + 40, 0, this.vitals.maxHealth);
-      this.vitals.stamina = this.vitals.maxStamina;
-
-      // Epic celebration: calms storms & opens golden sky break!
-      this.currentFrontWeather = 'clear';
-      this.suggestedWeather = 'clear';
-      this.weatherFrontBlend = 0;
-      this.frontTargetIntensity = 0.12;
-      this.weatherFrontTimer = 210;
-
-      this.notify(
-        '霜顶烽火已点燃 · 山谷守望者',
-        'discovery',
-        '冲天烈焰刺破群山，雷暴平息、金色天光倾泻而下，整座雾岭山谷都将看见你的光芒！'
-      );
+      this.igniteSummitBeacon();
       this.pendingSummitGlowPos = { x: sp.x, y: sp.y + 1.0, z: sp.z };
       void z;
     }

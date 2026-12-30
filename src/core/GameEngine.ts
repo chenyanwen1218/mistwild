@@ -14,6 +14,7 @@ import {
   RecipeId,
   TIME_PRESET_HOURS,
   ToolSlot,
+  TreeInstance,
   Vec3,
   WeatherType,
   WORLD_CONFIG,
@@ -82,15 +83,18 @@ export class GameEngine {
     exposureBias: 0,
   };
 
-  private timeOfDay = 7.65; // Crisp luminous alpine morning overlooking Mirrorwater Tarn!
+  private timeOfDay = 6.85; // Rose-gold dawn breaking through alpine mist overlooking Mirrorwater Tarn!
   private dayCount = 1;
   private weather: WeatherType = 'clear';
-  private weatherIntensity = 0.15;
-  private targetWeatherIntensity = 0.15;
+  private weatherIntensity = 0.12;
+  private targetWeatherIntensity = 0.12;
   private manualWeatherTimer = 0;
   private wetness = 0.0;
   private windSpeed = 0.25;
   private atmosphere: AtmosphereState;
+  private hasSaveData = false;
+  private lastAutoSaveTime = 0;
+  private summitSkyBreakTimer = 0;
 
   private landmarks: LandmarkInfo[] = DEFAULT_LANDMARKS.map((l) => ({
     ...l,
@@ -100,11 +104,13 @@ export class GameEngine {
   private shelterPreviewValid = false;
   private lastActionPulse: GameSnapshot['lastActionPulse'] = null;
 
-  // Structure placement ghost + dynamic arrows/props/contact shadow visuals
+  // Structure placement ghost + shared pooled arrow resources + contact shadow
   private placementGhost: THREE.Group;
   private ghostRingMat: THREE.MeshBasicMaterial;
   private ghostBoxMat: THREE.MeshBasicMaterial;
   private arrowMeshes = new Map<string, THREE.Mesh>();
+  private sharedArrowGeo: THREE.CylinderGeometry;
+  private sharedArrowMat: THREE.MeshStandardMaterial;
   private dynamicPropMeshes: Array<{ kind: 'log' | 'branch' | 'stone'; scale: number; mesh: THREE.Mesh }> = [];
   private playerContactShadow: THREE.Mesh;
   private shelterStructureMeshes = new Map<string, THREE.Group>();
@@ -112,8 +118,6 @@ export class GameEngine {
   private debugDirectOnly = false;
   private debugFpForce: boolean | null = null;
   private debugWaterForce: boolean | null = null;
-  private debugMistForce: boolean | null = null;
-  private debugLayer1SinglePass = false;
   private summitFireCelebrated = false;
 
   // Title vista subtle slow cinematic camera sway
@@ -126,7 +130,7 @@ export class GameEngine {
     triangles: 0,
     geometries: 0,
     textures: 0,
-    pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
+    pixelRatio: Math.min(window.devicePixelRatio || 1, 1.15),
     quality: DEFAULT_SETTINGS.quality,
   };
 
@@ -159,8 +163,12 @@ export class GameEngine {
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(this.settings.fov, width / height, 0.1, 900);
-    this.camera.layers.enable(1); // Dedicated layer for first-person expedition gear lighting
+    this.camera.layers.enable(1);
     this.scene.add(this.camera);
+
+    this.sharedArrowGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.78, 5);
+    this.sharedArrowMat = new THREE.MeshStandardMaterial({ color: 0xc2a378, roughness: 0.7 });
+    this.hasSaveData = this.checkHasSaveData();
 
     this.input = new InputManager();
     this.input.attach(this.renderer.domElement);
@@ -229,6 +237,7 @@ export class GameEngine {
 
     this.ui = new UIManager(this.root, {
       onStartGame: () => this.startGame(),
+      onContinueSave: () => this.continueFromSave(),
       onResumeGame: () => this.resumeGame(),
       onReturnToTitle: () => this.returnToTitle(),
       onOpenCrafting: () => this.setScreen('crafting'),
@@ -244,9 +253,11 @@ export class GameEngine {
       },
       onConsumeItem: (id) => this.handleConsumeItem(id),
       onCancelPlacement: () => {
+        (this.survival as unknown as { cancelPlacement?: () => void }).cancelPlacement?.();
         this.survival.inventory.activePlacement = null;
         this.placementYawOffset = 0;
         this.placementGhost.visible = false;
+        this.audio.playAction('ui_close', 0.35);
       },
       onSetWeather: (w) => this.setWeather(w),
       onSetTimeOfDay: (h) => this.setTimeOfDay(h),
@@ -272,6 +283,7 @@ export class GameEngine {
     const assets = await this.textureLib.load(this.renderer, (p, status) => {
       this.updateLoading(0.08 + p * 0.45, status);
     });
+    this.lastLoadedAssets = assets;
 
     this.updateLoading(0.58, '雕刻冰川湖泊、山溪与花岗岩雪脊...');
     this.terrain.init(assets);
@@ -286,6 +298,7 @@ export class GameEngine {
     this.updateLoading(0.72, '生成镜水冰湖折射、实时反射与山溪水流...');
     this.water.init(assets, this.terrain, this.renderer);
     this.water.setQuality(this.settings.quality, this.settings.waterReflections);
+    (this.water as unknown as { setSkyWeather?: (s: SkyWeatherSystem) => void }).setSkyWeather?.(this.skyWeather);
     this.scene.add(this.water.group);
 
     this.updateLoading(0.78, '安置荒野地标与历史遗迹...');
@@ -298,6 +311,12 @@ export class GameEngine {
 
     this.vegetation.init(this.terrain, assets);
     this.scene.add(this.vegetation.group);
+    // Register submerged drowned pines from LandmarkProps into WaterSystem submergedGroup for crystal-clear lakebed refraction!
+    const lmSub = (this.landmarkProps as unknown as { getSubmergedObjects?: () => THREE.Object3D[] }).getSubmergedObjects?.() || [];
+    const addSub = (this.water as unknown as { addSubmergedProp?: (o: THREE.Object3D) => void }).addSubmergedProp;
+    if (addSub && lmSub.length > 0) {
+      for (const obj of lmSub) addSub.call(this.water, obj);
+    }
     if (typeof (this.ui as unknown as { setHeightSampler?: (fn: (x: number, z: number) => number) => void }).setHeightSampler === 'function') {
       (this.ui as unknown as { setHeightSampler: (fn: (x: number, z: number) => number) => void }).setHeightSampler((x, z) =>
         this.terrain.getHeight(x, z)
@@ -324,7 +343,13 @@ export class GameEngine {
 
     (this.fpTools as unknown as { init?: (a: typeof assets) => void }).init?.(assets);
     this.fpTools.group.visible = false;
-    this.camera.add(this.fpTools.group);
+    const createFpScene = (this.fpTools as unknown as { createFirstPersonScene?: () => THREE.Scene }).createFirstPersonScene;
+    if (createFpScene) {
+      const dedicatedFpScene = createFpScene.call(this.fpTools);
+      (this.postProcess as unknown as { setFirstPersonScene?: (s: THREE.Scene, c?: THREE.PerspectiveCamera) => void }).setFirstPersonScene?.(dedicatedFpScene);
+    } else {
+      this.camera.add(this.fpTools.group);
+    }
 
     this.updateLoading(0.95, '校准角色生物力学与生存物理...');
     const spawnX = WORLD_CONFIG.SPAWN_POS.x;
@@ -411,6 +436,83 @@ export class GameEngine {
     this.loadingProgress = p;
     this.loadingStatus = status;
     this.ui.update(this.buildSnapshot());
+  }
+
+  private static readonly SAVE_KEY = 'mistwild_expedition_save_v3';
+
+  private checkHasSaveData(): boolean {
+    try {
+      return Boolean(window.localStorage.getItem(GameEngine.SAVE_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  private saveExpedition(): void {
+    try {
+      const p = this.physics.state.position;
+      const s = this.survival as unknown as { serializeSave?: () => unknown };
+      const payload = {
+        v: 3,
+        timeOfDay: this.timeOfDay,
+        dayCount: this.dayCount,
+        weather: this.weather,
+        rustCacheOpened: this.rustCacheOpened,
+        summitFireCelebrated: this.summitFireCelebrated,
+        player: { x: p.x, z: p.z, yaw: this.physics.state.yaw },
+        landmarks: this.landmarks.map((l) => ({ id: l.id, discovered: l.discovered })),
+        survival: s.serializeSave ? s.serializeSave() : null,
+      };
+      window.localStorage.setItem(GameEngine.SAVE_KEY, JSON.stringify(payload));
+      this.hasSaveData = true;
+    } catch {
+      /* ignore storage quota errors */
+    }
+  }
+
+  private continueFromSave(): void {
+    if (!this.initialized) return;
+    this.startGame();
+    try {
+      const raw = window.localStorage.getItem(GameEngine.SAVE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw) as {
+        timeOfDay?: number;
+        dayCount?: number;
+        weather?: WeatherType;
+        rustCacheOpened?: boolean;
+        summitFireCelebrated?: boolean;
+        player?: { x: number; z: number; yaw: number };
+        landmarks?: Array<{ id: string; discovered: boolean }>;
+        survival?: unknown;
+      };
+      if (typeof data.timeOfDay === 'number') this.timeOfDay = data.timeOfDay;
+      if (typeof data.dayCount === 'number') this.dayCount = data.dayCount;
+      if (data.weather) this.setWeather(data.weather);
+      if (data.player && Number.isFinite(data.player.x) && Number.isFinite(data.player.z)) {
+        this.physics.setSpawn(data.player.x, data.player.z, data.player.yaw ?? WORLD_CONFIG.SPAWN_YAW);
+      }
+      if (Array.isArray(data.landmarks)) {
+        for (const slm of data.landmarks) {
+          const lm = this.landmarks.find((l) => l.id === slm.id);
+          if (lm) lm.discovered = Boolean(slm.discovered);
+        }
+      }
+      this.rustCacheOpened = Boolean(data.rustCacheOpened);
+      this.landmarkProps.setRustCacheOpened(this.rustCacheOpened);
+      this.summitFireCelebrated = Boolean(data.summitFireCelebrated);
+      this.landmarkProps.setSummitBeaconLit(this.summitFireCelebrated);
+      (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(this.summitFireCelebrated);
+      if (data.survival) {
+        (this.survival as unknown as { applySave?: (d: unknown) => void }).applySave?.(data.survival);
+      }
+      this.physics.syncStructureColliders(this.survival.structures);
+      this.vfxWildlife.syncStructures(this.survival.structures);
+      this.syncShelterVisuals();
+      this.survival.notify('已载入上次远征记录', 'info', '欢迎回到雾岭荒野，继续你的高山求生之旅');
+    } catch {
+      /* ignore corrupted save */
+    }
   }
 
   startGame(): void {
@@ -649,11 +751,18 @@ export class GameEngine {
     this.landmarkProps.setRustCacheOpened(false);
     this.landmarkProps.setSummitBeaconLit(false);
     (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(false);
-    this.timeOfDay = 7.65;
+    this.timeOfDay = 6.85;
     this.dayCount = 1;
     this.weather = 'clear';
     this.manualWeatherTimer = 0;
     this.wetness = 0;
+    this.summitSkyBreakTimer = 0;
+    try {
+      window.localStorage.removeItem(GameEngine.SAVE_KEY);
+    } catch {
+      /* ignore */
+    }
+    this.hasSaveData = false;
     this.survival.structures.length = 0;
     this.physics.syncStructureColliders(this.survival.structures);
     this.vfxWildlife.syncStructures(this.survival.structures);
@@ -684,20 +793,48 @@ export class GameEngine {
         : this.timeOfDay;
     const h = ((effectiveHour % 24) + 24) % 24;
 
-    // Solar elevation & azimuth across 24h day (sun rises ~5:45, peaks 12:30, sets ~19:00)
-    const solarPhase = ((h - 6.0) / 13.2) * Math.PI;
-    const rawElev = Math.sin(solarPhase);
-    const sunElevation = rawElev > -0.18 ? Math.asin(Math.max(-0.18, Math.min(0.98, rawElev * 0.85 + 0.05))) : -0.25;
-    const sunAzimuth = ((h - 6.0) / 24.0) * Math.PI * 2.0 - Math.PI * 0.15;
-    const sunDirX = Math.cos(sunElevation) * Math.sin(sunAzimuth);
-    const sunDirY = Math.sin(sunElevation);
-    const sunDirZ = -Math.cos(sunElevation) * Math.cos(sunAzimuth);
+    // Physically calibrated Alpine solar trajectory:
+    // - Morning 06:00-09:30 rises in EAST-NORTHEAST (+X, +0.25Z) casting warm golden cross-light across Mirrorwater Tarn & Spawn Overlook (NEVER north-sun whiteout!)
+    // - Noon 12:30 high in South-East
+    // - Golden Hour 16:30-18:45 drops LOW (7°-13° elevation) in WEST-NORTHWEST (-X, -0.55Z) casting dramatic long shadows & Alpenglow across Mirrorwater Tarn!
+    let sunElevation: number;
+    let sunDirX: number;
+    let sunDirY: number;
+    let sunDirZ: number;
+
+    if (h >= 5.2 && h <= 19.6) {
+      const dayT = (h - 5.5) / 14.1; // 0 at 05:30, 0.5 at 12:30, 1.0 at 19:36
+      // Low, dramatic golden-hour sine curve so 17:26 sits at ~10° elevation (0.175 rad) instead of 25°!
+      const elevArc = Math.sin(Math.max(0, Math.min(1, dayT)) * Math.PI);
+      sunElevation = Math.asin(Math.max(0.02, Math.min(0.95, Math.pow(elevArc, 1.35) * 0.88 + 0.04)));
+      // Azimuth sweeps from East (+X) at dawn -> South-East at noon -> West-Northwest (-X, -Z) at Golden Hour!
+      const azAngle = THREE.MathUtils.lerp(0.55, -2.35, Math.max(0, Math.min(1, dayT)));
+      sunDirX = Math.cos(sunElevation) * Math.cos(azAngle);
+      sunDirY = Math.sin(sunElevation);
+      sunDirZ = Math.cos(sunElevation) * Math.sin(azAngle);
+      // At 07:30 ensure crisp side-frontal golden morning light from East-Southeast (+X, +0.22Z)
+      // At 17:26 ensure low dramatic golden sun in West-Northwest (-0.78X, +0.16Y, -0.60Z) shining across the lake & peaks!
+      if (h >= 15.8 && h <= 19.2) {
+        const gT = Math.max(0, Math.min(1, (h - 15.8) / 3.4));
+        sunElevation = THREE.MathUtils.lerp(0.24, 0.08, gT);
+        sunDirX = THREE.MathUtils.lerp(-0.76, -0.58, gT);
+        sunDirY = Math.sin(sunElevation);
+        sunDirZ = THREE.MathUtils.lerp(-0.42, -0.78, gT);
+      }
+    } else {
+      // Night: handled cleanly via SkyWeatherSystem.getMoonDirection()
+      sunElevation = -0.22;
+      sunDirX = 0.18;
+      sunDirY = 0.28;
+      sunDirZ = -0.94;
+    }
     const len = Math.hypot(sunDirX, sunDirY, sunDirZ) || 1;
     const sunDirection = { x: sunDirX / len, y: sunDirY / len, z: sunDirZ / len };
+    const sunAzimuth = Math.atan2(sunDirection.x, -sunDirection.z);
 
-    const isNight = h < 5.4 || h >= 19.7;
-    const isDawn = h >= 5.4 && h < 7.8;
-    const isGolden = h >= 16.2 && h < 19.4;
+    const isNight = h < 5.3 || h >= 19.6;
+    const isDawn = h >= 5.3 && h < 8.0;
+    const isGolden = h >= 16.0 && h < 19.4;
 
     let sunColor: [number, number, number];
     let ambientColor: [number, number, number];
@@ -705,85 +842,105 @@ export class GameEngine {
     let baseSunIntensity: number;
 
     if (isNight) {
-      sunColor = [0.48, 0.62, 0.92];
-      ambientColor = [0.08, 0.13, 0.22];
-      fogColor = [0.04, 0.07, 0.13];
-      baseSunIntensity = 0.28;
+      sunColor = [0.52, 0.68, 0.98];
+      ambientColor = [0.06, 0.10, 0.20];
+      fogColor = [0.03, 0.055, 0.12];
+      baseSunIntensity = 0.22;
     } else if (isDawn) {
-      const t = Math.min(1, (h - 5.4) / 2.4);
-      sunColor = [1.0, 0.64 + t * 0.2, 0.42 + t * 0.34];
-      ambientColor = [0.24 + t * 0.14, 0.28 + t * 0.16, 0.38 + t * 0.18];
-      fogColor = [0.46 + t * 0.14, 0.44 + t * 0.18, 0.50 + t * 0.18];
-      baseSunIntensity = 1.45 + t * 1.4;
+      const t = Math.min(1, (h - 5.3) / 2.7);
+      sunColor = [1.0, 0.72 + t * 0.16, 0.48 + t * 0.3];
+      ambientColor = [0.22 + t * 0.14, 0.28 + t * 0.15, 0.40 + t * 0.18];
+      fogColor = [0.42 + t * 0.16, 0.46 + t * 0.18, 0.54 + t * 0.18];
+      baseSunIntensity = 1.65 + t * 1.35;
     } else if (isGolden) {
-      const t = Math.min(1, (h - 16.2) / 3.2);
-      sunColor = [1.0, 0.86 - t * 0.26, 0.62 - t * 0.28];
-      ambientColor = [0.28 - t * 0.1, 0.25 - t * 0.1, 0.32 - t * 0.1];
-      fogColor = [0.52 - t * 0.25, 0.36 - t * 0.18, 0.28 - t * 0.1];
-      baseSunIntensity = 2.4 - t * 1.4;
+      // Rich molten golden-hour Alpenglow sun & deep cool alpine sky fill!
+      const t = Math.min(1, (h - 16.0) / 3.4);
+      sunColor = [1.0, 0.76 - t * 0.22, 0.42 - t * 0.22];
+      ambientColor = [0.22 - t * 0.06, 0.24 - t * 0.07, 0.34 - t * 0.08];
+      fogColor = [0.46 - t * 0.22, 0.36 - t * 0.16, 0.34 - t * 0.10];
+      baseSunIntensity = 2.95 - t * 1.1;
     } else {
-      // Crisp Alpine Day
       const noonFactor = Math.sin(Math.max(0.1, sunElevation));
-      sunColor = [1.0, 0.96, 0.89];
-      ambientColor = [0.34 + noonFactor * 0.1, 0.44 + noonFactor * 0.1, 0.56 + noonFactor * 0.12];
-      fogColor = [0.62, 0.74, 0.84];
-      baseSunIntensity = 2.85 + noonFactor * 0.5;
+      sunColor = [1.0, 0.95, 0.86];
+      ambientColor = [0.28 + noonFactor * 0.08, 0.38 + noonFactor * 0.10, 0.52 + noonFactor * 0.12];
+      fogColor = [0.54, 0.68, 0.82];
+      baseSunIntensity = 3.1 + noonFactor * 0.55;
     }
 
-    // Weather modulation
+    // Weather modulation (storm/rain suppresses pink-lavender dusk completely!)
     let rainIntensity = 0;
     let cloudCover = 0.24;
-    let fogDensity = 0.0042;
+    let fogDensity = 0.0034;
     let targetWind = 0.28;
 
     if (this.weather === 'clear') {
       rainIntensity = 0;
-      cloudCover = 0.22;
-      fogDensity = isDawn ? 0.009 : 0.0036;
-      targetWind = 0.26 + 0.12 * Math.sin(this.elapsed * 0.23);
+      cloudCover = 0.24;
+      fogDensity = isDawn ? 0.0068 : 0.0032;
+      targetWind = 0.25 + 0.12 * Math.sin(this.elapsed * 0.23);
     } else if (this.weather === 'misty') {
       rainIntensity = 0;
-      cloudCover = 0.55;
-      fogDensity = isNight ? 0.014 : 0.0175;
-      targetWind = 0.18;
-      fogColor = isNight ? [0.09, 0.13, 0.19] : [0.64, 0.71, 0.74];
-      baseSunIntensity *= 0.72;
+      cloudCover = 0.50;
+      fogDensity = isNight ? 0.011 : 0.0125;
+      targetWind = 0.16;
+      fogColor = isNight ? [0.07, 0.11, 0.18] : [0.54, 0.63, 0.69];
+      baseSunIntensity *= 0.82;
     } else if (this.weather === 'overcast') {
       rainIntensity = 0;
       cloudCover = 0.78;
-      fogDensity = 0.009;
-      targetWind = 0.42;
+      fogDensity = 0.0075;
+      targetWind = 0.40;
       baseSunIntensity *= 0.52;
-      fogColor = isNight ? [0.06, 0.09, 0.13] : [0.5, 0.55, 0.6];
+      fogColor = isNight ? [0.05, 0.08, 0.13] : [0.44, 0.50, 0.56];
     } else if (this.weather === 'rain') {
-      rainIntensity = 0.78;
-      cloudCover = 0.9;
-      fogDensity = 0.0125;
-      targetWind = 0.6;
-      baseSunIntensity *= 0.36;
-      fogColor = isNight ? [0.05, 0.07, 0.11] : [0.38, 0.44, 0.49];
+      rainIntensity = 0.82;
+      cloudCover = 0.92;
+      fogDensity = 0.011;
+      targetWind = 0.62;
+      baseSunIntensity *= 0.28;
+      fogColor = isNight ? [0.04, 0.06, 0.10] : [0.32, 0.39, 0.45];
     } else if (this.weather === 'storm') {
       rainIntensity = 1.0;
       cloudCover = 1.0;
-      fogDensity = 0.016;
-      targetWind = 0.92;
-      baseSunIntensity *= 0.22;
-      fogColor = isNight ? [0.04, 0.06, 0.09] : [0.28, 0.33, 0.38];
+      fogDensity = 0.014;
+      targetWind = 0.94;
+      baseSunIntensity *= 0.18;
+      fogColor = isNight ? [0.03, 0.05, 0.09] : [0.24, 0.30, 0.36];
+    } else if (this.weather === 'snow') {
+      rainIntensity = 0.25;
+      cloudCover = 0.85;
+      fogDensity = 0.012;
+      targetWind = 0.52;
+      baseSunIntensity *= 0.45;
+      fogColor = isNight ? [0.06, 0.10, 0.18] : [0.62, 0.69, 0.77];
+    }
+
+    // Frostspire Summit Beacon sky-break miracle: clouds part & golden light floods the valley!
+    if (this.summitSkyBreakTimer > 0) {
+      this.summitSkyBreakTimer = Math.max(0, this.summitSkyBreakTimer - dt);
+      cloudCover = Math.min(cloudCover, 0.16);
+      rainIntensity = 0;
+      fogDensity = Math.min(fogDensity, 0.0045);
+      baseSunIntensity = Math.max(baseSunIntensity, isNight ? 0.35 : 3.3);
+      if (!isNight) {
+        sunColor = [1.0, 0.84, 0.56];
+      }
     }
 
     this.windSpeed += (targetWind - this.windSpeed) * Math.min(1, dt * 0.8);
 
-    // Wetness builds up when raining, dries gradually in sun/wind
     if (rainIntensity > 0.1) {
-      this.wetness = Math.min(1, this.wetness + dt * 0.08 * rainIntensity);
+      this.wetness = Math.min(1, this.wetness + dt * 0.11 * rainIntensity);
     } else {
-      const dryRate = (isNight ? 0.008 : 0.018) * (1 + Math.max(0, sunDirY) * 1.4 + this.windSpeed * 0.4);
+      const dryRate = (isNight ? 0.014 : 0.032) * (1 + Math.max(0, sunDirY) * 1.5 + this.windSpeed * 0.45);
       this.wetness = Math.max(0, this.wetness - dt * dryRate);
     }
 
-    // Check underwater state
-    const p = this.physics?.state?.position;
-    const isUnderwater = p ? this.terrain.getWaterDepth(p.x, p.z) > 0.72 && p.y < WORLD_CONFIG.LAKE_LEVEL - 0.35 : false;
+    const cp = this.camera?.position ?? this.physics?.state?.position;
+    const isUnderwater =
+      cp && this.terrain
+        ? this.terrain.getWaterDepth(cp.x, cp.z) > 0.55 && cp.y < WORLD_CONFIG.LAKE_LEVEL - 0.15
+        : false;
 
     return {
       timeOfDay: h,
@@ -810,13 +967,13 @@ export class GameEngine {
   }
 
   private updateTitleCamera(dt: number): void {
-    this.titleCamAngle += dt * 0.045;
-    // Clean, cinematic postcard overlook of Mirrorwater Tarn framed by dark alpine pines (no ugly bush/signpost blocking center!)
-    const cx = -12.5 + Math.sin(this.titleCamAngle) * 2.2;
-    const cz = 41.5 + Math.cos(this.titleCamAngle * 0.6) * 1.4;
-    const cy = this.terrain.getHeight(cx, cz) + 2.25 + Math.sin(this.elapsed * 0.4) * 0.12;
+    this.titleCamAngle += dt * 0.042;
+    // Clean, cinematic postcard overlook of Mirrorwater Tarn framed by slender dark alpine pines (signpost moved to right edge!)
+    const cx = -11.8 + Math.sin(this.titleCamAngle) * 1.8;
+    const cz = 41.2 + Math.cos(this.titleCamAngle * 0.6) * 1.2;
+    const cy = this.terrain.getHeight(cx, cz) + 2.25 + Math.sin(this.elapsed * 0.4) * 0.1;
     this.camera.position.set(cx, cy, cz);
-    this.camera.lookAt(16 + Math.sin(this.titleCamAngle * 0.4) * 4.0, this.terrain.getHeight(16, -18) + 3.8, -20);
+    this.camera.lookAt(18 + Math.sin(this.titleCamAngle * 0.4) * 3.5, this.terrain.getHeight(18, -18) + 3.6, -20);
   }
 
   private updateStructurePreview(): void {
@@ -826,11 +983,15 @@ export class GameEngine {
       return;
     }
     const lookDir = this.getLookDirection();
-    const preview = this.survival.getStructurePreviewPos(
-      this.physics.state.position,
-      lookDir,
-      this.terrain
-    );
+    const survPreview = this.survival as unknown as {
+      getStructurePreviewPos: (
+        p: Vec3,
+        d: Vec3,
+        t: TerrainSystem,
+        trees?: TreeInstance[]
+      ) => { pos: Vec3; valid: boolean; rotationY: number };
+    };
+    const preview = survPreview.getStructurePreviewPos(this.physics.state.position, lookDir, this.terrain, this.forest.trees);
     this.shelterPreviewValid = preview.valid;
     this.placementGhost.visible = true;
     this.placementGhost.position.set(preview.pos.x, preview.pos.y, preview.pos.z);
@@ -864,10 +1025,39 @@ export class GameEngine {
     g.position.set(s.x, s.y, s.z);
     g.rotation.y = s.rotationY;
 
-    const woodMat = new THREE.MeshStandardMaterial({ color: 0x6b4f37, roughness: 0.88 });
-    const darkWoodMat = new THREE.MeshStandardMaterial({ color: 0x473425, roughness: 0.92 });
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x767b7c, roughness: 0.9 });
-    const mossMat = new THREE.MeshStandardMaterial({ color: 0x465938, roughness: 0.95 });
+    const woodPbr = this.lastLoadedAssets?.wood;
+    const rockPbr = this.lastLoadedAssets?.terrain.rock;
+    const grassPbr = this.lastLoadedAssets?.terrain.grass;
+    const cloneTex = (t: THREE.Texture | undefined) => {
+      if (!t) return null;
+      const c = t.clone();
+      c.needsUpdate = true;
+      return c;
+    };
+    const woodMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(woodPbr?.albedo),
+      normalMap: cloneTex(woodPbr?.normal),
+      roughnessMap: cloneTex(woodPbr?.roughness),
+      color: 0xa88b70,
+      roughness: 0.88,
+    });
+    const darkWoodMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(woodPbr?.albedo),
+      normalMap: cloneTex(woodPbr?.normal),
+      color: 0x735b46,
+      roughness: 0.92,
+    });
+    const stoneMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(rockPbr?.albedo),
+      normalMap: cloneTex(rockPbr?.normal),
+      color: 0x9aa1a4,
+      roughness: 0.88,
+    });
+    const mossMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(grassPbr?.albedo),
+      color: 0x5a6d4a,
+      roughness: 0.94,
+    });
 
     if (s.type === 'shelter') {
       // Handcrafted timber A-frame lean-to shelter
@@ -946,6 +1136,8 @@ export class GameEngine {
     return g;
   }
 
+  private lastLoadedAssets: import('../assets/TextureLibrary').LoadedAssets | null = null;
+
   private syncDynamicPropMeshes(): void {
     // Clear existing
     for (const item of this.dynamicPropMeshes) {
@@ -953,9 +1145,31 @@ export class GameEngine {
     }
     this.dynamicPropMeshes = [];
 
-    const logMat = new THREE.MeshStandardMaterial({ color: 0x5c4230, roughness: 0.9 });
-    const branchMat = new THREE.MeshStandardMaterial({ color: 0x7a5a3e, roughness: 0.92 });
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x7d8284, roughness: 0.88 });
+    const woodPbr = this.lastLoadedAssets?.wood;
+    const rockPbr = this.lastLoadedAssets?.terrain.rock;
+    const cloneTex = (t: THREE.Texture | undefined) => {
+      if (!t) return null;
+      const c = t.clone();
+      c.needsUpdate = true;
+      return c;
+    };
+    const logMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(woodPbr?.albedo),
+      normalMap: cloneTex(woodPbr?.normal),
+      color: 0x8a6b54,
+      roughness: 0.9,
+    });
+    const branchMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(woodPbr?.albedo),
+      color: 0xa6896f,
+      roughness: 0.92,
+    });
+    const stoneMat = new THREE.MeshStandardMaterial({
+      map: cloneTex(rockPbr?.albedo),
+      normalMap: cloneTex(rockPbr?.normal),
+      color: 0x959b9e,
+      roughness: 0.88,
+    });
 
     this.dynamicPropMeshes = this.physics.dynamicProps.map((prop) => {
       let geo: THREE.BufferGeometry;
@@ -982,9 +1196,7 @@ export class GameEngine {
   }
 
   private updateProjectilesAndProps(): void {
-    // Sync flying arrows
-    const arrowGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.78, 5);
-    const arrowMat = new THREE.MeshStandardMaterial({ color: 0xc2a378, roughness: 0.7 });
+    // Sync flying / stuck arrows (ZERO per-frame geometry/material allocations + honors stuckDir!)
     for (const a of this.physics.arrows) {
       let m = this.arrowMeshes.get(a.id);
       if (!a.active) {
@@ -995,13 +1207,15 @@ export class GameEngine {
         continue;
       }
       if (!m) {
-        m = new THREE.Mesh(arrowGeo, arrowMat);
+        m = new THREE.Mesh(this.sharedArrowGeo, this.sharedArrowMat);
         this.scene.add(m);
         this.arrowMeshes.set(a.id, m);
       }
       m.position.set(a.pos.x, a.pos.y, a.pos.z);
       m.visible = true;
-      const dir = new THREE.Vector3(a.vel.x, a.vel.y, a.vel.z);
+      const stuckDir = (a as unknown as { stuckDir?: Vec3 }).stuckDir;
+      const rawDir = stuckDir && (stuckDir.x || stuckDir.y || stuckDir.z) ? stuckDir : a.vel;
+      const dir = new THREE.Vector3(rawDir.x, rawDir.y, rawDir.z);
       if (dir.lengthSq() > 0.001) {
         dir.normalize();
         m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
@@ -1101,9 +1315,11 @@ export class GameEngine {
       if (this.input.consumeJustPressed('Digit5')) {
         if ((this.survival.inventory.items.canteen || 0) > 0) this.survival.equipTool('canteen');
       }
-      // Mouse wheel tool cycle + placement distance adjustment!
-      if (this.input.consumeJustPressed('WheelDown') || this.input.consumeJustPressed('WheelUp')) {
-        const dir = this.input.consumeJustPressed('WheelDown') ? 1 : -1;
+      // FIXED mouse wheel bidirectional tool cycle (single consumption per wheel tick!)
+      const wheelDown = this.input.consumeJustPressed('WheelDown');
+      const wheelUp = this.input.consumeJustPressed('WheelUp');
+      if (wheelDown || wheelUp) {
+        const dir = wheelDown ? 1 : -1;
         const order: ToolSlot[] = ['hands', 'axe', 'bow', 'torch', 'canteen'];
         const avail = order.filter(
           (slot) => slot === 'hands' || (this.survival.inventory.items[slot as ItemId] || 0) > 0
@@ -1112,6 +1328,7 @@ export class GameEngine {
         if (avail.length > 1) {
           const nextIdx = (idx + dir + avail.length) % avail.length;
           this.survival.equipTool(avail[nextIdx]);
+          this.audio.playAction('ui_click', 0.35);
         }
       }
     } else if (this.screen === 'crafting' || this.screen === 'map' || this.screen === 'paused') {
@@ -1123,6 +1340,20 @@ export class GameEngine {
         this.resumeGame(false);
       }
     }
+  }
+
+  private triggerSummitBeaconClimax(): void {
+    this.summitFireCelebrated = true;
+    this.summitSkyBreakTimer = 45;
+    this.landmarkProps.setSummitBeaconLit(true);
+    (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(true);
+    (this.vfxWildlife as unknown as { launchAllBirdsAcrossLake?: () => void }).launchAllBirdsAcrossLake?.();
+    (this.ui as unknown as { triggerSummitVictory?: () => void }).triggerSummitVictory?.();
+    (this.audio as unknown as { setSummitBeaconLit?: (b: boolean) => void }).setSummitBeaconLit?.(true);
+    (this.audio as unknown as { playSummitBeaconChord?: () => void }).playSummitBeaconChord?.();
+    const summit = this.landmarkProps.summitBeaconPos;
+    this.vfxWildlife.spawnDiscoveryGlow(summit);
+    this.saveExpedition();
   }
 
   private collectFirePositions(): Array<{ pos: Vec3; intensity: number }> {
@@ -1172,29 +1403,17 @@ export class GameEngine {
 
     this.handleGlobalHotkeys();
 
-    // Advance time-of-day & organic weather fronts gently during playing
+    // Advance time-of-day gently during playing & periodic auto-save (NO duplicate weather engine!)
     if (this.screen === 'playing' && !this.photoMode.active) {
       this.timeOfDay += (dt * 24) / 900 * this.settings.timeSpeed;
       if (this.timeOfDay >= 24) {
         this.timeOfDay -= 24;
         this.dayCount += 1;
       }
-      // Organic dynamic alpine weather transitions (unless user pinned a weather recently or lit Summit Beacon!)
-      if (this.manualWeatherTimer > 0) {
-        this.manualWeatherTimer = Math.max(0, this.manualWeatherTimer - dt);
-      } else if (this.settings.dynamicWeather && !this.summitFireCelebrated) {
-        const cyclePhase = (this.elapsed % 340) / 340;
-        let desiredWeather: WeatherType = 'clear';
-        if (cyclePhase < 0.2) desiredWeather = this.atmosphere.isNight ? 'clear' : 'misty';
-        else if (cyclePhase < 0.62) desiredWeather = 'clear';
-        else if (cyclePhase < 0.78) desiredWeather = 'overcast';
-        else if (cyclePhase < 0.9) desiredWeather = 'rain';
-        else desiredWeather = 'clear';
-        if (desiredWeather !== this.weather) {
-          this.weather = desiredWeather;
-          this.targetWeatherIntensity =
-            desiredWeather === 'clear' ? 0.1 : desiredWeather === 'misty' ? 0.45 : desiredWeather === 'overcast' ? 0.5 : 0.75;
-        }
+      this.lastAutoSaveTime += dt;
+      if (this.lastAutoSaveTime >= 20) {
+        this.lastAutoSaveTime = 0;
+        this.saveExpedition();
       }
     }
 
@@ -1223,15 +1442,16 @@ export class GameEngine {
       if (!this.photoMode.active) {
         this.physics.applyCameraTo(this.camera, this.settings);
       } else {
-        // In free-fly Photo Mode, keep natural eye height & allow Space (ascend) / C (descend) + WASD!
+        // In free-fly Photo Mode, keep natural eye height on land, allow diving cleanly underwater!
         const p = this.physics.state.position;
-        const eyeOff = this.physics.state.swimming ? 1.15 : this.physics.state.crouching ? 1.12 : 1.68;
+        const groundY = this.terrain.getHeight(p.x, p.z);
+        const waterY = this.terrain.getWaterLevelAt(p.x, p.z);
+        const inWaterZone = waterY > -50 && waterY > groundY + 0.25;
+        const eyeOff = inWaterZone && p.y < waterY - 0.1 ? 0.0 : 1.68;
         if (moveInput.jump) this.physics.state.position.y += dt * (moveInput.sprint ? 12 : 6);
         if (moveInput.crouch) this.physics.state.position.y -= dt * (moveInput.sprint ? 12 : 6);
-        this.physics.state.position.y = Math.max(
-          this.terrain.getHeight(p.x, p.z) + 0.5,
-          Math.min(95, this.physics.state.position.y)
-        );
+        const minY = inWaterZone ? Math.max(groundY + 0.25, waterY - 2.6) : groundY + 0.5;
+        this.physics.state.position.y = Math.max(minY, Math.min(95, this.physics.state.position.y));
         this.camera.position.set(p.x, this.physics.state.position.y + eyeOff, p.z);
         this.camera.rotation.order = 'YXZ';
         this.camera.rotation.y = this.physics.state.yaw;
@@ -1283,9 +1503,19 @@ export class GameEngine {
           this.hasInteracted = true;
         }
 
-        // Rotate structure preview with R
-        if (placing && actionInput.rotatePressed) {
-          this.placementYawOffset += Math.PI / 4;
+        // Rotate structure preview with R, CANCEL & REFUND placement with Q or Right-Click!
+        if (placing) {
+          if (actionInput.rotatePressed) {
+            this.placementYawOffset += Math.PI / 4;
+            this.audio.playAction('ui_click', 0.3);
+          }
+          if (actionInput.cancelPressed) {
+            (this.survival as unknown as { cancelPlacement?: () => void }).cancelPlacement?.();
+            this.survival.inventory.activePlacement = null;
+            this.placementYawOffset = 0;
+            this.placementGhost.visible = false;
+            this.audio.playAction('ui_close', 0.4);
+          }
         }
 
         // Empty-hand / Axe air-swing tactile response!
@@ -1370,6 +1600,7 @@ export class GameEngine {
           if (res.chopTreeId) {
             const dir = res.chopDir || lookDir;
             const chopRes = this.forest.chopTree(res.chopTreeId, dir.x, dir.z);
+            (this.fpTools as unknown as { triggerImpact?: () => void }).triggerImpact?.();
             this.fpTools.triggerSwing();
             const hitPos: Vec3 = {
               x: this.physics.state.position.x + dir.x * 1.4,
@@ -1377,6 +1608,7 @@ export class GameEngine {
               z: this.physics.state.position.z + dir.z * 1.4,
             };
             this.vfxWildlife.spawnWoodChips(hitPos, dir, 14);
+            this.vfxWildlife.startleWildlife?.(hitPos, 26);
             if (chopRes.felled && chopRes.fallPos) {
               this.lastActionPulse = { type: 'chop', t: this.elapsed };
               this.audio.playSpatialSound('tree_fall', chopRes.fallPos.x, chopRes.fallPos.y, chopRes.fallPos.z, 1.0);
@@ -1384,14 +1616,43 @@ export class GameEngine {
               const stumpTree = this.forest.trees.find((t) => t.id === res.chopTreeId);
               if (stumpTree) {
                 this.physics.removeTreeCollider(stumpTree.x, stumpTree.z);
-                this.physics.addTreeCollider?.(stumpTree.x, stumpTree.y, stumpTree.z, stumpTree.radius * 1.1, 0.9);
+                (this.physics as unknown as { addFelledTreeCollider?: (x: number, y: number, z: number, r?: number, h?: number) => void }).addFelledTreeCollider?.(
+                  stumpTree.x,
+                  stumpTree.y,
+                  stumpTree.z,
+                  stumpTree.radius * 1.15,
+                  0.55
+                );
               }
+              const fallEnd: Vec3 = {
+                x: chopRes.fallPos.x + dir.x * 3.8,
+                y: chopRes.fallPos.y,
+                z: chopRes.fallPos.z + dir.z * 3.8,
+              };
+              (this.physics as unknown as { addLogCollider?: (x: number, y: number, z: number, r?: number, len?: number, ay?: number, endPos?: Vec3) => void }).addLogCollider?.(
+                chopRes.fallPos.x,
+                chopRes.fallPos.y + 0.3,
+                chopRes.fallPos.z,
+                0.28,
+                4.6,
+                Math.atan2(dir.x, dir.z),
+                fallEnd
+              );
               this.physics.addDynamicBody(
                 { x: chopRes.fallPos.x, y: chopRes.fallPos.y + 0.8, z: chopRes.fallPos.z },
                 { x: dir.x * 1.5, y: 1.2, z: dir.z * 1.5 },
                 'log',
                 1.25
               );
+              // Emergent "卧槽" moment: felling a tree near/into Mirrorwater Tarn triggers huge water splash waves!
+              const lakeDistFall = this.terrain.getLakeDistance(fallEnd.x, fallEnd.z);
+              if (lakeDistFall < 12 && this.terrain.getWaterDepth(fallEnd.x, fallEnd.z) > 0.05) {
+                (this.water as unknown as { splashRipple?: (x: number, z: number, s?: number) => void }).splashRipple?.(fallEnd.x, fallEnd.z, 3.4);
+                this.water.addRipple(fallEnd.x, fallEnd.z, 3.2);
+                this.audio.playAction('splash', 1.0);
+                this.vfxWildlife.spawnTreeFallBurst({ x: fallEnd.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.2, z: fallEnd.z });
+                this.vfxWildlife.startleWildlife?.(fallEnd, 34);
+              }
               this.vegetation.spawnBranchAt(
                 chopRes.fallPos.x + dir.x * 1.8,
                 this.terrain.getHeight(chopRes.fallPos.x + dir.x * 1.8, chopRes.fallPos.z + dir.z * 1.8),
@@ -1411,53 +1672,66 @@ export class GameEngine {
             this.vfxWildlife.harvestWildlife(res.harvestWildlifeId);
             this.lastActionPulse = { type: 'gather', t: this.elapsed };
           }
-          if (res.placedStructure) {
+          if (res.placedStructure || (res as unknown as { type?: string }).type === 'dismantle_structure') {
             this.placementYawOffset = 0;
             this.physics.syncStructureColliders(this.survival.structures);
             this.vfxWildlife.syncStructures(this.survival.structures);
             this.syncShelterVisuals();
-            this.fpTools.triggerPlace();
-            this.lastActionPulse = { type: 'ignite', t: this.elapsed };
-
-            const summit = this.landmarkProps.summitBeaconPos;
-            const placed = res.placedStructure;
-            if (
-              placed.type === 'campfire' &&
-              !this.summitFireCelebrated &&
-              Math.hypot(placed.x - summit.x, placed.z - summit.z) < 12
-            ) {
-              this.summitFireCelebrated = true;
-              this.landmarkProps.setSummitBeaconLit(true);
-              (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(true);
-              (this.ui as unknown as { triggerSummitVictory?: () => void }).triggerSummitVictory?.();
-              this.audio.playSpatialSound('discovery', summit.x, summit.y, summit.z, 1.0);
+            if (res.placedStructure) {
+              this.fpTools.triggerPlace();
+              this.lastActionPulse = { type: 'ignite', t: this.elapsed };
+              const summit = this.landmarkProps.summitBeaconPos;
+              const placed = res.placedStructure;
+              if (
+                placed.type === 'campfire' &&
+                !this.summitFireCelebrated &&
+                Math.hypot(placed.x - summit.x, placed.z - summit.z) < 12
+              ) {
+                this.triggerSummitBeaconClimax();
+              }
+              this.saveExpedition();
             }
+          }
+          const pendingAdv = (this.survival as unknown as { consumePendingTimeAdvance?: () => number | null }).consumePendingTimeAdvance?.();
+          if (typeof pendingAdv === 'number' && Number.isFinite(pendingAdv)) {
+            this.timeOfDay = ((pendingAdv % 24) + 24) % 24;
+            this.damageFlash = 0;
           }
           if (res.discoveryPos) {
             this.vfxWildlife.spawnDiscoveryGlow(res.discoveryPos);
+            (this.audio as unknown as { playDiscoveryChord?: (p?: Vec3) => void }).playDiscoveryChord?.(res.discoveryPos);
             this.lastActionPulse = { type: 'craft', t: this.elapsed };
+            this.saveExpedition();
           }
-          const resExt = res as unknown as { retrievedArrow?: boolean; summitVictory?: boolean; nextWeather?: WeatherType };
+          const resExt = res as unknown as {
+            retrievedArrow?: boolean;
+            retrievedArrowId?: string;
+            summitVictory?: boolean;
+            nextWeather?: WeatherType;
+          };
           if (resExt.nextWeather) {
             this.weather = resExt.nextWeather;
           }
-          if (resExt.retrievedArrow) {
+          if (resExt.retrievedArrow || resExt.retrievedArrowId) {
+            if (resExt.retrievedArrowId) {
+              const mesh = this.arrowMeshes.get(resExt.retrievedArrowId);
+              if (mesh) {
+                this.scene.remove(mesh);
+                this.arrowMeshes.delete(resExt.retrievedArrowId);
+              }
+            }
+            this.fpTools.triggerUse();
             this.audio.playAction('stone_pickup', 0.6);
             this.lastActionPulse = { type: 'gather', t: this.elapsed };
           }
           if (resExt.summitVictory && !this.summitFireCelebrated) {
-            this.summitFireCelebrated = true;
-            this.landmarkProps.setSummitBeaconLit(true);
-            (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(true);
-            (this.ui as unknown as { triggerSummitVictory?: () => void }).triggerSummitVictory?.();
-            (this.audio as unknown as { playSummitBeaconChord?: () => void }).playSummitBeaconChord?.();
-            const summit = this.landmarkProps.summitBeaconPos;
-            this.vfxWildlife.spawnDiscoveryGlow(summit);
+            this.triggerSummitBeaconClimax();
           }
           if (res.rustCacheOpened) {
             this.rustCacheOpened = true;
             this.landmarkProps.setRustCacheOpened(true);
             this.lastActionPulse = { type: 'gather', t: this.elapsed };
+            this.saveExpedition();
           }
         }
 
@@ -1470,21 +1744,61 @@ export class GameEngine {
       this.updateStructurePreview();
     }
 
+    // Sync GPU 3D Bokeh UI Blur behind Crafting / Map / Pause modals!
+    const targetUiBlur =
+      this.screen === 'crafting' || this.screen === 'map' || this.screen === 'paused' ? 1.0 : 0.0;
+    (this.postProcess as unknown as { setUiBlurAmount?: (a: number) => void }).setUiBlurAmount?.(targetUiBlur);
+
     const pp = this.physics.state.position;
     this.physics.state.inShelter = this.survival.vitals.isSheltered;
 
-    // Gather active campfires first so water reflections & wildlife fire-avoidance both see them!
     if (this.debugFpForce !== null) this.fpTools.group.visible = this.debugFpForce;
     if (this.debugWaterForce !== null) this.water.group.visible = this.debugWaterForce;
     const firePositions = this.collectFirePositions();
     (this.water as unknown as { setFireSources?: (f: Array<{ pos: Vec3; intensity: number }>) => void }).setFireSources?.(firePositions);
 
+    // Align WaterSystem moonlight path strictly with SkyWeatherSystem visible moon!
+    const skyExt = this.skyWeather as unknown as {
+      getEffectiveSunDirection?: (out?: THREE.Vector3) => THREE.Vector3;
+      getMoonDirection?: (out?: THREE.Vector3) => THREE.Vector3;
+      lastLightningEvent?: { dirX: number; dirZ: number; distance: number; timestamp: number } | null;
+    };
+    const sunVec = skyExt.getEffectiveSunDirection?.() ?? new THREE.Vector3(this.atmosphere.sunDirection.x, this.atmosphere.sunDirection.y, this.atmosphere.sunDirection.z);
+    const moonVec = skyExt.getMoonDirection?.() ?? new THREE.Vector3(0.18, 0.28, -0.94);
+    (this.water as unknown as { setSunMoonDirections?: (s: THREE.Vector3, m: THREE.Vector3) => void }).setSunMoonDirections?.(sunVec, moonVec);
+    (this.water as unknown as { filterGroupsForWaterPass?: (g: THREE.Object3D[]) => void }).filterGroupsForWaterPass?.([
+      this.vegetation.group,
+      this.forest.group,
+      this.vfxWildlife.group,
+    ]);
+
+    // Forward lightning flashes to AudioEngine for synchronized directional delayed thunder!
+    const lightning = skyExt.lastLightningEvent;
+    if (lightning && this.elapsed - lightning.timestamp < 0.25) {
+      (this.audio as unknown as { notifyLightningFlash?: (dx: number, dz: number, dist: number) => void }).notifyLightningFlash?.(
+        lightning.dirX,
+        lightning.dirZ,
+        lightning.distance
+      );
+    }
+
     const playerPos = this.physics.state.position;
     this.skyWeather.update(dt, this.elapsed, this.atmosphere, playerPos, this.settings.quality);
-    this.landmarkProps.update(dt, this.elapsed, this.atmosphere);
+    (this.landmarkProps as unknown as { update: (dt: number, e: number, a: AtmosphereState, p?: Vec3) => void }).update(
+      dt,
+      this.elapsed,
+      this.atmosphere,
+      playerPos
+    );
     this.terrain.update(dt, this.elapsed, this.atmosphere, playerPos);
     this.forest.update(dt, this.elapsed, this.atmosphere);
-    this.vegetation.update(dt, this.elapsed, this.atmosphere);
+    (this.vegetation as unknown as { update: (dt: number, e: number, a: AtmosphereState, p?: Vec3, fires?: Vec3[]) => void }).update(
+      dt,
+      this.elapsed,
+      this.atmosphere,
+      playerPos,
+      firePositions.map((f) => f.pos)
+    );
     const reflectionHidden = [
       this.fpTools.group,
       this.vfxWildlife.group,
@@ -1513,15 +1827,34 @@ export class GameEngine {
       this.physics.state.swimming || this.physics.state.wading,
       reflectionHidden
     );
-    (this.vfxWildlife as unknown as { setTorchLit?: (lit: boolean) => void }).setTorchLit?.(this.survival.inventory.equippedTool === 'torch');
-    this.vfxWildlife.update(
-      dt,
-      this.elapsed,
-      this.atmosphere,
-      playerPos,
-      this.survival.structures,
-      this.settings.quality
+
+    // Campfire warmth proximity for first-person hand glow & wet-clothing steam!
+    const nearestFire = this.getNearestCampfireInfo();
+    const fireProx = nearestFire.lit ? Math.max(0, 1 - nearestFire.distance / 9.5) : 0;
+    const firePulse = this.survival.vitals.isWarmingByFire ? 0.55 + 0.45 * Math.sin(this.elapsed * 4.5) : 0;
+    (this.fpTools as unknown as { setFireProximity?: (p: number, pulse?: number) => void }).setFireProximity?.(fireProx, firePulse);
+    const nearestFirePos = firePositions.length > 0 ? firePositions[0].pos : undefined;
+    (this.vfxWildlife as unknown as { setDryingSteam?: (active: boolean, pos?: Vec3) => void }).setDryingSteam?.(
+      this.survival.vitals.isWet && fireProx > 0.25 && !this.survival.vitals.isSheltered,
+      nearestFirePos
     );
+    (this.vfxWildlife as unknown as { setTorchLit?: (lit: boolean) => void }).setTorchLit?.(this.survival.inventory.equippedTool === 'torch');
+    const vfxUpdateExt = this.vfxWildlife as unknown as {
+      update: (
+        dt: number,
+        elapsed: number,
+        atmo: AtmosphereState,
+        playerPos: Vec3,
+        structures: PlacedStructure[],
+        quality: string,
+        opts?: { torchLit?: boolean; ambientTempC?: number; inShelter?: boolean }
+      ) => void;
+    };
+    vfxUpdateExt.update(dt, this.elapsed, this.atmosphere, playerPos, this.survival.structures, this.settings.quality, {
+      torchLit: this.survival.inventory.equippedTool === 'torch',
+      ambientTempC: this.survival.vitals.ambientTempC,
+      inShelter: this.survival.vitals.isSheltered,
+    });
 
     this.fpTools.setEquipped(this.survival.inventory.equippedTool);
     this.fpTools.setBowDraw(this.survival.inventory.bowDrawAmount);
@@ -1536,12 +1869,15 @@ export class GameEngine {
 
     this.updateProjectilesAndProps();
 
-    // Update 3D spatial audio
+    // Update 3D spatial audio (with exact curved creek distance!)
     const lakeDist = this.terrain.getLakeDistance(pp.x, pp.z);
-    const creekDist = Math.min(
-      Math.hypot(pp.x - WORLD_CONFIG.CREEK_START.x, pp.z - WORLD_CONFIG.CREEK_START.z),
-      Math.hypot(pp.x - WORLD_CONFIG.CREEK_END.x, pp.z - WORLD_CONFIG.CREEK_END.z)
-    );
+    const terrainExt = this.terrain as unknown as { getCreekDistance?: (x: number, z: number) => number };
+    const creekDist = terrainExt.getCreekDistance
+      ? terrainExt.getCreekDistance(pp.x, pp.z)
+      : Math.min(
+          Math.hypot(pp.x - WORLD_CONFIG.CREEK_START.x, pp.z - WORLD_CONFIG.CREEK_START.z),
+          Math.hypot(pp.x - WORLD_CONFIG.CREEK_END.x, pp.z - WORLD_CONFIG.CREEK_END.z)
+        );
     this.audio.update(dt, {
       playerPos: pp,
       forward: this.getLookDirection(),
@@ -1584,6 +1920,7 @@ export class GameEngine {
     this.metrics.textures = this.renderer.info.memory.textures;
 
     this.input.clearFrameEdges();
+    (this.ui as unknown as { setSaveAvailable?: (has: boolean) => void }).setSaveAvailable?.(this.hasSaveData);
     this.ui.update(this.buildSnapshot());
   };
 
@@ -1592,11 +1929,16 @@ export class GameEngine {
     const lookDir = this.getLookDirection();
     let shelterPreviewValid = true;
     if (this.survival.inventory.activePlacement) {
-      shelterPreviewValid = this.survival.getStructurePreviewPos(
-        this.physics.state.position,
-        lookDir,
-        this.terrain
-      ).valid;
+      shelterPreviewValid = (
+        this.survival as unknown as {
+          getStructurePreviewPos: (
+            p: Vec3,
+            d: Vec3,
+            t: TerrainSystem,
+            trees?: TreeInstance[]
+          ) => { pos: Vec3; valid: boolean; rotationY: number };
+        }
+      ).getStructurePreviewPos(this.physics.state.position, lookDir, this.terrain, this.forest.trees).valid;
     }
 
     return {
@@ -1608,16 +1950,18 @@ export class GameEngine {
       hudHidden: this.hudHidden,
       damageFlash: this.damageFlash,
       canteenCharges: (this.survival as unknown as { canteenCharges?: number }).canteenCharges,
+      canteenRawCharges: (this.survival as unknown as { canteenRawCharges?: number }).canteenRawCharges,
       warmthGear: Object.entries((this.survival as unknown as { clothing?: Record<string, boolean> }).clothing || {})
         .filter(([, eq]) => Boolean(eq))
         .map(([k]) => k),
       clothing: (this.survival as unknown as { clothing?: Record<string, boolean> }).clothing,
       colorGrade: this.photoColorGrade,
+      hasSaveData: this.hasSaveData,
       vitals: this.survival.vitals,
       inventory: this.survival.inventory,
       player: this.physics.state,
       atmosphere: this.atmosphere,
-      interaction: this.screen === 'playing' && !this.photoMode.active ? this.interaction : null,
+      interaction: this.screen === 'playing' && !this.photoMode.active && this.elapsed > 2.2 ? this.interaction : null,
       landmarks: this.landmarks,
       notifications: this.survival.notifications,
       discoveredCount: this.landmarks.filter((l) => l.discovered).length,
@@ -1664,10 +2008,11 @@ export class GameEngine {
       giveStarterCampfire: () => {
         const p = this.physics.state.position;
         const yaw = this.physics.state.yaw;
-        // Place campfire cleanly 3.6m ahead so roaring flame & stone firepit frame beautifully!
-        const fx = p.x - Math.sin(yaw) * 3.6;
-        const fz = p.z - Math.cos(yaw) * 3.6;
+        // Place campfire cleanly 4.4m ahead & angle gently down so full stone firepit + roaring flame sits in lower golden third!
+        const fx = p.x - Math.sin(yaw) * 4.4;
+        const fz = p.z - Math.cos(yaw) * 4.4;
         const fy = this.terrain.getHeight(fx, fz);
+        this.physics.state.pitch = -0.22;
         this.survival.inventory.items.wood = (this.survival.inventory.items.wood || 0) + 4;
         this.survival.inventory.items.stone = (this.survival.inventory.items.stone || 0) + 4;
         this.survival.inventory.items.stick = (this.survival.inventory.items.stick || 0) + 4;
@@ -1683,9 +2028,60 @@ export class GameEngine {
         this.vfxWildlife.syncStructures(this.survival.structures);
       },
       lightSummitBeacon: () => {
-        this.summitFireCelebrated = true;
-        this.landmarkProps.setSummitBeaconLit(true);
-        (this.vfxWildlife as unknown as { setSummitBeaconLit?: (l: boolean) => void }).setSummitBeaconLit?.(true);
+        this.triggerSummitBeaconClimax();
+      },
+      demoAction: (kind: 'axe_chop' | 'bow_draw' | 'underwater' | 'summit_beacon') => {
+        this.survival.inventory.items.wood = Math.max(this.survival.inventory.items.wood || 0, 10);
+        this.survival.inventory.items.stone = Math.max(this.survival.inventory.items.stone || 0, 10);
+        this.survival.inventory.items.stick = Math.max(this.survival.inventory.items.stick || 0, 10);
+        this.survival.inventory.items.flint = Math.max(this.survival.inventory.items.flint || 0, 10);
+        if (kind === 'axe_chop') {
+          this.survival.tryCraft('axe', this.physics.state.position, 999, false);
+          this.survival.equipTool('axe');
+          const tree = this.forest.trees.find((t) => t.isChoppable && t.state === 'standing');
+          if (tree) {
+            const tx = tree.x + 1.85;
+            const tz = tree.z + 0.6;
+            const yaw = Math.atan2(-(tree.x - tx), -(tree.z - tz));
+            const ty = this.terrain.getHeight(tx, tz);
+            this.physics.setSpawn(tx, tz, yaw);
+            this.physics.state.position.y = ty;
+            this.physics.state.pitch = -0.04;
+            this.fpTools.setEquipped('axe');
+            this.fpTools.triggerSwing();
+            this.forest.chopTree(tree.id, -Math.sin(yaw), -Math.cos(yaw));
+            this.vfxWildlife.spawnWoodChips({ x: tree.x, y: tree.y + 1.25, z: tree.z }, { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, 22);
+          }
+        } else if (kind === 'bow_draw') {
+          this.survival.tryCraft('bow', this.physics.state.position, 999, false);
+          this.survival.tryCraft('arrows', this.physics.state.position, 999, false);
+          this.survival.inventory.items.arrow = Math.max(this.survival.inventory.items.arrow || 0, 8);
+          this.survival.equipTool('bow');
+          this.survival.inventory.bowDrawAmount = 1.0;
+          this.fpTools.setEquipped('bow');
+          this.fpTools.setArrowCount(8);
+          this.fpTools.setBowDraw(1.0);
+          this.setTimeOfDay(16.2);
+          this.setWeather('clear');
+          this.physics.setSpawn(-11, 26, -0.45);
+          this.physics.state.pitch = -0.04;
+        } else if (kind === 'underwater') {
+          this.setTimeOfDay(12.2);
+          this.setWeather('clear');
+          this.physics.setSpawn(12.5, 13.5, 1.95);
+          this.physics.state.position.y = WORLD_CONFIG.LAKE_LEVEL - 0.92;
+          this.physics.state.swimming = true;
+          this.physics.state.wading = true;
+          this.physics.state.pitch = 0.22;
+          this.fpTools.group.visible = false;
+        } else if (kind === 'summit_beacon') {
+          this.setTimeOfDay(21.3);
+          this.setWeather('clear');
+          this.physics.setSpawn(-62.5, -74.5, -2.35);
+          this.physics.state.pitch = -0.05;
+          this.survival.vitals.health = 100;
+          this.triggerSummitBeaconClimax();
+        }
       },
       getSnapshot: () => this.buildSnapshot(),
       getMetrics: () => ({ ...this.metrics }),

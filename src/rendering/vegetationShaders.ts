@@ -28,7 +28,7 @@ export function createVegetationShaderUniforms(): VegetationShaderUniforms {
 
 /**
  * Fallback multi-blade alpine grass tuft alpha-cutout texture (512x512)
- * harmonized with calibrated alpine emerald-olive meadow terrain.
+ * in authentic deep earthy Alpine Meadow Olive-Forest Green with dark soil-blended roots.
  */
 export function createAlpineGrassTexture(): THREE.CanvasTexture {
   const size = 512;
@@ -44,27 +44,27 @@ export function createAlpineGrassTexture(): THREE.CanvasTexture {
     return seed / 4294967296;
   };
 
-  const bladeCount = 44;
+  const bladeCount = 54;
   for (let i = 0; i < bladeCount; i++) {
-    const rootX = size * 0.16 + rand() * size * 0.68;
-    const rootY = size * 0.99;
-    const height = size * (0.48 + rand() * 0.46);
-    const leanX = (rootX - size * 0.5) * 0.75 + (rand() - 0.5) * 75;
-    const width = 4.2 + rand() * 4.8;
-    const isDry = rand() < 0.14;
+    const rootX = size * 0.08 + rand() * size * 0.84;
+    const rootY = size * 0.995;
+    const height = size * (0.44 + rand() * 0.52);
+    const leanX = (rootX - size * 0.5) * 1.05 + (rand() - 0.5) * 92;
+    const width = 2.8 + rand() * 3.4;
+    const isDry = rand() < 0.20;
 
     const tipX = rootX + leanX;
     const tipY = rootY - height;
     const grad = ctx.createLinearGradient(rootX, rootY, tipX, tipY);
     if (isDry) {
-      grad.addColorStop(0, '#273619');
-      grad.addColorStop(0.55, '#5b7036');
-      grad.addColorStop(1, '#a79862');
+      grad.addColorStop(0, '#1f2814');
+      grad.addColorStop(0.45, '#4d5a2b');
+      grad.addColorStop(1, '#8f8c48');
     } else {
-      grad.addColorStop(0, '#243418');
-      grad.addColorStop(0.52, '#4e7331');
-      grad.addColorStop(0.88, '#739349');
-      grad.addColorStop(1, '#93a85a');
+      grad.addColorStop(0, '#182110');
+      grad.addColorStop(0.28, '#2e411b');
+      grad.addColorStop(0.68, '#456226');
+      grad.addColorStop(1, '#5e7630');
     }
 
     ctx.fillStyle = grad;
@@ -86,7 +86,7 @@ export function createAlpineGrassTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Fallback serrated woodland fern frond alpha-cutout texture (512x512).
+ * Fallback serrated woodland fern frond alpha-cutout texture (512x512) in deep natural forest green.
  */
 export function createWoodlandFernTexture(): THREE.CanvasTexture {
   const size = 512;
@@ -103,27 +103,27 @@ export function createWoodlandFernTexture(): THREE.CanvasTexture {
   };
 
   const cx = size * 0.5;
-  ctx.strokeStyle = '#2f4f26';
-  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#273f1f';
+  ctx.lineWidth = 4.5;
   ctx.lineCap = 'round';
   ctx.beginPath();
   ctx.moveTo(cx, size * 0.98);
   ctx.quadraticCurveTo(cx, size * 0.5, cx, size * 0.05);
   ctx.stroke();
 
-  const pairs = 22;
+  const pairs = 20;
   for (let i = 0; i < pairs; i++) {
     const t = (i + 1) / (pairs + 1);
     const y = size * (0.94 - t * 0.88);
     const envelope = Math.sin(Math.pow(t, 0.65) * Math.PI * 0.96);
-    const leafLen = size * 0.44 * (0.28 + envelope * 0.72);
-    const leafW = 12 + envelope * 10;
+    const leafLen = size * 0.42 * (0.28 + envelope * 0.72);
+    const leafW = 10 + envelope * 8;
 
     for (let s = -1; s <= 1; s += 2) {
-      const bright = 0.72 + t * 0.32 + (rand() - 0.5) * 0.14;
-      const r = Math.round(40 * bright);
-      const g = Math.round(86 * bright);
-      const b = Math.round(36 * bright);
+      const bright = 0.70 + t * 0.30 + (rand() - 0.5) * 0.14;
+      const r = Math.round(28 * bright);
+      const g = Math.round(62 * bright);
+      const b = Math.round(26 * bright);
       ctx.fillStyle = `rgb(${r},${g},${b})`;
 
       ctx.beginPath();
@@ -154,15 +154,16 @@ export interface VegetationPatchOptions {
   translucency?: number;
   baseDarken?: number;
   normalUpBias?: number; // 0..1 blend normal toward (0,1,0) for lush sunlit grass carpet
-  terrainColorMatch?: boolean; // harmonize macro emerald/olive patches with TerrainSystem meadow
+  terrainColorMatch?: boolean; // harmonize macro olive-forest patches with TerrainSystem meadow
   useUvSway?: boolean; // derive sway weight from uv.y when no custom aSway attribute exists
   nightDarkenStrength?: number;
+  rootSoilBlend?: boolean; // dark earthy soil-blended root grounding for meadow grass
 }
 
 /**
  * Injects multi-wave alpine meadow wind animation, smooth player-proximity grass parting,
- * upward-biased grass normals, terrain-matched meadow tones, sunlit subsurface translucency,
- * and strict physical night darkening (`uNightFactor` — ZERO glowing green at night!).
+ * dark soil-blended root grounding, earthy Alpine Meadow Olive-Forest Green calibration (NO mint clay!),
+ * restrained natural olive-gold translucency, and physical night darkening.
  */
 export function patchVegetationMaterial(
   material: THREE.MeshStandardMaterial,
@@ -171,12 +172,13 @@ export function patchVegetationMaterial(
 ): void {
   const swayStrength = options.swayStrength ?? 1.0;
   const waveScale = options.waveScale ?? 0.32;
-  const translucency = options.translucency ?? 0.55;
-  const baseDarken = options.baseDarken ?? 0.82;
+  const translucency = options.translucency ?? 0.44;
+  const baseDarken = options.baseDarken ?? 0.46;
   const normalUpBias = options.normalUpBias ?? 0.0;
   const terrainColorMatch = Boolean(options.terrainColorMatch);
   const useUvSway = Boolean(options.useUvSway);
   const nightDarkenStrength = options.nightDarkenStrength ?? 1.0;
+  const rootSoilBlend = Boolean(options.rootSoilBlend);
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
@@ -237,34 +239,33 @@ export function patchVegetationMaterial(
         // Multi-wave rolling alpine valley meadow wind + organic high-frequency blade flutter
         float phase1 = dot(vegWorldBase.xz, uWindDir) * ${waveScale.toFixed(3)};
         float phase2 = vegWorldBase.x * ${(waveScale * 0.62).toFixed(3)} - vegWorldBase.z * ${(waveScale * 0.54).toFixed(3)};
-        float windAmp = (0.14 + uWindSpeed * 1.15) * ${swayStrength.toFixed(3)};
+        float windAmp = (0.12 + uWindSpeed * 1.05) * ${swayStrength.toFixed(3)};
 
-        float broadGust = sin(uTime * (1.35 + uWindSpeed * 1.25) - phase1) * 0.54;
-        float crossSwell = sin(uTime * 2.45 - phase2 * 1.4 + 1.3) * 0.28;
-        float tipFlutter = sin(uTime * 5.8 + phase1 * 3.7 + phase2 * 2.9 + transformed.y * 4.2) * 0.18 * (0.32 + uWindSpeed);
+        float broadGust = sin(uTime * (1.32 + uWindSpeed * 1.18) - phase1) * 0.54;
+        float crossSwell = sin(uTime * 2.42 - phase2 * 1.4 + 1.3) * 0.28;
+        float tipFlutter = sin(uTime * 5.6 + phase1 * 3.7 + phase2 * 2.9 + transformed.y * 4.2) * 0.18 * (0.30 + uWindSpeed);
         float bend = (broadGust + crossSwell + tipFlutter) * windAmp * swaySq;
 
         vec2 perp = vec2(-uWindDir.y, uWindDir.x);
-        vec2 windDisp = uWindDir * bend * 0.28 + perp * (crossSwell * windAmp * swaySq * 0.085);
+        vec2 windDisp = uWindDir * bend * 0.26 + perp * (crossSwell * windAmp * swaySq * 0.08);
 
         // Smooth organic parting as player walks or runs through alpine meadow grass
         vec2 fromPlayer = vegWorldBase.xz - uPlayerPos.xz;
         float pDist = length(fromPlayer);
         if (pDist < 1.45 && pDist > 0.01) {
-          float push = (1.0 - pDist / 1.45) * swaySq * 0.34;
+          float push = (1.0 - pDist / 1.45) * swaySq * 0.32;
           windDisp += normalize(fromPlayer) * push;
         }
 
         #ifdef USE_INSTANCING
-          // Convert world-space wind push cleanly into instance local orientation
           vec2 localPush = windDisp / max(instScaleY * 0.45, 0.35);
           transformed.x += localPush.x;
           transformed.z += localPush.y;
-          transformed.y -= length(localPush) * 0.20;
+          transformed.y -= length(localPush) * 0.18;
         #else
           transformed.x += windDisp.x;
           transformed.z += windDisp.y;
-          transformed.y -= length(windDisp) * 0.20;
+          transformed.y -= length(windDisp) * 0.18;
         #endif
 
         vBladeTip = swayAttr;
@@ -294,16 +295,28 @@ export function patchVegetationMaterial(
 
     const terrainMatchSnippet = terrainColorMatch
       ? /* glsl */ `
-        // Seamless natural emerald-olive alpine meadow tone matching TerrainSystem terrainShader.ts!
+        // Deep, earthy Alpine Meadow Olive-Forest Green calibration (KILLED pale mint clay!)
+        // Target linear tones: [0.16, 0.27, 0.11] -> [0.27, 0.39, 0.15] -> sunlit dry golden-straw tips [0.42, 0.44, 0.22]
         float macroN = vNoise(vVegWorldPos.xz * 0.085);
-        vec3 alpineEmerald = vec3(0.84, 1.00, 0.78);
-        vec3 sunlitOlive   = vec3(1.10, 1.02, 0.78);
-        vec3 meadowHue     = mix(alpineEmerald, sunlitOlive, smoothstep(0.28, 0.74, macroN));
-        diffuseColor.rgb  *= meadowHue;
-        // Gentle distance softening so mid-ground grass melts smoothly into terrain meadow
+        float finePatch = vNoise(vVegWorldPos.xz * 0.36 + vec2(4.1, 7.3));
+        vec3 deepOliveForest = vec3(0.78, 0.88, 0.68);
+        vec3 lushMeadowGreen = vec3(0.94, 1.00, 0.80);
+        vec3 dryStrawOlive   = vec3(1.06, 1.00, 0.72);
+        vec3 meadowHue = mix(deepOliveForest, lushMeadowGreen, smoothstep(0.20, 0.72, macroN));
+        meadowHue = mix(meadowHue, dryStrawOlive, smoothstep(0.58, 0.88, finePatch) * 0.42);
+        diffuseColor.rgb *= meadowHue;
+        // Subtle distance harmonization so mid-ground grass melts seamlessly into terrain meadow
         float camDist = length(cameraPosition.xz - vVegWorldPos.xz);
-        float distSettle = smoothstep(22.0, 58.0, camDist);
-        diffuseColor.rgb  *= mix(1.0, 0.90, distSettle);
+        float distSettle = smoothstep(20.0, 56.0, camDist);
+        diffuseColor.rgb *= mix(1.0, 0.90, distSettle);
+        `
+      : '';
+
+    const rootSoilSnippet = rootSoilBlend
+      ? /* glsl */ `
+        // Subtle earthy soil-blended root collar so every grass tuft anchors seamlessly into meadow turf!
+        float soilMix = 1.0 - smoothstep(0.0, 0.22, vBladeTip);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.055, 0.072, 0.036), soilMix * 0.46);
         `
       : '';
 
@@ -340,45 +353,50 @@ export function patchVegetationMaterial(
         '#include <color_fragment>',
         /* glsl */ `
         #include <color_fragment>
-        // Natural root-to-tip meadow grounding (harmonized with terrain — NEVER harsh black spikes!)
-        float rootAO = mix(${baseDarken.toFixed(3)}, 1.12, smoothstep(0.0, 0.72, vBladeTip));
+        // Dark root-to-tip grounding gradient (kills floating bright sticker look!)
+        float rootAO = mix(${baseDarken.toFixed(3)}, 1.06, smoothstep(0.0, 0.42, vBladeTip));
         diffuseColor.rgb *= rootAO;
+        ${rootSoilSnippet}
 
         // Organic macro meadow patch variation
         float patchN = vNoise(vVegWorldPos.xz * 0.12);
-        diffuseColor.rgb *= (0.93 + patchN * 0.14);
+        diffuseColor.rgb *= (0.90 + patchN * 0.18);
         ${terrainMatchSnippet}
 
-        // Rain wetness darkening & deeper chlorophyll saturation
+        // Rain wetness darkening & deeper earthy saturation
         float nightClamped = clamp(uNightFactor, 0.0, 1.0) * ${nightDarkenStrength.toFixed(3)};
-        diffuseColor.rgb *= mix(1.0, 0.78, uWetness * 0.72);
+        diffuseColor.rgb *= mix(1.0, 0.74, uWetness * 0.76);
 
-        // Subtle physical nocturnal darkening so grass/flowers NEVER glow neon green at 21:48!
-        diffuseColor.rgb *= mix(1.0, 0.64, nightClamped);
+        // Physical nocturnal darkening so grass/reeds NEVER glow neon green at night
+        diffuseColor.rgb *= mix(1.0, 0.58, nightClamped);
         `
       )
       .replace(
         '#include <roughnessmap_fragment>',
         /* glsl */ `
         #include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.36, uWetness * 0.68);
+        roughnessFactor = clamp(roughnessFactor + 0.08, 0.76, 0.98);
+        roughnessFactor = mix(roughnessFactor, 0.44, uWetness * 0.65);
         `
       )
       .replace(
         '#include <opaque_fragment>',
         /* glsl */ `
-        // Sun-backlit translucent leaf/blade subsurface scattering + physically calibrated sky fill
-        // STRICTLY gated by (1.0 - uNightFactor) and uSunIntensity (KILLS night brightening hack!)
         vec3 vDir = normalize(cameraPosition - vVegWorldPos);
         vec3 sunN = normalize(uSunDir);
         float dayPresence = 1.0 - clamp(uNightFactor, 0.0, 1.0);
-        float backLit = pow(clamp(dot(vDir, -sunN), 0.0, 1.0), 2.3);
-        float tipThin = smoothstep(0.08, 0.92, vBladeTip);
-        float sunFactor = clamp(uSunIntensity * 0.34, 0.0, 1.15) * (1.0 - clamp(uNightFactor, 0.0, 1.0) * 0.92);
-        vec3 sssTint = vec3(0.92, 1.12, 0.54) * uSunColor * sunFactor * backLit * tipThin * ${translucency.toFixed(3)};
 
-        float daySkyFill = dayPresence * clamp(uSunIntensity * 0.24, 0.0, 1.0);
-        vec3 skyFill = vec3(0.15, 0.22, 0.16) * daySkyFill + vec3(0.015, 0.028, 0.052) * clamp(uNightFactor, 0.0, 1.0);
+        // Restrain pale sky specular glare on grass blades!
+        outgoingLight = totalDiffuse * 0.94 + totalSpecular * 0.24;
+
+        // Restrained natural warm olive-gold backlit translucency (NO fluorescent lime!)
+        float backLit = pow(clamp(dot(vDir, -sunN), 0.0, 1.0), 2.5);
+        float tipThin = smoothstep(0.16, 0.94, vBladeTip);
+        float sunFactor = clamp(uSunIntensity * 0.30, 0.0, 1.05) * (1.0 - clamp(uNightFactor, 0.0, 1.0) * 0.94);
+        vec3 sssTint = vec3(0.48, 0.60, 0.26) * uSunColor * sunFactor * backLit * tipThin * ${translucency.toFixed(3)};
+
+        float daySkyFill = dayPresence * clamp(uSunIntensity * 0.20, 0.0, 0.95);
+        vec3 skyFill = vec3(0.10, 0.16, 0.10) * daySkyFill + vec3(0.018, 0.032, 0.058) * clamp(uNightFactor, 0.0, 1.0);
         outgoingLight += diffuseColor.rgb * (sssTint + skyFill);
 
         #include <opaque_fragment>
@@ -387,8 +405,8 @@ export function patchVegetationMaterial(
   };
 
   material.customProgramCacheKey = () =>
-    `veg-v3-${swayStrength.toFixed(2)}-${waveScale.toFixed(2)}-${translucency.toFixed(2)}-${normalUpBias.toFixed(2)}-${
+    `veg-v4-${swayStrength.toFixed(2)}-${waveScale.toFixed(2)}-${translucency.toFixed(2)}-${normalUpBias.toFixed(2)}-${
       terrainColorMatch ? 'tm1' : 'tm0'
-    }-${useUvSway ? 'uv1' : 'sw1'}-${nightDarkenStrength.toFixed(2)}`;
+    }-${useUvSway ? 'uv1' : 'sw1'}-${nightDarkenStrength.toFixed(2)}-${rootSoilBlend ? 'rs1' : 'rs0'}`;
   material.needsUpdate = true;
 }

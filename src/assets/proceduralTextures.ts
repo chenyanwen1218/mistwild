@@ -7,6 +7,7 @@ export type ConiferFoliageSpecies = 'spruce' | 'fir' | 'pine';
 export type AlpineFoliageClusterKind =
   | 'shrub'
   | 'berry_leaf'
+  | 'herb_sage'
   | 'flower_daisy'
   | 'flower_lupine'
   | 'flower_buttercup'
@@ -614,31 +615,32 @@ export function createConiferSpeciesSprigTexture(
 
   const rng = mulberry32(species === 'pine' ? 61307 : species === 'fir' ? 94117 : 70713);
 
-  // Rich, vibrant yet natural Alpine conifer botanical color palettes (never muddy black!)
+  // Authentic Deep Alpine Spruce / Silver Fir / Scots Pine Forest Green palettes (calibrated in sRGB so Three.js linear PBR
+  // lands squarely on [0.07,0.14,0.07] shadow -> [0.18,0.31,0.15] evergreen -> [0.30,0.42,0.19] olive-gold tip — ZERO lime!)
   const palette =
     species === 'pine'
       ? {
-          deep: [30, 56, 34],
-          mid: [64, 102, 52],
-          tip: [124, 152, 82],
-          newGrowth: [154, 174, 96],
-          twig: [94, 62, 44],
+          deep: [34, 54, 32],
+          mid: [74, 108, 56],
+          tip: [122, 144, 82],
+          newGrowth: [142, 156, 92],
+          twig: [96, 62, 44],
         }
       : species === 'fir'
       ? {
-          deep: [26, 54, 38],
-          mid: [54, 94, 64],
-          tip: [112, 152, 108],
-          newGrowth: [142, 174, 120],
-          twig: [74, 56, 44],
+          deep: [30, 56, 38],
+          mid: [66, 108, 68],
+          tip: [112, 148, 92],
+          newGrowth: [132, 160, 104],
+          twig: [78, 58, 45],
         }
       : {
-          // Alpine Norway Spruce (Picea abies): deep pine shadow -> rich natural alpine spruce -> warm sunlit tips
-          deep: [26, 52, 31],
-          mid: [54, 92, 51],
-          tip: [108, 144, 76],
-          newGrowth: [140, 162, 90],
-          twig: [82, 60, 44],
+          // Alpine Norway Spruce (Picea abies): deep pine shadow -> rich evergreen -> muted warm olive-gold tips
+          deep: [30, 54, 32],
+          mid: [68, 108, 56],
+          tip: [116, 144, 78],
+          newGrowth: [138, 156, 90],
+          twig: [84, 62, 46],
         };
 
   // Draw a finely tapered woody twig stem with subtle bark texture
@@ -724,8 +726,8 @@ export function createConiferSpeciesSprigTexture(
       drawWoodTwig(a.x, a.y, b.x, b.y, wA, wB, depthShade);
     }
 
-    const stationStep = Math.max(5.2, (species === 'pine' ? 17.5 : 10.8) * sc);
-    const totalStations = Math.max(5, Math.floor((length / stationStep) * densityScale));
+    const stationStep = Math.max(4.2, (species === 'pine' ? 8.0 : 7.2) * sc);
+    const totalStations = Math.max(7, Math.floor((length / stationStep) * densityScale));
     const minEdge = 4;
     const maxCoord = size - 4;
 
@@ -739,7 +741,7 @@ export function createConiferSpeciesSprigTexture(
       const pang = lerp(pts[si].ang, pts[si + 1].ang, frac);
 
       const taper = Math.sin(Math.pow(t, 0.72) * Math.PI * 0.90 + 0.14);
-      const needlesPerNode = species === 'pine' ? 4 + Math.floor(rng() * 2) : 4 + Math.floor(rng() * 2);
+      const needlesPerNode = species === 'pine' ? 7 + Math.floor(rng() * 3) : 6 + Math.floor(rng() * 2);
 
       for (let n = 0; n < needlesPerNode; n++) {
         const isLeft = n % 2 === 0 ? -1 : 1;
@@ -788,7 +790,7 @@ export function createConiferSpeciesSprigTexture(
   const tipY = size * 0.03;
 
   if (species === 'pine') {
-    // Alpine Scots Pine: airy, feathery radiating pine-needle fascicle clusters with natural sky gaps!
+    // Alpine Scots Pine: airy, feathery radiating pine-needle fascicle clusters with abundant open sky gaps!
     const drawPineTuftBranch = (
       x0: number,
       y0: number,
@@ -799,104 +801,111 @@ export function createConiferSpeciesSprigTexture(
     ) => {
       const x1 = x0 + Math.cos(ang) * len;
       const y1 = y0 + Math.sin(ang) * len;
-      drawFineNeedleSpray(x0, y0, ang, len, 92 * sc, shade * 0.9, twigW, (rng() - 0.5) * 0.18, 0.85);
-      const bursts = 14 + Math.floor(rng() * 5);
+      drawFineNeedleSpray(x0, y0, ang, len, 96 * sc, shade * 0.86, twigW, (rng() - 0.5) * 0.22, 0.72);
+      const bursts = 8 + Math.floor(rng() * 4);
       for (let b = 0; b < bursts; b++) {
-        const ba = ang + (b / (bursts - 1) - 0.5) * 2.95 + (rng() - 0.5) * 0.22;
-        const bl = (78 + rng() * 86) * sc;
-        const sun = Math.max(0.48, Math.min(1.14, shade * (0.78 + rng() * 0.4)));
-        drawFineNeedleSpray(x1, y1, ba, bl, (68 + rng() * 36) * sc, sun, 1.0, (rng() - 0.5) * 0.16, 0.52);
+        const ba = ang + (b / (bursts - 1) - 0.5) * 2.75 + (rng() - 0.5) * 0.28;
+        const bl = (88 + rng() * 78) * sc;
+        const sun = Math.max(0.45, Math.min(1.06, shade * (0.72 + rng() * 0.36)));
+        drawFineNeedleSpray(x1, y1, ba, bl, (78 + rng() * 32) * sc, sun, 0.9, (rng() - 0.5) * 0.18, 0.40);
       }
     };
 
-    drawWoodTwig(baseX, baseY, baseX - 14 * sc, baseY - 220 * sc, 12 * sc, 8 * sc, 0.92);
-    drawWoodTwig(baseX - 14 * sc, baseY - 220 * sc, baseX + 10 * sc, baseY - 460 * sc, 8 * sc, 5 * sc, 0.98);
-    drawWoodTwig(baseX + 10 * sc, baseY - 460 * sc, baseX - 6 * sc, tipY + 100 * sc, 5 * sc, 2.4 * sc, 1.04);
+    drawWoodTwig(baseX, baseY, baseX - 14 * sc, baseY - 220 * sc, 10 * sc, 7 * sc, 0.86);
+    drawWoodTwig(baseX - 14 * sc, baseY - 220 * sc, baseX + 10 * sc, baseY - 460 * sc, 7 * sc, 4.5 * sc, 0.92);
+    drawWoodTwig(baseX + 10 * sc, baseY - 460 * sc, baseX - 6 * sc, tipY + 110 * sc, 4.5 * sc, 2.0 * sc, 0.98);
 
     const tufts = [
-      { yOff: 155, xOff: -12, ang: -Math.PI * 0.74, len: 195, shade: 0.86, twigW: 6.5 },
-      { yOff: 195, xOff: -10, ang: -Math.PI * 0.26, len: 195, shade: 0.88, twigW: 6.5 },
-      { yOff: 310, xOff: 4, ang: -Math.PI * 0.78, len: 225, shade: 0.94, twigW: 5.5 },
-      { yOff: 345, xOff: 8, ang: -Math.PI * 0.22, len: 225, shade: 0.96, twigW: 5.5 },
-      { yOff: 475, xOff: 6, ang: -Math.PI * 0.68, len: 205, shade: 1.0, twigW: 4.5 },
-      { yOff: 515, xOff: 0, ang: -Math.PI * 0.32, len: 205, shade: 1.02, twigW: 4.5 },
-      { yOff: 645, xOff: -2, ang: -Math.PI * 0.62, len: 170, shade: 1.06, twigW: 3.5 },
-      { yOff: 685, xOff: 0, ang: -Math.PI * 0.38, len: 170, shade: 1.08, twigW: 3.5 },
-      { yOff: 810, xOff: -4, ang: -Math.PI * 0.5, len: 130, shade: 1.12, twigW: 2.8 },
+      { yOff: 165, xOff: -16, ang: -Math.PI * 0.78, len: 175, shade: 0.80, twigW: 5.5 },
+      { yOff: 215, xOff: -10, ang: -Math.PI * 0.22, len: 175, shade: 0.84, twigW: 5.5 },
+      { yOff: 345, xOff: 6, ang: -Math.PI * 0.82, len: 205, shade: 0.90, twigW: 4.5 },
+      { yOff: 395, xOff: 12, ang: -Math.PI * 0.18, len: 195, shade: 0.94, twigW: 4.5 },
+      { yOff: 535, xOff: 6, ang: -Math.PI * 0.72, len: 180, shade: 0.98, twigW: 3.8 },
+      { yOff: 585, xOff: -2, ang: -Math.PI * 0.28, len: 175, shade: 1.00, twigW: 3.8 },
+      { yOff: 715, xOff: -4, ang: -Math.PI * 0.62, len: 150, shade: 1.04, twigW: 3.0 },
+      { yOff: 765, xOff: 2, ang: -Math.PI * 0.38, len: 140, shade: 1.06, twigW: 3.0 },
+      { yOff: 865, xOff: -4, ang: -Math.PI * 0.5, len: 105, shade: 1.08, twigW: 2.2 },
     ];
     for (const tf of tufts) {
       drawPineTuftBranch(baseX + tf.xOff * sc, baseY - tf.yOff * sc, tf.ang, tf.len * sc, tf.shade, tf.twigW * sc);
     }
   } else {
-    // Alpine Spruce & Mountain Silver Fir: lush, feathery, natural conifer bough spray!
+    // Alpine Spruce & Silver Fir: delicate, airy, feathery botanical conifer frond spray with REAL sky gaps!
+    // (NOT a solid filled green triangle paddle — fine feathery needle pinnae taper gracefully with lacy silhouettes!)
     const isFir = species === 'fir';
     const spineLen = baseY - tipY;
-    const spineCurve = isFir ? 0.015 : 0.032;
+    const spineCurve = isFir ? 0.018 : 0.036;
 
     const spinePt = (t: number): { x: number; y: number } => ({
-      x: baseX + Math.sin(t * Math.PI) * 16 * sc * (isFir ? 0.6 : 1.0) + (rng() - 0.5) * 2 * sc,
-      y: baseY - t * (spineLen - 22 * sc),
+      x: baseX + Math.sin(t * Math.PI) * 14 * sc * (isFir ? 0.6 : 1.0) + (rng() - 0.5) * 2 * sc,
+      y: baseY - t * (spineLen - 26 * sc),
     });
-    const spineSteps = 16;
+    const spineSteps = 15;
     for (let s = 0; s < spineSteps; s++) {
       const a = spinePt(s / spineSteps);
       const b = spinePt((s + 1) / spineSteps);
-      const wa = Math.max(1.1, (isFir ? 10 : 8.5) * sc * (1 - (s / spineSteps) * 0.82));
-      const wb = Math.max(0.8, (isFir ? 10 : 8.5) * sc * (1 - ((s + 1) / spineSteps) * 0.82));
-      drawWoodTwig(a.x, a.y, b.x, b.y, wa, wb, 0.96);
+      const wa = Math.max(1.0, (isFir ? 8.0 : 6.8) * sc * (1 - (s / spineSteps) * 0.84));
+      const wb = Math.max(0.7, (isFir ? 8.0 : 6.8) * sc * (1 - ((s + 1) / spineSteps) * 0.84));
+      drawWoodTwig(a.x, a.y, b.x, b.y, wa, wb, 0.90);
     }
 
+    // Delicate needles hugging the upper spine
     drawFineNeedleSpray(
       baseX,
-      baseY - 12 * sc,
+      baseY - 16 * sc,
       -Math.PI * 0.5,
-      spineLen - 24 * sc,
-      (isFir ? 52 : 44) * sc,
-      1.02,
-      6.0 * sc,
+      spineLen - 32 * sc,
+      (isFir ? 42 : 36) * sc,
+      0.94,
+      4.5 * sc,
       spineCurve,
-      1.05
+      0.72
     );
 
-    const tiers = isFir ? 16 : 17;
+    // Spaced feathery lateral branchlets (with natural open gaps between tiers & jagged needle tips!)
+    const tiers = isFir ? 14 : 13;
     for (let i = 0; i < tiers; i++) {
-      const t = (i + 0.5) / (tiers + 0.3);
+      const t = (i + 0.55) / (tiers + 0.4);
       const sp = spinePt(t);
-      const env = Math.sin(Math.pow(t, isFir ? 0.50 : 0.58) * Math.PI * 0.98);
-      const maxSide = (isFir ? 442 : 432) * sc * env * (0.88 + rng() * 0.18);
-      const needleBase = (isFir ? 46 : 42) * sc;
+      // Irregular organic silhouette envelope (wider in lower-middle, gracefully tapering to delicate tip)
+      const env = Math.sin(Math.pow(t, isFir ? 0.54 : 0.62) * Math.PI * 0.94) * (0.84 + rng() * 0.24);
+      const maxSide = (isFir ? 395 : 375) * sc * env;
+      const needleBase = (isFir ? 40 : 35) * sc;
 
       for (let side = -1; side <= 1; side += 2) {
-        const sx = sp.x;
-        const sy = sp.y + (side === 1 ? 4 * sc : -4 * sc) + (rng() - 0.5) * 8 * sc;
-        const sweepFromUp = lerp(isFir ? 1.16 : 1.28, 0.46, t) + (rng() - 0.5) * 0.12;
+        // Slight vertical stagger left vs right so it looks 100% botanical & never symmetric/triangular
+        const yJitter = (side === 1 ? 12 : -10) * sc + (rng() - 0.5) * 18 * sc;
+        const sx = sp.x + (rng() - 0.5) * 6 * sc;
+        const sy = sp.y + yJitter;
+        const sweepFromUp = lerp(isFir ? 1.18 : 1.28, 0.42, t) + (rng() - 0.5) * 0.22;
         const ang = -Math.PI * 0.5 + side * sweepFromUp;
-        const bLen = Math.max(40 * sc, maxSide * (0.92 + rng() * 0.16));
-        const droop = isFir ? side * 0.10 : side * 0.16;
+        const bLen = Math.max(42 * sc, maxSide * (0.76 + rng() * 0.34));
+        const droop = isFir ? side * 0.08 : side * 0.20;
 
-        const rearShade = 0.70 + t * 0.16 + rng() * 0.08;
-        drawFineNeedleSpray(sx, sy + 6 * sc, ang + side * 0.16, bLen * 0.88, needleBase * 0.95, rearShade, 2.2 * sc, droop * 1.1, 1.05);
+        const rearShade = 0.62 + t * 0.16 + rng() * 0.12;
+        drawFineNeedleSpray(sx, sy + 8 * sc, ang + side * 0.18, bLen * 0.78, needleBase * 0.92, rearShade, 1.8 * sc, droop * 1.1, 0.78);
 
-        const frontShade = 0.90 + t * 0.20 + rng() * 0.1;
-        drawFineNeedleSpray(sx, sy, ang, bLen, needleBase, frontShade, Math.max(1.5, 4.8 * sc * (1 - t * 0.5)), droop, 1.12);
+        const frontShade = 0.84 + t * 0.20 + rng() * 0.12;
+        drawFineNeedleSpray(sx, sy, ang, bLen, needleBase, frontShade, Math.max(1.3, 3.8 * sc * (1 - t * 0.55)), droop, 0.84);
 
-        const subForks = 3;
+        // 2 delicate secondary feathery needle offshoots per branchlet (leaving crisp open sky gaps!)
+        const subForks = 2;
         for (let f = 0; f < subForks; f++) {
-          const ft = 0.24 + (f / subForks) * 0.62;
+          const ft = 0.30 + f * 0.34 + (rng() - 0.5) * 0.10;
           const fx = sx + Math.cos(ang) * bLen * ft;
           const fy = sy + Math.sin(ang) * bLen * ft;
-          const upSubAng = ang - side * (0.42 + rng() * 0.16);
-          const subLen = bLen * (0.52 - ft * 0.14) * (0.88 + rng() * 0.22);
+          const upSubAng = ang - side * (0.46 + rng() * 0.18);
+          const subLen = bLen * (0.46 - ft * 0.12) * (0.80 + rng() * 0.24);
           drawFineNeedleSpray(
             fx,
             fy,
             upSubAng,
-            Math.max(28 * sc, subLen),
-            needleBase * 0.90,
-            frontShade * (0.94 + rng() * 0.1),
-            Math.max(1.0, 2.6 * sc * (1 - t * 0.5)),
-            -side * 0.06,
-            1.08
+            Math.max(26 * sc, subLen),
+            needleBase * 0.86,
+            frontShade * (0.90 + rng() * 0.12),
+            Math.max(0.9, 2.2 * sc * (1 - t * 0.5)),
+            -side * 0.05,
+            0.76
           );
         }
       }
@@ -904,7 +913,8 @@ export function createConiferSpeciesSprigTexture(
   }
 
   // Flush all needle buckets in 9 ultra-fast batched Canvas2D strokes!
-  const baseNeedleW = (species === 'pine' ? 2.4 : 2.0) * Math.max(0.78, sc * 1.15);
+  // Calibrated stroke widths survive mipmapping cleanly at 50-120m distance (lush alpine pine & spruce silhouettes, NEVER bare brown twigs!)
+  const baseNeedleW = (species === 'pine' ? 4.6 : 3.6) * Math.max(1.05, sc * 1.18);
   ctx.lineCap = 'round';
   for (let b = 0; b < SHADE_BUCKETS; b++) {
     const arr = colorBuckets[b];
@@ -934,8 +944,9 @@ export function createConiferSpeciesSprigTexture(
   }
 
   if (brightTips.length > 0) {
-    ctx.strokeStyle = `rgba(${clampByte(palette.tip[0] * 1.24 + 12)},${clampByte(palette.tip[1] * 1.20 + 14)},${clampByte(palette.tip[2] * 1.12 + 6)},0.75)`;
-    ctx.lineWidth = Math.max(0.8, baseNeedleW * 0.55);
+    // Restrained natural warm olive-gold needle tips (NEVER fluorescent lime!)
+    ctx.strokeStyle = `rgba(${clampByte(palette.tip[0] * 1.15 + 6)},${clampByte(palette.tip[1] * 1.12 + 5)},${clampByte(palette.tip[2] * 1.08 + 2)},0.62)`;
+    ctx.lineWidth = Math.max(0.75, baseNeedleW * 0.52);
     ctx.beginPath();
     for (let i = 0; i < brightTips.length; i += 4) {
       ctx.moveTo(brightTips[i], brightTips[i + 1]);
@@ -944,11 +955,11 @@ export function createConiferSpeciesSprigTexture(
     ctx.stroke();
   }
 
-  // Flush height & roughness in 4 batched strokes!
+  // Flush height & matte needle roughness in 4 batched strokes (calibrated matte-waxy conifer needles!)
   hctx.lineCap = 'round';
-  hctx.lineWidth = baseNeedleW + 1.0;
+  hctx.lineWidth = baseNeedleW + 0.8;
   if (hDarkSegs.length > 0) {
-    hctx.strokeStyle = 'rgb(145,145,145)';
+    hctx.strokeStyle = 'rgb(128,128,128)';
     hctx.beginPath();
     for (let i = 0; i < hDarkSegs.length; i += 4) {
       hctx.moveTo(hDarkSegs[i], hDarkSegs[i + 1]);
@@ -957,7 +968,7 @@ export function createConiferSpeciesSprigTexture(
     hctx.stroke();
   }
   if (hBrightSegs.length > 0) {
-    hctx.strokeStyle = 'rgb(220,220,220)';
+    hctx.strokeStyle = 'rgb(196,196,196)';
     hctx.beginPath();
     for (let i = 0; i < hBrightSegs.length; i += 4) {
       hctx.moveTo(hBrightSegs[i], hBrightSegs[i + 1]);
@@ -967,7 +978,7 @@ export function createConiferSpeciesSprigTexture(
   }
   rctx.lineCap = 'round';
   rctx.lineWidth = baseNeedleW + 1.0;
-  rctx.strokeStyle = 'rgb(138,138,138)';
+  rctx.strokeStyle = 'rgb(206,206,206)';
   rctx.beginPath();
   for (let i = 0; i < hDarkSegs.length; i += 4) {
     rctx.moveTo(hDarkSegs[i], hDarkSegs[i + 1]);
@@ -979,7 +990,7 @@ export function createConiferSpeciesSprigTexture(
   }
   rctx.stroke();
 
-  // Clean subtle border alpha feather (6px) so edges never clip abruptly
+  // Generous transparent outer margin (12px) so cutout cards NEVER show hard rectangular edges
   const albedoImg = ctx.getImageData(0, 0, size, size);
   const heightImg = hctx.getImageData(0, 0, size, size);
   const roughImg = rctx.getImageData(0, 0, size, size);
@@ -992,12 +1003,12 @@ export function createConiferSpeciesSprigTexture(
       const edge = Math.min(x, size - 1 - x, y, size - 1 - y);
       const idx = y * size + x;
       const p4 = idx * 4;
-      if (edge < 6) {
-        d[p4 + 3] = Math.floor(d[p4 + 3] * (edge / 6));
+      if (edge < 12) {
+        d[p4 + 3] = Math.floor(d[p4 + 3] * Math.max(0, (edge - 3) / 9));
       }
       const alpha = d[p4 + 3];
-      heights[idx] = (heightImg.data[p4] / 255) * (alpha > 16 ? 1 : 0);
-      const rv = roughImg.data[p4];
+      heights[idx] = (heightImg.data[p4] / 255) * (alpha > 48 ? 1 : 0);
+      const rv = Math.max(175, roughImg.data[p4]);
       roughData[p4] = rv;
       roughData[p4 + 1] = rv;
       roughData[p4 + 2] = rv;
@@ -1008,7 +1019,7 @@ export function createConiferSpeciesSprigTexture(
   const albedoTex = new THREE.CanvasTexture(canvas);
   configureTexture(albedoTex, renderer, { srgb: true, clamp: true, anisotropy: 8 });
 
-  // Derive crisp normal map cleanly (at 512px for 1024px albedo -> 4x faster startup, crisp needle micro-relief!)
+  // Restrained normal map (strength = 1.25) eliminates white sky specular blowout on conifer needles!
   const normSize = Math.min(size, 512);
   const heightsNorm = new Float32Array(normSize * normSize);
   const normAlpha = new Uint8ClampedArray(normSize * normSize * 4);
@@ -1023,7 +1034,7 @@ export function createConiferSpeciesSprigTexture(
       normAlpha[dIdx * 4 + 3] = d[sIdx * 4 + 3];
     }
   }
-  const normalTex = heightArrayToNormalTexture(heightsNorm, normSize, 2.8, renderer, false, normAlpha);
+  const normalTex = heightArrayToNormalTexture(heightsNorm, normSize, 1.25, renderer, false, normAlpha);
   const roughnessTex = rgbaDataToTexture(roughData, size, renderer, false, false);
   configureTexture(roughnessTex, renderer, { srgb: false, clamp: true, anisotropy: 4 });
 
@@ -1200,6 +1211,7 @@ export function createAlpineFoliageClusterTexture(
   const seedMap: Record<AlpineFoliageClusterKind, number> = {
     shrub: 31091,
     berry_leaf: 42017,
+    herb_sage: 47513,
     flower_daisy: 53029,
     flower_lupine: 64037,
     flower_buttercup: 75043,
@@ -1208,118 +1220,216 @@ export function createAlpineFoliageClusterTexture(
   };
   const rng = mulberry32(seedMap[kind]);
 
-  if (kind === 'shrub' || kind === 'berry_leaf') {
-    // Botanical alpine bilberry / lingonberry / mountain heath leafy sprig
-    const hasBerries = kind === 'berry_leaf';
+  if (kind === 'herb_sage') {
+    // Graceful multi-stemmed botanical Alpine Sage (Salvia) & Wild Yarrow with crisp serrated veined leaves!
     const cx = size * 0.5;
-    const baseY = size * 0.96;
-    const stemCount = hasBerries ? 5 : 6;
-
-    // 1. Delicate woody branching stems fanning upward & outward
+    const baseY = size * 0.97;
     const stems: Array<{ x0: number; y0: number; x1: number; y1: number; ang: number; len: number; shade: number }> = [];
+
+    // 6 curving slender woody-sage stems fanning organically from earthy root collar
+    const stemCount = 6;
     for (let s = 0; s < stemCount; s++) {
       const frac = (s + 0.5) / stemCount - 0.5;
-      const ang = -Math.PI * 0.5 + frac * 1.25 + (rng() - 0.5) * 0.22;
-      const len = size * (0.56 + (1 - Math.abs(frac) * 1.2) * 0.26 + rng() * 0.1);
-      const x0 = cx + (rng() - 0.5) * 18;
-      const y0 = baseY - rng() * 12;
+      const ang = -Math.PI * 0.5 + frac * 1.32 + (rng() - 0.5) * 0.18;
+      const len = size * (0.54 + (1 - Math.abs(frac) * 1.45) * 0.28 + rng() * 0.08);
+      const x0 = cx + frac * 44 + (rng() - 0.5) * 10;
+      const y0 = baseY - rng() * 10;
       const x1 = x0 + Math.cos(ang) * len;
       const y1 = y0 + Math.sin(ang) * len;
-      const shade = 0.78 + (1 - Math.abs(frac) * 1.4) * 0.28;
+      const shade = 0.82 + (1 - Math.abs(frac) * 1.2) * 0.26;
 
-      ctx.strokeStyle = `rgb(${clampByte(66 * shade)},${clampByte(48 * shade)},${clampByte(36 * shade)})`;
-      ctx.lineWidth = 3.2 + (1 - Math.abs(frac)) * 1.6;
+      // Curved sage-green stem
+      const mx = (x0 + x1) * 0.5 + frac * 26;
+      const my = (y0 + y1) * 0.5 - 16;
+      ctx.strokeStyle = `rgb(${clampByte(74 * shade)},${clampByte(96 * shade)},${clampByte(58 * shade)})`;
+      ctx.lineWidth = 3.0 + (1 - Math.abs(frac)) * 1.4;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(x0, y0);
-      const mx = (x0 + x1) * 0.5 + (rng() - 0.5) * 26;
-      const my = (y0 + y1) * 0.5 - 12;
       ctx.quadraticCurveTo(mx, my, x1, y1);
       ctx.stroke();
 
       stems.push({ x0, y0, x1, y1, ang, len, shade });
 
-      // Secondary delicate twig forks
+      // Paired crisp serrated veined alpine sage leaves along each curved stem
+      const leafNodes = 4 + (s % 2);
+      for (let n = 0; n < leafNodes; n++) {
+        const t = 0.16 + (n / leafNodes) * 0.74;
+        const omt = 1 - t;
+        const lx = omt * omt * x0 + 2 * omt * t * mx + t * t * x1;
+        const ly = omt * omt * y0 + 2 * omt * t * my + t * t * y1;
+        const tAng = Math.atan2(
+          2 * omt * (my - y0) + 2 * t * (y1 - my),
+          2 * omt * (mx - x0) + 2 * t * (x1 - mx)
+        );
+
+        for (const side of [-1, 1]) {
+          const lAng = tAng + side * (0.78 + (1 - t) * 0.42 + (rng() - 0.5) * 0.14);
+          const lLen = (64 - t * 26 + (1 - Math.abs(frac)) * 14) * (0.86 + rng() * 0.22);
+          const lW = lLen * 0.42;
+          const sun = shade * (0.78 + t * 0.30 + (side === 1 ? 0.08 : 0));
+
+          // Natural silvery-olive alpine sage leaf (calibrated sRGB for linear PBR — crisp veins, NEVER black!)
+          const rC = 58 + sun * 42;
+          const gC = 84 + sun * 52;
+          const bC = 52 + sun * 36;
+          drawSerratedAlpineLeaf(ctx, lx, ly, lAng, lLen, lW, rC, gC, bC, 6);
+
+          // Fine branching lateral botanical leaf veins for crisp close-up realism!
+          const dx = Math.cos(lAng);
+          const dy = Math.sin(lAng);
+          const px = -dy;
+          const py = dx;
+          ctx.strokeStyle = `rgba(${clampByte(rC * 1.26 + 18)},${clampByte(gC * 1.22 + 20)},${clampByte(bC * 1.16 + 12)},0.54)`;
+          ctx.lineWidth = 1.15;
+          for (let v = 1; v <= 3; v++) {
+            const vt = v / 4.2;
+            const vx = lx + dx * lLen * vt;
+            const vy = ly + dy * lLen * vt;
+            const vLen = lW * (0.38 - Math.abs(vt - 0.45) * 0.45);
+            for (const vs of [-1, 1]) {
+              ctx.beginPath();
+              ctx.moveTo(vx, vy);
+              ctx.lineTo(vx + dx * vLen * 0.65 + px * vs * vLen * 0.75, vy + dy * vLen * 0.65 + py * vs * vLen * 0.75);
+              ctx.stroke();
+            }
+          }
+        }
+      }
+
+      // Delicate muted cream-ivory yarrow flower umbels on 3 of the taller stems
+      if (s === 1 || s === 2 || s === 4) {
+        const umbelR = 22 + rng() * 14;
+        const florets = 11;
+        for (let fl = 0; fl < florets; fl++) {
+          const fa = (fl / florets) * Math.PI * 2 + rng() * 0.35;
+          const fd = Math.sqrt(fl / florets) * umbelR;
+          const fx = x1 + Math.cos(fa) * fd;
+          const fy = y1 + Math.sin(fa) * fd * 0.72;
+          const fr = 3.2 + rng() * 2.4;
+          const sh = 0.86 + rng() * 0.20;
+          ctx.fillStyle = `rgb(${clampByte(204 * sh)},${clampByte(198 * sh)},${clampByte(168 * sh)})`;
+          ctx.beginPath();
+          ctx.arc(fx, fy, fr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = `rgb(${clampByte(152 * sh)},${clampByte(146 * sh)},${clampByte(108 * sh)})`;
+          ctx.beginPath();
+          ctx.arc(fx, fy, fr * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Subtle earthy root grounding collar along bottom edge
+    const rootGrad = ctx.createLinearGradient(0, size * 0.80, 0, size);
+    rootGrad.addColorStop(0, 'rgba(42, 48, 30, 0)');
+    rootGrad.addColorStop(1, 'rgba(38, 44, 26, 0.56)');
+    ctx.fillStyle = rootGrad;
+    ctx.fillRect(0, size * 0.80, size, size * 0.22);
+  } else if (kind === 'shrub' || kind === 'berry_leaf') {
+    // Delicate organic feathery alpine blueberry / bilberry sprigs (airy, soft silhouette, tiny matte berries!)
+    const hasBerries = kind === 'berry_leaf';
+    const cx = size * 0.5;
+    const baseY = size * 0.96;
+    const stemCount = hasBerries ? 6 : 5;
+
+    const stems: Array<{ x0: number; y0: number; x1: number; y1: number; ang: number; len: number; shade: number }> = [];
+    for (let s = 0; s < stemCount; s++) {
+      const frac = (s + 0.5) / stemCount - 0.5;
+      const ang = -Math.PI * 0.5 + frac * 1.44 + (rng() - 0.5) * 0.24;
+      const len = size * (0.50 + (1 - Math.abs(frac) * 1.4) * 0.24 + rng() * 0.12);
+      const x0 = cx + (rng() - 0.5) * 24;
+      const y0 = baseY - rng() * 12;
+      const x1 = x0 + Math.cos(ang) * len;
+      const y1 = y0 + Math.sin(ang) * len;
+      const shade = 0.78 + (1 - Math.abs(frac) * 1.3) * 0.28;
+
+      ctx.strokeStyle = `rgb(${clampByte(78 * shade)},${clampByte(62 * shade)},${clampByte(44 * shade)})`;
+      ctx.lineWidth = 2.4 + (1 - Math.abs(frac)) * 1.1;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      const mx = (x0 + x1) * 0.5 + (rng() - 0.5) * 34;
+      const my = (y0 + y1) * 0.5 - 14;
+      ctx.quadraticCurveTo(mx, my, x1, y1);
+      ctx.stroke();
+
+      stems.push({ x0, y0, x1, y1, ang, len, shade });
+
       for (let f = 0; f < 2; f++) {
-        const ft = 0.38 + f * 0.32;
+        const ft = 0.34 + f * 0.34 + (rng() - 0.5) * 0.08;
         const fx = lerp(x0, x1, ft);
         const fy = lerp(y0, y1, ft);
-        const fAng = ang + (f === 0 ? -0.55 : 0.55) + (rng() - 0.5) * 0.2;
-        const fLen = len * (0.34 + rng() * 0.14);
+        const fAng = ang + (f === 0 ? -0.62 : 0.62) + (rng() - 0.5) * 0.22;
+        const fLen = len * (0.30 + rng() * 0.16);
         const fx2 = fx + Math.cos(fAng) * fLen;
         const fy2 = fy + Math.sin(fAng) * fLen;
-        ctx.strokeStyle = `rgb(${clampByte(74 * shade)},${clampByte(54 * shade)},${clampByte(39 * shade)})`;
-        ctx.lineWidth = 2.1;
+        ctx.strokeStyle = `rgb(${clampByte(84 * shade)},${clampByte(68 * shade)},${clampByte(48 * shade)})`;
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.moveTo(fx, fy);
         ctx.lineTo(fx2, fy2);
         ctx.stroke();
-        stems.push({ x0: fx, y0: fy, x1: fx2, y1: fy2, ang: fAng, len: fLen, shade: shade * 0.95 });
+        stems.push({ x0: fx, y0: fy, x1: fx2, y1: fy2, ang: fAng, len: fLen, shade: shade * 0.94 });
       }
     }
 
-    // 2. Layered crisp serrated alpine leaves along every twig (back dark leaves first -> front sunlit leaves)
+    // Delicate small feathery alpine bilberry leaves with natural open sky gaps between sprigs
     for (let pass = 0; pass < 2; pass++) {
       const isFront = pass === 1;
       for (const st of stems) {
-        const nodes = Math.max(4, Math.floor(st.len / 28));
+        const nodes = Math.max(4, Math.floor(st.len / 26));
         for (let i = 1; i <= nodes; i++) {
-          const t = (i / nodes) * 0.94 + 0.04;
+          const t = (i / nodes) * 0.92 + 0.05;
           const lx = lerp(st.x0, st.x1, t);
           const ly = lerp(st.y0, st.y1, t);
           for (let side = -1; side <= 1; side += 2) {
-            if (!isFront && rng() > 0.72) continue;
-            const leafAng = st.ang + side * (0.65 + rng() * 0.55);
-            const leafLen = (26 + rng() * 24) * (1 - t * 0.22) * (isFront ? 1.0 : 0.94);
-            const leafW = leafLen * (hasBerries ? 0.62 : 0.54) * (0.85 + rng() * 0.25);
-            const sun = (isFront ? 0.88 : 0.62) * st.shade * (0.78 + t * 0.28 + rng() * 0.2);
+            if (!isFront && rng() > 0.62) continue;
+            const leafAng = st.ang + side * (0.68 + rng() * 0.54);
+            const leafLen = (23 + rng() * 18) * (1 - t * 0.22) * (isFront ? 1.0 : 0.92);
+            const leafW = leafLen * 0.56;
+            const sun = (isFront ? 0.92 : 0.66) * st.shade * (0.80 + t * 0.24 + rng() * 0.16);
 
-            // Deep natural matte alpine bilberry / lingonberry green (NEVER bright neon!)
-            const rC = hasBerries ? 34 + sun * 36 : 30 + sun * 34;
-            const gC = hasBerries ? 68 + sun * 54 : 62 + sun * 52;
-            const bC = hasBerries ? 34 + sun * 26 : 30 + sun * 26;
-            drawSerratedAlpineLeaf(ctx, lx, ly, leafAng, leafLen, leafW, rC, gC, bC, 5);
+            // Deep natural matte forest olive-green (calibrated sRGB — lush, NOT pitch black!)
+            const rC = hasBerries ? 48 + sun * 42 : 44 + sun * 40;
+            const gC = hasBerries ? 82 + sun * 54 : 78 + sun * 52;
+            const bC = hasBerries ? 42 + sun * 30 : 38 + sun * 28;
+            drawSerratedAlpineLeaf(ctx, lx, ly, leafAng, leafLen, leafW, rC, gC, bC, 4);
           }
         }
       }
     }
 
-    // 3. Natural tucked matte alpine berries (deep crimson lingonberries + dusty indigo wild blueberries — ZERO glow!)
+    // Tiny tucked matte dark-crimson lingonberries & dusty matte dark-indigo blueberries (ZERO glowing red beads!)
     if (hasBerries) {
-      const clusterCount = 6;
+      const clusterCount = 5;
       for (let c = 0; c < clusterCount; c++) {
         const st = stems[Math.floor(rng() * stems.length)];
-        const t = 0.32 + rng() * 0.52;
-        const bx = lerp(st.x0, st.x1, t) + (rng() - 0.5) * 16;
-        const by = lerp(st.y0, st.y1, t) + (rng() - 0.5) * 12;
+        const t = 0.34 + rng() * 0.44;
+        const bx = lerp(st.x0, st.x1, t) + (rng() - 0.5) * 14;
+        const by = lerp(st.y0, st.y1, t) + (rng() - 0.5) * 10;
         const isBlueberry = c % 3 === 0;
-        const berriesInCluster = 4 + Math.floor(rng() * 4);
+        const berriesInCluster = 3 + Math.floor(rng() * 3);
         for (let b = 0; b < berriesInCluster; b++) {
           const ang = (b / berriesInCluster) * Math.PI * 2 + rng() * 0.5;
-          const dist = 4 + rng() * 16;
+          const dist = 3 + rng() * 11;
           const px = bx + Math.cos(ang) * dist;
           const py = by + Math.sin(ang) * dist;
-          const rad = 5.2 + rng() * 3.8;
+          const rad = 3.8 + rng() * 2.2;
 
-          const grad = ctx.createRadialGradient(px - rad * 0.25, py - rad * 0.25, rad * 0.1, px, py, rad);
+          const grad = ctx.createRadialGradient(px - rad * 0.2, py - rad * 0.2, rad * 0.1, px, py, rad);
           if (isBlueberry) {
-            grad.addColorStop(0, '#4a5278');
-            grad.addColorStop(0.65, '#2b3154');
-            grad.addColorStop(1, '#161a32');
+            grad.addColorStop(0, '#4c567a');
+            grad.addColorStop(0.65, '#2e3558');
+            grad.addColorStop(1, '#181d36');
           } else {
-            grad.addColorStop(0, '#a83242');
-            grad.addColorStop(0.62, '#781e2d');
-            grad.addColorStop(1, '#470e18');
+            grad.addColorStop(0, '#9c2e3c');
+            grad.addColorStop(0.64, '#6e1c28');
+            grad.addColorStop(1, '#420e16');
           }
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(px, py, rad, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Subtle matte calyx dimple on berry crown
-          ctx.fillStyle = isBlueberry ? 'rgba(22,24,42,0.65)' : 'rgba(56,10,16,0.55)';
-          ctx.beginPath();
-          ctx.arc(px, py + rad * 0.15, rad * 0.22, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -1334,43 +1444,40 @@ export function createAlpineFoliageClusterTexture(
     ];
 
     for (const bl of blooms) {
-      // Curved slender green stem + narrow alpine leaves
       const ctrlX = (bl.stemX + bl.x) * 0.5 + (bl.x < size * 0.5 ? 14 : -14);
       const ctrlY = (bl.stemY + bl.y) * 0.5;
-      ctx.strokeStyle = `rgb(${clampByte(58 * bl.shade)},${clampByte(92 * bl.shade)},${clampByte(42 * bl.shade)})`;
-      ctx.lineWidth = 4.2;
+      ctx.strokeStyle = `rgb(${clampByte(54 * bl.shade)},${clampByte(84 * bl.shade)},${clampByte(38 * bl.shade)})`;
+      ctx.lineWidth = 3.8;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(bl.stemX, bl.stemY);
       ctx.quadraticCurveTo(ctrlX, ctrlY, bl.x, bl.y + bl.r * 0.15);
       ctx.stroke();
 
-      // 3 narrow toothed alpine leaves along stem
       for (let l = 0; l < 3; l++) {
         const lt = 0.25 + l * 0.22;
         const lx = lerp(bl.stemX, bl.x, lt);
         const ly = lerp(bl.stemY, bl.y, lt);
         const side = l % 2 === 0 ? -1 : 1;
-        drawSerratedAlpineLeaf(ctx, lx, ly, -Math.PI * 0.5 + side * 0.9, 42 - l * 8, 12, 46, 82, 38, 4);
+        drawSerratedAlpineLeaf(ctx, lx, ly, -Math.PI * 0.5 + side * 0.9, 40 - l * 8, 11, 42, 76, 34, 4);
       }
 
-      // 14 delicate soft cream-white daisy petals
       const petals = 14;
       for (let p = 0; p < petals; p++) {
         const pa = (p / petals) * Math.PI * 2 + (rng() - 0.5) * 0.08;
         const pLen = bl.r * (0.86 + rng() * 0.16);
         const pW = bl.r * 0.27;
         const ca = Math.cos(pa);
-        const sa = Math.sin(pa) * 0.86; // slight 3/4 foreshortening for realistic eye-level view
+        const sa = Math.sin(pa) * 0.86;
 
         ctx.save();
         ctx.translate(bl.x, bl.y);
         ctx.rotate(Math.atan2(sa, ca));
         const pGrad = ctx.createLinearGradient(bl.r * 0.22, 0, pLen, 0);
         const wh = bl.shade;
-        pGrad.addColorStop(0, `rgb(${clampByte(218 * wh)},${clampByte(214 * wh)},${clampByte(196 * wh)})`);
-        pGrad.addColorStop(0.55, `rgb(${clampByte(244 * wh)},${clampByte(241 * wh)},${clampByte(232 * wh)})`);
-        pGrad.addColorStop(1, `rgb(${clampByte(250 * wh)},${clampByte(248 * wh)},${clampByte(242 * wh)})`);
+        pGrad.addColorStop(0, `rgb(${clampByte(214 * wh)},${clampByte(210 * wh)},${clampByte(192 * wh)})`);
+        pGrad.addColorStop(0.55, `rgb(${clampByte(242 * wh)},${clampByte(239 * wh)},${clampByte(230 * wh)})`);
+        pGrad.addColorStop(1, `rgb(${clampByte(248 * wh)},${clampByte(246 * wh)},${clampByte(240 * wh)})`);
         ctx.fillStyle = pGrad;
         ctx.beginPath();
         ctx.ellipse(pLen * 0.62, 0, pLen * 0.42, pW * 0.46, 0, 0, Math.PI * 2);
@@ -1378,7 +1485,6 @@ export function createAlpineFoliageClusterTexture(
         ctx.restore();
       }
 
-      // Textured warm ochre-gold daisy disk center
       const cGrad = ctx.createRadialGradient(bl.x - bl.r * 0.06, bl.y - bl.r * 0.06, bl.r * 0.05, bl.x, bl.y, bl.r * 0.34);
       cGrad.addColorStop(0, '#e6b842');
       cGrad.addColorStop(0.6, '#c99228');
@@ -1397,23 +1503,21 @@ export function createAlpineFoliageClusterTexture(
     ];
 
     for (const st of stalks) {
-      // Curved green stalk
-      ctx.strokeStyle = `rgb(${clampByte(58 * st.shade)},${clampByte(94 * st.shade)},${clampByte(44 * st.shade)})`;
-      ctx.lineWidth = 4.6;
+      ctx.strokeStyle = `rgb(${clampByte(54 * st.shade)},${clampByte(86 * st.shade)},${clampByte(40 * st.shade)})`;
+      ctx.lineWidth = 4.2;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(st.x, st.baseY);
       ctx.quadraticCurveTo(st.x + st.bend * 0.4, (st.baseY + st.topY) * 0.5, st.x + st.bend, st.topY);
       ctx.stroke();
 
-      // Iconic star-shaped palmate lupine leaves near lower half
       const leafY = st.baseY - (st.baseY - st.topY) * 0.28;
       const leafX = st.x + st.bend * 0.3;
       for (let lf = 0; lf < 2; lf++) {
         const lcx = leafX + (lf === 0 ? -42 : 42);
         const lcy = leafY + (lf === 0 ? 14 : -10);
-        ctx.strokeStyle = `rgb(${clampByte(64 * st.shade)},${clampByte(98 * st.shade)},${clampByte(46 * st.shade)})`;
-        ctx.lineWidth = 2.8;
+        ctx.strokeStyle = `rgb(${clampByte(58 * st.shade)},${clampByte(92 * st.shade)},${clampByte(42 * st.shade)})`;
+        ctx.lineWidth = 2.6;
         ctx.beginPath();
         ctx.moveTo(leafX, leafY + 12);
         ctx.lineTo(lcx, lcy);
@@ -1421,22 +1525,19 @@ export function createAlpineFoliageClusterTexture(
         const leaflets = 6;
         for (let f = 0; f < leaflets; f++) {
           const la = -Math.PI * 0.5 + (f / (leaflets - 1) - 0.5) * 2.4;
-          drawSerratedAlpineLeaf(ctx, lcx, lcy, la, 36, 11, 44 * st.shade, 84 * st.shade, 38 * st.shade, 2);
+          drawSerratedAlpineLeaf(ctx, lcx, lcy, la, 34, 10, 40 * st.shade, 78 * st.shade, 34 * st.shade, 2);
         }
       }
 
-      // Tiered natural soft lavender-violet pea florets tapering toward pale lilac tip (ZERO neon!)
       const tiers = 13;
       for (let t = tiers - 1; t >= 0; t--) {
-        const frac = t / (tiers - 1); // 0 = top crown, 1 = lower spike base
+        const frac = t / (tiers - 1);
         const fy = st.topY + frac * st.spikeLen;
         const fx = st.x + st.bend * (1 - frac * 0.45);
         const spread = (8 + frac * 26) * st.shade;
-
-        // Soft muted botanical alpine lupine gradient (pale cream-lilac crown -> soft lavender -> dusty blue-violet base)
-        const r = clampByte(lerp(216, 108, frac) * st.shade);
-        const g = clampByte(lerp(204, 94, frac) * st.shade);
-        const b = clampByte(lerp(228, 168, frac) * st.shade);
+        const r = clampByte(lerp(212, 102, frac) * st.shade);
+        const g = clampByte(lerp(200, 88, frac) * st.shade);
+        const b = clampByte(lerp(222, 162, frac) * st.shade);
 
         for (let side = -1; side <= 1; side += 2) {
           for (let k = 0; k < 2; k++) {
@@ -1464,15 +1565,14 @@ export function createAlpineFoliageClusterTexture(
       { x: size * 0.74, y: size * 0.48, r: 26, stemX: size * 0.56, shade: 0.94 },
     ];
     for (const bl of blooms) {
-      ctx.strokeStyle = `rgb(${clampByte(52 * bl.shade)},${clampByte(86 * bl.shade)},${clampByte(36 * bl.shade)})`;
-      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = `rgb(${clampByte(48 * bl.shade)},${clampByte(80 * bl.shade)},${clampByte(34 * bl.shade)})`;
+      ctx.lineWidth = 3.0;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(bl.stemX, size * 0.97);
       ctx.quadraticCurveTo((bl.stemX + bl.x) * 0.5, size * 0.65, bl.x, bl.y);
       ctx.stroke();
 
-      // 5 softly rounded waxy buttercup petals
       for (let p = 0; p < 5; p++) {
         const pa = (p / 5) * Math.PI * 2 + 0.3;
         ctx.save();
@@ -1488,24 +1588,24 @@ export function createAlpineFoliageClusterTexture(
         ctx.fill();
         ctx.restore();
       }
-      // Warm amber stamen center
       ctx.fillStyle = '#b87c18';
       ctx.beginPath();
       ctx.arc(bl.x, bl.y, bl.r * 0.25, 0, Math.PI * 2);
       ctx.fill();
     }
   } else if (kind === 'grass_blade') {
-    // Lush sunlit natural alpine meadow multi-blade grass tuft cutout (56 vibrant slender arching blades!)
-    // Calibrated directly to match sunlit emerald-olive alpine meadow turf (NEVER dark black tufts!)
-    const blades = 56;
+    // Deep, earthy Alpine Meadow Olive-Forest Green grass tuft cutout (74 fine gracefully arching curved blades!)
+    // Calibrated in sRGB so Three.js linear PBR lands squarely on:
+    // root soil [0.08,0.11,0.05] -> mid olive-forest [0.16,0.27,0.11] -> lush green [0.27,0.39,0.15] -> golden-straw tips [0.42,0.44,0.22]
+    const blades = 74;
     for (let i = 0; i < blades; i++) {
       const depth = i / blades;
-      const rootX = size * 0.10 + rng() * size * 0.80;
-      const rootY = size * 0.99;
-      const bladeH = size * (0.54 + rng() * 0.44);
-      const lean = (rootX - size * 0.5) * 0.96 + (rng() - 0.5) * 96;
-      const width = 5.0 + rng() * 5.8;
-      const isDryTip = rng() < 0.14;
+      const rootX = size * 0.05 + rng() * size * 0.90;
+      const rootY = size * 0.995;
+      const bladeH = size * (0.46 + Math.pow(rng(), 0.75) * 0.52);
+      const lean = (rootX - size * 0.5) * 1.15 + (rng() - 0.5) * 110;
+      const width = 3.8 + rng() * 3.8;
+      const isDryTip = rng() < 0.20;
 
       const tipX = rootX + lean;
       const tipY = rootY - bladeH;
@@ -1514,86 +1614,89 @@ export function createAlpineFoliageClusterTexture(
 
       const grad = ctx.createLinearGradient(rootX, rootY, tipX, tipY);
       if (isDryTip) {
-        grad.addColorStop(0.0, '#485d2a');
-        grad.addColorStop(0.45, '#7c8f46');
-        grad.addColorStop(0.82, '#aeb064');
-        grad.addColorStop(1.0, '#c8b87a');
+        // Sunlit dry golden-straw alpine grass blade tips [0.42, 0.44, 0.22]
+        grad.addColorStop(0.0, '#323c1f');
+        grad.addColorStop(0.36, '#5e6c35');
+        grad.addColorStop(0.76, '#949254');
+        grad.addColorStop(1.0, '#b4ae70');
       } else {
-        const shade = 0.88 + depth * 0.24;
-        grad.addColorStop(0.0, `rgb(${clampByte(62 * shade)},${clampByte(88 * shade)},${clampByte(42 * shade)})`);
-        grad.addColorStop(
-          0.45,
-          `rgb(${clampByte(106 * shade)},${clampByte(144 * shade)},${clampByte(68 * shade)})`
-        );
-        grad.addColorStop(
-          0.85,
-          `rgb(${clampByte(146 * shade)},${clampByte(178 * shade)},${clampByte(92 * shade)})`
-        );
-        grad.addColorStop(
-          1.0,
-          `rgb(${clampByte(176 * shade)},${clampByte(198 * shade)},${clampByte(112 * shade)})`
-        );
+        const shade = 0.86 + depth * 0.24;
+        // Earthy soil-blended root -> rich olive-forest -> natural alpine meadow green -> muted warm olive tip (ZERO mint!)
+        grad.addColorStop(0.0, `rgb(${clampByte(42 * shade)},${clampByte(54 * shade)},${clampByte(30 * shade)})`);
+        grad.addColorStop(0.28, `rgb(${clampByte(86 * shade)},${clampByte(118 * shade)},${clampByte(58 * shade)})`);
+        grad.addColorStop(0.66, `rgb(${clampByte(118 * shade)},${clampByte(152 * shade)},${clampByte(76 * shade)})`);
+        grad.addColorStop(0.92, `rgb(${clampByte(144 * shade)},${clampByte(168 * shade)},${clampByte(88 * shade)})`);
+        grad.addColorStop(1.0, `rgb(${clampByte(154 * shade)},${clampByte(170 * shade)},${clampByte(96 * shade)})`);
       }
 
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.moveTo(rootX - width * 0.5, rootY);
-      ctx.quadraticCurveTo(ctrlX - width * 0.36, ctrlY, tipX, tipY);
-      ctx.quadraticCurveTo(ctrlX + width * 0.36, ctrlY, rootX + width * 0.5, rootY);
+      ctx.moveTo(rootX - width * 0.52, rootY);
+      ctx.quadraticCurveTo(ctrlX - width * 0.34, ctrlY, tipX, tipY);
+      ctx.quadraticCurveTo(ctrlX + width * 0.34, ctrlY, rootX + width * 0.52, rootY);
       ctx.closePath();
       ctx.fill();
 
-      // Subtle sunlit blade midrib vein
-      ctx.strokeStyle = 'rgba(198, 218, 132, 0.32)';
-      ctx.lineWidth = 1.0;
-      ctx.beginPath();
-      ctx.moveTo(rootX, rootY);
-      ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
-      ctx.stroke();
+      if (width > 4.0) {
+        ctx.strokeStyle = 'rgba(154, 174, 98, 0.26)';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(rootX, rootY);
+        ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+        ctx.stroke();
+      }
     }
+
+    // Subtle earthy root collar blending seamlessly into meadow soil
+    const rootFade = ctx.createLinearGradient(0, size * 0.87, 0, size);
+    rootFade.addColorStop(0, 'rgba(40, 48, 26, 0)');
+    rootFade.addColorStop(1, 'rgba(34, 42, 22, 0.68)');
+    ctx.fillStyle = rootFade;
+    ctx.fillRect(0, size * 0.87, size, size * 0.13);
   } else {
-    // reed_blade: Botanical lakeshore sedge / bulrush leaf blades with crisp parallel veins & straw tips
-    const blades = 9;
+    // reed_blade: Lush lakeshore reeds & sedge multi-blade clusters with dark wet roots, golden-green stalks & veins
+    const blades = 13;
     for (let i = 0; i < blades; i++) {
       const frac = (i + 0.5) / blades - 0.5;
-      const rootX = size * 0.5 + frac * size * 0.38;
-      const rootY = size * 0.99;
-      const bladeH = size * (0.62 + rng() * 0.35 - Math.abs(frac) * 0.14);
-      const lean = frac * size * 0.62 + (rng() - 0.5) * 48;
+      const rootX = size * 0.5 + frac * size * 0.48;
+      const rootY = size * 0.995;
+      const bladeH = size * (0.60 + rng() * 0.37 - Math.abs(frac) * 0.16);
+      const lean = frac * size * 0.78 + (rng() - 0.5) * 54;
       const width = 13 + rng() * 10;
-      const isDry = rng() < 0.28;
+      const isGolden = rng() < 0.30;
 
       const tipX = rootX + lean;
       const tipY = rootY - bladeH;
-      const ctrlX = rootX + lean * 0.22;
-      const ctrlY = rootY - bladeH * 0.65;
+      const ctrlX = rootX + lean * 0.28;
+      const ctrlY = rootY - bladeH * 0.62;
 
       const grad = ctx.createLinearGradient(rootX, rootY, tipX, tipY);
-      if (isDry) {
-        grad.addColorStop(0.0, '#2d3d1f');
-        grad.addColorStop(0.42, '#5d6c38');
-        grad.addColorStop(0.78, '#968955');
-        grad.addColorStop(1.0, '#b9a670');
+      // Dark wet mud-olive root -> rich marsh green -> golden-green stalk & sunlit straw edge (sRGB calibrated!)
+      grad.addColorStop(0.0, '#262f1d');
+      if (isGolden) {
+        grad.addColorStop(0.34, '#586434');
+        grad.addColorStop(0.72, '#959658');
+        grad.addColorStop(1.0, '#bab074');
       } else {
-        const sh = 0.82 + rng() * 0.24;
-        grad.addColorStop(0.0, `rgb(${clampByte(34 * sh)},${clampByte(54 * sh)},${clampByte(26 * sh)})`);
-        grad.addColorStop(0.55, `rgb(${clampByte(70 * sh)},${clampByte(104 * sh)},${clampByte(48 * sh)})`);
-        grad.addColorStop(0.88, `rgb(${clampByte(116 * sh)},${clampByte(132 * sh)},${clampByte(72 * sh)})`);
-        grad.addColorStop(1.0, `rgb(${clampByte(152 * sh)},${clampByte(144 * sh)},${clampByte(94 * sh)})`);
+        const sh = 0.86 + rng() * 0.22;
+        grad.addColorStop(0.32, `rgb(${clampByte(64 * sh)},${clampByte(88 * sh)},${clampByte(44 * sh)})`);
+        grad.addColorStop(0.68, `rgb(${clampByte(106 * sh)},${clampByte(132 * sh)},${clampByte(68 * sh)})`);
+        grad.addColorStop(0.92, `rgb(${clampByte(146 * sh)},${clampByte(154 * sh)},${clampByte(86 * sh)})`);
+        grad.addColorStop(1.0, `rgb(${clampByte(168 * sh)},${clampByte(162 * sh)},${clampByte(104 * sh)})`);
       }
 
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.moveTo(rootX - width * 0.5, rootY);
-      ctx.quadraticCurveTo(ctrlX - width * 0.42, ctrlY, tipX, tipY);
-      ctx.quadraticCurveTo(ctrlX + width * 0.42, ctrlY, rootX + width * 0.5, rootY);
+      ctx.quadraticCurveTo(ctrlX - width * 0.40, ctrlY, tipX, tipY);
+      ctx.quadraticCurveTo(ctrlX + width * 0.40, ctrlY, rootX + width * 0.5, rootY);
       ctx.closePath();
       ctx.fill();
 
-      // Parallel longitudinal botanical leaf veins
+      // Crisp parallel longitudinal botanical veins
       for (let v = -1; v <= 1; v++) {
-        ctx.strokeStyle = v === 0 ? 'rgba(180, 198, 120, 0.36)' : 'rgba(36, 54, 24, 0.32)';
-        ctx.lineWidth = v === 0 ? 1.6 : 1.0;
+        ctx.strokeStyle = v === 0 ? 'rgba(176, 190, 118, 0.36)' : 'rgba(42, 54, 28, 0.34)';
+        ctx.lineWidth = v === 0 ? 1.5 : 0.9;
         ctx.beginPath();
         ctx.moveTo(rootX + v * width * 0.22, rootY);
         ctx.quadraticCurveTo(ctrlX + v * width * 0.18, ctrlY, tipX, tipY + 8);

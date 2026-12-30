@@ -9,6 +9,8 @@ import {
 } from '../types/game';
 import {
   clamp,
+  computeCalibratedMoonDirection,
+  computeCalibratedSolarState,
   fbm2D,
   gradientNoise2D,
   lerp,
@@ -257,30 +259,33 @@ export class TerrainSystem implements ITerrainSystem {
   public update(dt: number, elapsed: number, atmo: AtmosphereState, _playerPos?: Vec3): void {
     const wetness = clamp(atmo.wetness, 0, 1);
     const rain = clamp(atmo.rainIntensity, 0, 1);
-    const isNight = atmo.isNight || Math.sin(atmo.sunElevation) < -0.05;
+    const solar = computeCalibratedSolarState(atmo.timeOfDay);
+    const isNight = atmo.isNight || solar.elevation < -0.06;
+    const isWetStorm = atmo.weather === 'rain' || atmo.weather === 'storm' || rain > 0.32;
     const nightFactor = isNight
-      ? clamp(0.72 + (1.0 - smoothstep(-0.20, 0.04, Math.sin(atmo.sunElevation))) * 0.28, 0, 1)
-      : clamp(1.0 - smoothstep(-0.08, 0.08, Math.sin(atmo.sunElevation)), 0, 0.7);
+      ? clamp(0.74 + (1.0 - smoothstep(-0.20, 0.04, Math.sin(solar.elevation))) * 0.26, 0, 1)
+      : clamp(1.0 - smoothstep(-0.08, 0.08, Math.sin(solar.elevation)), 0, 0.7);
 
     // Keep height-fog, Rayleigh aerial perspective & night uniforms cleanly synced even before SkyWeather binding
     const fogU = this.sharedFogUniforms;
-    this._tmpSunDir.set(atmo.sunDirection.x, atmo.sunDirection.y, atmo.sunDirection.z);
     if (isNight) {
-      this._tmpSunDir.set(-atmo.sunDirection.x, Math.max(0.24, Math.abs(this._tmpSunDir.y)), -atmo.sunDirection.z);
+      const moon = computeCalibratedMoonDirection(atmo.timeOfDay);
+      this._tmpSunDir.set(moon.x, moon.y, moon.z).normalize();
       fogU.uSunColor.value.setRGB(0.52, 0.68, 1.0);
     } else {
-      this._tmpSunDir.y = Math.max(0.08, this._tmpSunDir.y);
+      this._tmpSunDir.set(solar.dirX, Math.max(0.06, solar.dirY), solar.dirZ).normalize();
       fogU.uSunColor.value.setRGB(atmo.sunColor[0], atmo.sunColor[1], atmo.sunColor[2]);
     }
-    fogU.uSunDir.value.copy(this._tmpSunDir.normalize());
+    fogU.uSunDir.value.copy(this._tmpSunDir);
 
-    const lerpRate = clamp(dt * 4.0, 0, 1);
+    const lerpRate = isWetStorm ? clamp(dt * 8.5, 0, 1) : clamp(dt * 4.0, 0, 1);
     fogU.uIsNight.value = isNight ? 1.0 : 0.0;
     fogU.uNightFactor.value = lerp(fogU.uNightFactor.value, nightFactor, lerpRate);
     fogU.uSunIntensity.value = clamp(atmo.sunIntensity, 0.05, 4.0);
 
     if (atmo.isUnderwater) {
       fogU.uUnderwater.value = 1.0;
+      fogU.uAlpenglowFactor.value = 0.0;
       fogU.uFogColor.value.setRGB(0.024, 0.145, 0.185);
       fogU.uAerialColor.value.setRGB(0.02, 0.12, 0.16);
       fogU.uLakeColor.value.setRGB(0.028, 0.17, 0.21);
@@ -289,25 +294,41 @@ export class TerrainSystem implements ITerrainSystem {
       fogU.uUnderwater.value = 0.0;
       if (isNight) {
         // Deep midnight alpine indigo-blue at night (NEVER bright beige!)
-        this._tmpFogColor.setRGB(0.015, 0.028, 0.064);
-        this._tmpAerialColor.setRGB(0.020, 0.035, 0.078);
+        this._tmpFogColor.setRGB(0.014, 0.026, 0.062);
+        this._tmpAerialColor.setRGB(0.018, 0.032, 0.074);
         this._tmpSunFogColor.setRGB(0.05, 0.08, 0.16);
         this._tmpLakeColor.setRGB(0.014, 0.036, 0.068);
+        fogU.uAlpenglowFactor.value = 0.0;
+      } else if (isWetStorm) {
+        // Cold brooding steel-slate rain/storm dusk fog — ZERO pink/lavender wash on distant mountains!
+        const dark = clamp(rain * 0.55 + (atmo.weather === 'storm' ? 0.35 : 0), 0, 1);
+        this._tmpFogColor.setRGB(lerp(0.105, 0.062, dark), lerp(0.142, 0.088, dark), lerp(0.185, 0.125, dark));
+        this._tmpAerialColor.setRGB(lerp(0.095, 0.058, dark), lerp(0.130, 0.084, dark), lerp(0.175, 0.122, dark));
+        this._tmpSunFogColor.setRGB(0.12, 0.16, 0.21);
+        this._tmpLakeColor.setRGB(0.025, 0.11, 0.15);
+        fogU.uAlpenglowFactor.value = 0.0;
       } else {
-        // Unified cool alpine Rayleigh blue aerial perspective by day (never muddy warm beige!)
+        // Crisp cool alpine Rayleigh blue aerial perspective by day (never muddy warm beige!)
         const fc = atmo.fogColor;
         this._tmpFogColor.setRGB(
-          clamp(fc[0] * 0.84, 0, 1),
-          clamp(fc[1] * 0.92, 0, 1),
-          clamp(fc[2] * 1.02, 0, 1)
+          clamp(fc[0] * 0.80, 0, 1),
+          clamp(fc[1] * 0.91, 0, 1),
+          clamp(fc[2] * 1.04, 0, 1)
         );
         this._tmpAerialColor.setRGB(
-          clamp(fc[0] * 0.72, 0, 1),
-          clamp(fc[1] * 0.86, 0, 1),
-          clamp(fc[2] * 1.04, 0, 1)
+          clamp(fc[0] * 0.68, 0, 1),
+          clamp(fc[1] * 0.85, 0, 1),
+          clamp(fc[2] * 1.06, 0, 1)
         );
         this._tmpSunFogColor.setRGB(atmo.sunColor[0], atmo.sunColor[1], atmo.sunColor[2]);
         this._tmpLakeColor.setRGB(0.032, 0.18, 0.22);
+
+        // Golden Alpenglow curve on jagged alpine peaks at 16:20-18:25
+        const clearEnough = clamp(1.0 - atmo.cloudCover * 0.9 - rain * 1.2, 0, 1);
+        const lowSunBell = smoothstep(-0.02, 0.08, solar.elevation) * (1.0 - smoothstep(0.18, 0.34, solar.elevation));
+        const afternoonGate = smoothstep(15.8, 16.8, atmo.timeOfDay) * (1.0 - smoothstep(18.2, 19.0, atmo.timeOfDay));
+        const targetAlpen = lowSunBell * afternoonGate * clearEnough;
+        fogU.uAlpenglowFactor.value = lerp(fogU.uAlpenglowFactor.value, targetAlpen, lerpRate);
       }
       fogU.uFogColor.value.lerp(this._tmpFogColor, lerpRate);
       fogU.uAerialColor.value.lerp(this._tmpAerialColor, lerpRate);
@@ -316,24 +337,26 @@ export class TerrainSystem implements ITerrainSystem {
       fogU.uLakeColor.value.lerp(this._tmpLakeColor, lerpRate);
 
       const targetDensity = isNight
-        ? clamp(atmo.fogDensity * 0.34, 0.0022, 0.012)
-        : clamp(atmo.fogDensity * 0.42, 0.0024, 0.016);
+        ? clamp(atmo.fogDensity * 0.32, 0.0020, 0.011)
+        : isWetStorm
+          ? clamp(atmo.fogDensity * 0.42, 0.0042, 0.016)
+          : clamp(atmo.fogDensity * 0.34, 0.0020, 0.012);
       fogU.uFogDensity.value = lerp(fogU.uFogDensity.value, targetDensity, lerpRate);
 
       const mistDensity =
         atmo.weather === 'misty'
-          ? 0.0165
+          ? 0.0108
           : atmo.weather === 'storm'
             ? 0.0125
             : atmo.weather === 'rain'
               ? 0.0095
               : atmo.weather === 'overcast'
-                ? 0.0068
+                ? 0.0065
                 : isNight
-                  ? 0.0032
-                  : atmo.sunElevation < 0.24
-                    ? 0.0075
-                    : 0.0032;
+                  ? 0.0028
+                  : solar.elevation < 0.24
+                    ? 0.0052
+                    : 0.0026;
       fogU.uValleyMistDensity.value = lerp(fogU.uValleyMistDensity.value, mistDensity, lerpRate);
     }
 
@@ -564,10 +587,16 @@ export class TerrainSystem implements ITerrainSystem {
       this.distantUniforms = null;
     }
     if (this.mainMaterial) {
+      if (this.mainMaterial.aoMap && this.mainMaterial.aoMap !== this.assets?.terrain?.rock?.ao) {
+        this.mainMaterial.aoMap.dispose();
+      }
       this.mainMaterial.dispose();
       this.mainMaterial = null;
     }
     if (this.distantMaterial) {
+      if (this.distantMaterial.aoMap && this.distantMaterial.aoMap !== this.assets?.terrain?.rock?.ao) {
+        this.distantMaterial.aoMap.dispose();
+      }
       this.distantMaterial.dispose();
       this.distantMaterial = null;
     }
@@ -795,12 +824,13 @@ export class TerrainSystem implements ITerrainSystem {
     h = lerp(h, Math.max(h, 4.2 + rollingMeadow * 0.45), campApproach * 0.75);
 
     // 5. SCULPTED FROSTSPIRE SUMMIT (-64, -78, y ~ 34.0m):
-    //    Dramatic wind-carved granite ridge spine with dark crag outcrops & crisp alpine snow cornices!
+    //    Flat, stable wind-carved granite/snow viewing plateau (ZERO cliff sliding!)
+    //    flanked on NW/NE/SW edges by jagged dark alpine granite rock spires!
     const dxSum = x - SUMMIT_POS.x;
     const dzSum = z - SUMMIT_POS.z;
     const dSummit = Math.hypot(dxSum, dzSum);
 
-    if (dSummit < 84) {
+    if (dSummit < 86) {
       // Diagonal granite arête spine passing through (-64, -78) from WSW to ENE
       const ridgeAlong = dxSum * 0.74 - dzSum * 0.67;   // along ridge crest
       const ridgeAcross = dxSum * 0.67 + dzSum * 0.74;  // perpendicular to ridge (negative = NW precipice!)
@@ -813,21 +843,22 @@ export class TerrainSystem implements ITerrainSystem {
       // Sharp jagged alpine crag spurs & stepped granite outcrops
       const cragSharp = Math.pow(ridgedFbm2D(x * 0.062, z * 0.062, 5, 2.18, 0.54, 6060), 1.72);
       const cragSecondary = Math.pow(ridgedFbm2D(x * 0.135 + 4.2, z * 0.135 - 2.8, 3, 2.2, 0.5, 6262), 1.85);
-      const cragMask = smoothstep(3.4, 14.0, dSummit) * (1.0 - smoothstep(46.0, 78.0, dSummit));
+      const cragMask = smoothstep(5.5, 15.0, dSummit) * (1.0 - smoothstep(46.0, 78.0, dSummit));
 
       // Steep dramatic NW alpine cliff drop-off (creates sheer dark granite cliff face overlooking cirque!)
-      const nwCliffMask = smootherstep(-3.0, -22.0, ridgeAcross) * (1.0 - smoothstep(38.0, 72.0, dSummit));
+      const nwCliffMask = smootherstep(-5.5, -22.0, ridgeAcross) * (1.0 - smoothstep(38.0, 72.0, dSummit));
       const nwCliffDrop = nwCliffMask * 8.5;
 
-      // Secondary sharp granite buttress horns flanking NW & NE of Frostspire
-      const horn1 = Math.exp(-Math.pow(Math.hypot(x - -79, z - -88) / 11.5, 2)) * 6.8;
-      const horn2 = Math.exp(-Math.pow(Math.hypot(x - -49, z - -91) / 10.0, 2)) * 5.4;
-      const horn3 = Math.exp(-Math.pow(Math.hypot(x - -82, z - -62) / 9.2, 2)) * 4.6;
+      // Jagged dark alpine granite spires flanking NW, NNE & SW sides of the summit plateau (keeping SE panorama wide open!)
+      const horn1 = Math.exp(-Math.pow(Math.hypot(x - -75.5, z - -85.5) / 7.8, 2)) * 6.4;   // NW spire
+      const horn2 = Math.exp(-Math.pow(Math.hypot(x - -52.5, z - -84.5) / 7.2, 2)) * 5.8;   // NNE spire
+      const horn3 = Math.exp(-Math.pow(Math.hypot(x - -75.0, z - -69.0) / 7.0, 2)) * 4.8;   // SW granite buttress
+      const horn4 = Math.exp(-Math.pow(Math.hypot(x - -54.5, z - -74.2) / 5.6, 2)) * 3.9;   // NE jagged crag outcrop
 
       // Wind-sculpted alpine snow cornice lip along the upper ridge crest (leeward snow drift overhang!)
       const corniceBand =
-        Math.exp(-Math.pow((ridgeAcross + 4.2) / 5.2, 2)) *
-        smoothstep(2.8, 6.5, dSummit) *
+        Math.exp(-Math.pow((ridgeAcross + 4.8) / 5.0, 2)) *
+        smoothstep(5.5, 8.5, dSummit) *
         (1.0 - smoothstep(18.0, 34.0, dSummit));
       const corniceWave = 0.55 + 0.45 * fbm2D(x * 0.14, z * 0.14, 3, 2.1, 0.5, 6363);
       const snowCornice = corniceBand * (1.65 + corniceWave * 1.25);
@@ -837,10 +868,11 @@ export class TerrainSystem implements ITerrainSystem {
         4.2 +
         ridgeCore * 29.8 -
         nwCliffDrop +
-        cragMask * (cragSharp * 6.4 + cragSecondary * 2.2) +
+        cragMask * (cragSharp * 6.8 + cragSecondary * 2.4) +
         horn1 +
         horn2 +
         horn3 +
+        horn4 +
         snowCornice;
 
       // Subtle horizontal granite strata steps on crags
@@ -850,6 +882,17 @@ export class TerrainSystem implements ITerrainSystem {
       const peakInfluence = 1.0 - smoothstep(48.0, 82.0, dSummit);
       h = lerp(h, Math.max(h, strataStepped), peakInfluence);
     }
+
+    // Sculpt a genuinely flat, stable wind-carved granite/snow viewing plateau across Frostspire Summit (-64, -78)
+    // AND the SE panoramic overlook apron around (-62, -74) so standing up here NEVER triggers CLIFF_SLIDE_SLOPE!
+    const dxPlat = x - -62.8;
+    const dzPlat = z - -75.8;
+    // Broad, stable flat plateau covering (-64,-78), (-62,-74), beacon brazier & SE panorama lip cleanly!
+    const platAlongSe = dxPlat * 0.64 + dzPlat * 0.77;
+    const platAcrossNe = dxPlat * 0.77 - dzPlat * 0.64;
+    const platDist = Math.hypot(platAlongSe / 7.4, platAcrossNe / 6.4);
+    const plateauCore = 1.0 - smootherstep(0.88, 1.88, platDist);
+    h = lerp(h, 33.95 + microDetail * 0.035, plateauCore * 0.998);
 
     // Sculpt a smooth, genuinely walkable granite ridge ascent from valley floor up to Frostspire Summit!
     let minTrailDist = 999;
@@ -874,16 +917,14 @@ export class TerrainSystem implements ITerrainSystem {
       accumLen += segLen;
     }
 
-    // Compact rocky granite beacon crown right at (-64, -78) (only ~3.6m seat — NOT a giant flat concrete dome!)
-    const daisRadius = Math.hypot(dxSum * 1.05, dzSum * 0.95);
-    const summitSeat = 1.0 - smootherstep(2.6, 6.4, daisRadius);
-    h = lerp(h, 33.95 + microDetail * 0.04, summitSeat * 0.99);
-
-    // Apply smooth walkable granite trail after summitSeat so ascent meets beacon dais cleanly
-    if (minTrailDist < 13.0) {
+    // Apply smooth walkable granite trail AFTER plateau ONLY outside the flat summit core (dSummit > 6.5)
+    // so the ascent path meets the flat viewing plateau smoothly without ever carving a steep dip into it!
+    if (minTrailDist < 14.5 && dSummit > 5.8) {
       const clampedT = clamp(bestTrailT, 0, 1);
-      const trailY = lerp(4.2, 33.95, clampedT) + microDetail * 0.05;
-      const trailCarve = (1.0 - smootherstep(3.2, 11.5, minTrailDist)) * smootherstep(0.0, 0.12, clampedT);
+      const easedT = clampedT > 0.82 ? lerp(clampedT, 1.0, smootherstep(0.82, 1.0, clampedT) * 0.55) : clampedT;
+      const trailY = lerp(4.2, 33.95, easedT) + microDetail * 0.04;
+      const plateauGuard = smootherstep(5.8, 11.5, dSummit);
+      const trailCarve = (1.0 - smootherstep(4.0, 13.0, minTrailDist)) * smootherstep(0.0, 0.12, clampedT) * plateauGuard;
       h = lerp(h, trailY, clamp(trailCarve * 1.12, 0, 1));
     }
 
@@ -922,8 +963,11 @@ export class TerrainSystem implements ITerrainSystem {
         const finalLakeY = lerp(0.0, lakeBed, shoreZero);
         h = Math.min(h, finalLakeY);
       } else {
+        // Organic rugged rocky lakeshore bank (breaks up smooth uniform beige dam slope!)
         const bankRise = smoothstep(0.0, 11.5, lakeSdf);
-        const shoreY = WORLD_CONFIG.LAKE_LEVEL + lakeSdf * 0.22 + bankRise * (1.45 + rollingMeadow * 0.28);
+        const shoreRuggedness =
+          fbm2D(x * 0.21, z * 0.21, 3, 2.1, 0.5, 8822) * 0.38 * (1.0 - smoothstep(2.5, 8.5, lakeSdf)) * smoothstep(0.1, 1.4, lakeSdf);
+        const shoreY = WORLD_CONFIG.LAKE_LEVEL + lakeSdf * 0.20 + bankRise * (1.45 + rollingMeadow * 0.34) + shoreRuggedness;
         const creekKeepClear = smootherstep(creek.halfWidth + 0.5, creek.halfWidth + 4.5, creek.dist);
         const blendOut = (1.0 - smootherstep(6.5, 14.0, lakeSdf)) * creekKeepClear;
         h = lerp(h, Math.max(shoreY, h * bankRise + shoreY * (1.0 - bankRise)), blendOut);
@@ -1444,116 +1488,138 @@ export class TerrainSystem implements ITerrainSystem {
   }
 
   /**
-   * Builds 3 distinct overlapping depth tiers of dramatic jagged alpine granite & snow mountains:
-   * - Tier 1 (180-325m): forested granite cliffs seamlessly welded to the valley perimeter
-   * - Tier 2 (305-560m): sharp craggy Dolomites / Matterhorn jagged granite spires + glacial U-valleys
-   * - Tier 3 (510-858m): towering snow-capped alpine horizon peaks inside camera.far (900m)
-   * Returns 3 meshes sharing `material` (zero extra shader programs!).
+   * Builds 3 distinct overlapping depth tiers of dramatic jagged alpine granite & snow mountains,
+   * EACH split into 8 angular sector chunks (45° each, seamless shared seams, tight bounding spheres,
+   * `frustumCulled = true`) so ~65% of behind-camera distant mountain triangles are culled automatically!
    */
   private buildDistantMountainRingMesh(material: THREE.MeshStandardMaterial): THREE.Mesh[] {
     const cx = 0;
     const cz = -12;
+    const SECTORS = 8;
+    const meshes: THREE.Mesh[] = [];
 
-    // Tier 1: Near forested granite cliffs & cirque walls (r = 178..335m)
+    // Tier 1: Near forested granite cliffs & cirque walls (r = 178..335m) — 8 frustum-culled sectors
     const tier1Radii: number[] = [];
-    const t1Ang = 240;
-    const t1Rad = 34;
+    const t1Rad = 24;
     for (let ir = 0; ir <= t1Rad; ir++) {
       const f = ir / t1Rad;
       tier1Radii.push(178 + Math.pow(f, 1.08) * 157);
     }
-
-    const tier1Mesh = this.buildMountainTierPolarMesh(
-      material,
-      cx,
-      cz,
-      t1Ang,
-      tier1Radii,
-      (x, z) => this.evaluateTier1Height(x, z),
-      (y, slope, x, z) => {
-        const snow = this.computeSnowWeight(y, slope, x, z, 0.72);
-        const rock = clamp(smoothstep(0.26, 0.66, slope) + smoothstep(34, 76, y) * 0.8, 0, 1) * (1 - snow);
-        const forest = clamp((1 - rock - snow) * (1 - smoothstep(36, 74, y)) * 0.92, 0, 1);
-        const grass = Math.max(0, 1 - snow - rock - forest);
-        const sum = Math.max(forest + grass + rock + snow, 1e-4);
-        return {
-          bw: [forest / sum, grass / sum, rock / sum, 0.02],
-          snow: snow / sum,
-          ao: clamp(1.0 - slope * 0.26, 0.42, 1.0),
-        };
-      }
-    );
-
-    // Tier 2: Midground sharp Dolomites / Matterhorn jagged granite spires (r = 298..562m)
-    const tier2Radii: number[] = [];
-    const t2Ang = 300;
-    const t2Rad = 44;
-    for (let ir = 0; ir <= t2Rad; ir++) {
-      const f = ir / t2Rad;
-      // Concentrate vertex density sharply around the jagged crest band (340..500m)!
-      tier2Radii.push(298 + Math.pow(f, 1.02) * 264);
+    const t1Biome = (y: number, slope: number, x: number, z: number) => {
+      const snow = this.computeSnowWeight(y, slope, x, z, 0.72);
+      const rock = clamp(smoothstep(0.26, 0.66, slope) + smoothstep(34, 76, y) * 0.8, 0, 1) * (1 - snow);
+      const forest = clamp((1 - rock - snow) * (1 - smoothstep(36, 74, y)) * 0.92, 0, 1);
+      const grass = Math.max(0, 1 - snow - rock - forest);
+      const sum = Math.max(forest + grass + rock + snow, 1e-4);
+      return {
+        bw: [forest / sum, grass / sum, rock / sum, 0.02] as [number, number, number, number],
+        snow: snow / sum,
+        ao: clamp(1.0 - slope * 0.26, 0.42, 1.0),
+      };
+    };
+    for (let s = 0; s < SECTORS; s++) {
+      const m = this.buildMountainSectorMesh(
+        material,
+        cx,
+        cz,
+        s,
+        SECTORS,
+        30,
+        tier1Radii,
+        (x, z) => this.evaluateTier1Height(x, z),
+        t1Biome
+      );
+      m.name = `DistantAlpinePeaks_Tier1_Sec${s}`;
+      m.frustumCulled = true;
+      meshes.push(m);
     }
 
-    const tier2Mesh = this.buildMountainTierPolarMesh(
-      material,
-      cx,
-      cz,
-      t2Ang,
-      tier2Radii,
-      (x, z) => this.evaluateTier2Height(x, z),
-      (y, slope, x, z) => {
-        const snow = this.computeSnowWeight(y, slope, x, z, 1.45);
-        // Sheer steep Dolomites granite faces expose dramatic cool slate rock; gentler shoulders hold snow!
-        const rock = clamp(smoothstep(0.16, 0.62, slope) + smoothstep(38, 82, y) * 0.88, 0, 1) * (1 - snow * 0.72);
-        const forest = clamp((1 - rock - snow) * (1 - smoothstep(42, 78, y)) * 0.72, 0, 1);
-        const grass = Math.max(0, 1 - snow - rock - forest);
-        const sum = Math.max(forest + grass + rock + snow, 1e-4);
-        return {
-          bw: [forest / sum, grass / sum, rock / sum, 0.01],
-          snow: snow / sum,
-          ao: clamp(1.0 - slope * 0.30, 0.38, 1.0),
-        };
-      }
-    );
+    // Tier 2: Midground sharp Dolomites / Matterhorn jagged granite spires (r = 298..562m) — 8 frustum-culled sectors
+    const tier2Radii: number[] = [];
+    const t2Rad = 32;
+    for (let ir = 0; ir <= t2Rad; ir++) {
+      const f = ir / t2Rad;
+      tier2Radii.push(298 + Math.pow(f, 1.02) * 264);
+    }
+    const t2Biome = (y: number, slope: number, x: number, z: number) => {
+      const snow = this.computeSnowWeight(y, slope, x, z, 1.45);
+      const rock = clamp(smoothstep(0.16, 0.62, slope) + smoothstep(38, 82, y) * 0.88, 0, 1) * (1 - snow * 0.72);
+      const forest = clamp((1 - rock - snow) * (1 - smoothstep(42, 78, y)) * 0.72, 0, 1);
+      const grass = Math.max(0, 1 - snow - rock - forest);
+      const sum = Math.max(forest + grass + rock + snow, 1e-4);
+      return {
+        bw: [forest / sum, grass / sum, rock / sum, 0.01] as [number, number, number, number],
+        snow: snow / sum,
+        ao: clamp(1.0 - slope * 0.30, 0.38, 1.0),
+      };
+    };
+    for (let s = 0; s < SECTORS; s++) {
+      const m = this.buildMountainSectorMesh(
+        material,
+        cx,
+        cz,
+        s,
+        SECTORS,
+        38,
+        tier2Radii,
+        (x, z) => this.evaluateTier2Height(x, z),
+        t2Biome
+      );
+      m.name = `DistantAlpinePeaks_Tier2_Sec${s}`;
+      m.frustumCulled = true;
+      meshes.push(m);
+    }
 
-    // Tier 3: Towering snow-capped alpine horizon peaks (r = 508..858m, strictly < camera.far = 900!)
+    // Tier 3: Towering snow-capped alpine horizon peaks (r = 508..858m, strictly < camera.far = 900) — 8 frustum-culled sectors
     const tier3Radii: number[] = [];
-    const t3Ang = 224;
-    const t3Rad = 32;
+    const t3Rad = 24;
     for (let ir = 0; ir <= t3Rad; ir++) {
       const f = ir / t3Rad;
       tier3Radii.push(508 + Math.pow(f, 1.02) * 350);
     }
+    const t3Biome = (y: number, slope: number, x: number, z: number) => {
+      const snow = this.computeSnowWeight(y, slope, x, z, 2.0);
+      const rock = clamp(smoothstep(0.22, 0.68, slope) + smoothstep(55, 115, y) * 0.75, 0, 1) * (1 - snow * 0.78);
+      const forest = clamp((1 - rock - snow) * (1 - smoothstep(46, 88, y)) * 0.62, 0, 1);
+      const grass = Math.max(0, 1 - snow - rock - forest);
+      const sum = Math.max(forest + grass + rock + snow, 1e-4);
+      return {
+        bw: [forest / sum, grass / sum, rock / sum, 0.0] as [number, number, number, number],
+        snow: snow / sum,
+        ao: clamp(1.0 - slope * 0.25, 0.45, 1.0),
+      };
+    };
+    for (let s = 0; s < SECTORS; s++) {
+      const m = this.buildMountainSectorMesh(
+        material,
+        cx,
+        cz,
+        s,
+        SECTORS,
+        28,
+        tier3Radii,
+        (x, z) => this.evaluateTier3Height(x, z),
+        t3Biome
+      );
+      m.name = `DistantAlpinePeaks_Tier3_Sec${s}`;
+      m.frustumCulled = true;
+      meshes.push(m);
+    }
 
-    const tier3Mesh = this.buildMountainTierPolarMesh(
-      material,
-      cx,
-      cz,
-      t3Ang,
-      tier3Radii,
-      (x, z) => this.evaluateTier3Height(x, z),
-      (y, slope, x, z) => {
-        const snow = this.computeSnowWeight(y, slope, x, z, 2.0);
-        const rock = clamp(smoothstep(0.22, 0.68, slope) + smoothstep(55, 115, y) * 0.75, 0, 1) * (1 - snow * 0.78);
-        const forest = clamp((1 - rock - snow) * (1 - smoothstep(46, 88, y)) * 0.62, 0, 1);
-        const grass = Math.max(0, 1 - snow - rock - forest);
-        const sum = Math.max(forest + grass + rock + snow, 1e-4);
-        return {
-          bw: [forest / sum, grass / sum, rock / sum, 0.0],
-          snow: snow / sum,
-          ao: clamp(1.0 - slope * 0.25, 0.45, 1.0),
-        };
-      }
-    );
-
-    return [tier1Mesh, tier2Mesh, tier3Mesh];
+    return meshes;
   }
 
-  private buildMountainTierPolarMesh(
+  /**
+   * Builds one seamless angular sector chunk of a polar mountain tier ring with exact analytic
+   * central-difference normals (guaranteed crack-free across sector seams!) and tight boundingSphere!
+   */
+  private buildMountainSectorMesh(
     material: THREE.MeshStandardMaterial,
     cx: number,
     cz: number,
-    angSegs: number,
+    sectorIndex: number,
+    sectorCount: number,
+    localAngSegs: number,
     radii: number[],
     heightFn: (x: number, z: number) => number,
     biomeFn: (y: number, slope: number, x: number, z: number) => {
@@ -1563,20 +1629,26 @@ export class TerrainSystem implements ITerrainSystem {
     }
   ): THREE.Mesh {
     const radSegs = radii.length - 1;
-    const vertCount = (angSegs + 1) * (radSegs + 1);
+    const vertCount = (localAngSegs + 1) * (radSegs + 1);
     const positions = new Float32Array(vertCount * 3);
     const normals = new Float32Array(vertCount * 3);
     const biomeWeights = new Float32Array(vertCount * 4);
     const terrainMeta = new Float32Array(vertCount * 4);
     const uvs = new Float32Array(vertCount * 2);
 
-    const stride = angSegs + 1;
+    const stride = localAngSegs + 1;
+    const sectorSpan = (Math.PI * 2) / sectorCount;
+    const startTheta = sectorIndex * sectorSpan;
+    const dTheta = sectorSpan / localAngSegs;
 
-    // 1. Evaluate elevations & attributes
+    // 1. Evaluate elevations & exact analytic central-difference normals in world space (100% seamless seams!)
     for (let ir = 0; ir <= radSegs; ir++) {
       const r = radii[ir];
-      for (let ia = 0; ia <= angSegs; ia++) {
-        const theta = (ia / angSegs) * Math.PI * 2;
+      const rm = Math.max(0, ir - 1);
+      const rp = Math.min(radSegs, ir + 1);
+      const dr = radii[rp] - radii[rm];
+      for (let ia = 0; ia <= localAngSegs; ia++) {
+        const theta = startTheta + ia * dTheta;
         const x = cx + r * Math.cos(theta);
         const z = cz + r * Math.sin(theta);
         const y = heightFn(x, z);
@@ -1588,11 +1660,27 @@ export class TerrainSystem implements ITerrainSystem {
         uvs[idx * 2] = x * 0.01;
         uvs[idx * 2 + 1] = z * 0.01;
 
-        const eps = 3.8;
-        const sx = (heightFn(x + eps, z) - heightFn(x - eps, z)) / (2 * eps);
-        const sz = (heightFn(x, z + eps) - heightFn(x, z - eps)) / (2 * eps);
-        const slope = Math.atan(Math.hypot(sx, sz));
+        // Evaluate neighbor heights in polar space (shared exact border values across adjacent sectors!)
+        const hRm = heightFn(cx + radii[rm] * Math.cos(theta), cz + radii[rm] * Math.sin(theta));
+        const hRp = heightFn(cx + radii[rp] * Math.cos(theta), cz + radii[rp] * Math.sin(theta));
+        const hAm = heightFn(cx + r * Math.cos(theta - dTheta), cz + r * Math.sin(theta - dTheta));
+        const hAp = heightFn(cx + r * Math.cos(theta + dTheta), cz + r * Math.sin(theta + dTheta));
 
+        const dhdr = (hRp - hRm) / Math.max(dr, 1e-4);
+        const dhda = (hAp - hAm) / Math.max(r * dTheta * 2.0, 1e-4);
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+
+        const nx = -dhdr * cosT + (dhda / Math.max(r, 1)) * sinT;
+        const nz = -dhdr * sinT - (dhda / Math.max(r, 1)) * cosT;
+        const ny = 1.0;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+
+        normals[idx * 3] = nx * inv;
+        normals[idx * 3 + 1] = ny * inv;
+        normals[idx * 3 + 2] = nz * inv;
+
+        const slope = Math.atan(Math.hypot(dhdr, dhda / Math.max(r, 1)));
         const b = biomeFn(y, slope, x, z);
         biomeWeights[idx * 4] = b.bw[0];
         biomeWeights[idx * 4 + 1] = b.bw[1];
@@ -1606,47 +1694,12 @@ export class TerrainSystem implements ITerrainSystem {
       }
     }
 
-    // 2. Compute accurate 3D surface normals via central differences in Cartesian/polar space
-    //    using true radial & tangential arc lengths (steep Dolomites cliffs get authentic steep normals!)
-    for (let ir = 0; ir <= radSegs; ir++) {
-      const rm = Math.max(0, ir - 1);
-      const rp = Math.min(radSegs, ir + 1);
-      const dr = radii[rp] - radii[rm];
-      for (let ia = 0; ia <= angSegs; ia++) {
-        const am = ia === 0 ? angSegs - 1 : ia - 1;
-        const ap = ia === angSegs ? 1 : ia + 1;
-        const r = radii[ir];
-        const da = ((ap - am) / angSegs) * Math.PI * 2;
-
-        const hRm = positions[(rm * stride + ia) * 3 + 1];
-        const hRp = positions[(rp * stride + ia) * 3 + 1];
-        const hAm = positions[(ir * stride + am) * 3 + 1];
-        const hAp = positions[(ir * stride + ap) * 3 + 1];
-
-        const dhdr = (hRp - hRm) / Math.max(dr, 1e-4);
-        const dhda = (hAp - hAm) / Math.max(r * da, 1e-4);
-        const theta = (ia / angSegs) * Math.PI * 2;
-        const cosT = Math.cos(theta);
-        const sinT = Math.sin(theta);
-
-        const nx = -dhdr * cosT + (dhda / Math.max(r, 1)) * sinT;
-        const nz = -dhdr * sinT - (dhda / Math.max(r, 1)) * cosT;
-        const ny = 1.0;
-        const inv = 1 / Math.hypot(nx, ny, nz);
-
-        const idx = ir * stride + ia;
-        normals[idx * 3] = nx * inv;
-        normals[idx * 3 + 1] = ny * inv;
-        normals[idx * 3 + 2] = nz * inv;
-      }
-    }
-
-    const indices = new Uint32Array(radSegs * angSegs * 6);
+    const indices = new Uint32Array(radSegs * localAngSegs * 6);
     let ptr = 0;
     for (let ir = 0; ir < radSegs; ir++) {
       const row0 = ir * stride;
       const row1 = (ir + 1) * stride;
-      for (let ia = 0; ia < angSegs; ia++) {
+      for (let ia = 0; ia < localAngSegs; ia++) {
         const a = row0 + ia;
         const b = row0 + ia + 1;
         const c = row1 + ia;
@@ -1668,9 +1721,12 @@ export class TerrainSystem implements ITerrainSystem {
     geometry.setAttribute('aBiomeWeights', new THREE.BufferAttribute(biomeWeights, 4));
     geometry.setAttribute('aTerrainMeta', new THREE.BufferAttribute(terrainMeta, 4));
     geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+    geometry.computeBoundingBox();
     geometry.computeBoundingSphere();
 
-    return new THREE.Mesh(geometry, material);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = true;
+    return mesh;
   }
 
   /**

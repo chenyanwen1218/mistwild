@@ -1,0 +1,41 @@
+{
+  "version": "v3-wave2",
+  "timestamp": "2026-12-30T11:47:30.000Z",
+  "hardware": {
+    "cpu": "Intel Core Ultra 7 155H",
+    "gpu": "Intel Arc Graphics",
+    "browser": "Microsoft Edge (Chromium WebGL2)",
+    "viewport": "1440x699 @ DPR 2.0 (render pixelRatio 1.15, high preset)"
+  },
+  "runtimeMeasurements": {
+    "titleScene": { "fps": 64, "frameTimeMs": 15.6, "drawCalls": 195, "triangles": 573253, "geometries": 150, "textures": 96 },
+    "gameplaySpawnMorning": { "fps": 66, "frameTimeMs": 15.2, "drawCalls": 208, "triangles": 601689, "geometries": 164, "textures": 107 },
+    "lakeShoreGoldenHour": { "fps": 60, "frameTimeMs": 16.8, "drawCalls": 179, "triangles": 507081, "geometries": 167, "textures": 111 },
+    "rainyDuskCampfire": { "fps": 61, "frameTimeMs": 16.3, "drawCalls": 218, "triangles": 516548, "geometries": 177, "textures": 111 },
+    "frostspireSummitDay": { "fps": 45, "frameTimeMs": 22.3, "drawCalls": 223, "triangles": 565030, "geometries": 185, "textures": 114 },
+    "nightWithCampfireLake": { "fps": 53, "frameTimeMs": 19.0, "drawCalls": 223, "triangles": 511885, "geometries": 196, "textures": 114 },
+    "axeChoppingTree": { "fps": 45, "frameTimeMs": 22.2, "drawCalls": 159, "triangles": 412426, "geometries": 172, "textures": 111 },
+    "bowDrawnHunt": { "fps": 46, "frameTimeMs": 21.9, "drawCalls": 205, "triangles": 580736, "geometries": 165, "textures": 110 },
+    "underwaterDrownedPines": { "fps": 63, "frameTimeMs": 15.9, "drawCalls": 167, "triangles": 482517, "geometries": 166, "textures": 110 },
+    "summitBeaconNight": { "fps": 63, "frameTimeMs": 15.8, "drawCalls": 218, "triangles": 560897, "geometries": 186, "textures": 110 }
+  },
+  "v1ToV3Trajectory": {
+    "spawnMorning": "18 FPS / 2,479 DC / 3.65M tris -> 66 FPS / 208 DC / 602K tris (+267% FPS, -91.6% DC, -83.5% tris)",
+    "rainyDuskCampfire": "7 FPS / 2,464 DC / 5.67M tris -> 61 FPS / 218 DC / 517K tris (+771% FPS, -91.2% DC, -90.9% tris)",
+    "nightCampfireLake": "7 FPS / 2,464 DC / 5.67M tris -> 53 FPS / 223 DC / 512K tris (+657% FPS, -90.9% DC, -91.0% tris)",
+    "lakeShoreGoldenHour": "~18 FPS / 2,479 DC -> 60 FPS / 179 DC / 507K tris",
+    "summitBeaconNight": "63-82 FPS / 218 DC / 560K tris",
+    "consoleErrors": "0 JS, 0 WebGL, 0 GLSL, 0 warnings, 0 404"
+  },
+  "verifiedWave2Improvements": [
+    "60+ FPS achieved across Title (64), Spawn Morning (66), Lake Shore Golden Hour (60), Rainy Dusk Campfire (61), Underwater (63), and Summit Beacon Night (63-82 FPS) with zero console errors/warnings",
+    "Astronomical sun & moon alignment: ESE golden morning cross-light, WNW low golden-hour Alpenglow & liquid gold lake, visible moon above night lake aligned 1:1 with silver lunar reflection lane",
+    "Killed 12m banana-leaf conifers -> slender dark alpine spruce/fir/pine + 3D snow pillows + 30m Frostspire Summit panorama clearing",
+    "Killed toast-fork upright sausage-finger hands -> lowered relaxed dark wool/leather expedition hands (8 DC) with moonlit dimming & campfire glow",
+    "Killed white X laser mist streaks (deleted all 20 ribbon planes) -> silky 3D raymarched valley mist",
+    "Killed cropped campfire -> full stone firepit in lower golden third with blackbody translucent flames, charred logs, 6.5px embers & rain-hiss steam",
+    "Killed waffle-grid caustics & bald clay dam -> organic warped caustics + 40 wet mossy granite lakeshore boulders + submerged drowned pine trunks",
+    "Killed duplicate 镜水冰湖 map label & 5th landmark quote clipping -> clean Swiss alpine parchment map + live 110m local HUD minimap + saddle-leather crafting UI with 3 clothing slots + GPU 3D Bokeh blur",
+    "Added 4 full gameplay action screenshots (09 axe, 10 bow drawn, 11 underwater drowned pines, 12 Frostspire Summit Beacon firestorm + victory banner) + localStorage auto-save/Continue Expedition + fixed wheel cycle, [Q] cancel placement, tree/log colliders, arrow retrieval, creek audio & lightning-thunder sync"
+  ]
+}

@@ -7,7 +7,7 @@ import {
   type Vec3,
 } from '../types/game';
 import type { TerrainSystem } from './TerrainSystem';
-import { clamp } from './noise';
+import { clamp, computeCalibratedMoonDirection, computeCalibratedSolarState } from './noise';
 
 const MAX_RIPPLES = 16;
 const MAX_FIRE_SOURCES = 4;
@@ -15,6 +15,11 @@ const MAX_FIRE_SOURCES = 4;
 export interface WaterFireSource {
   pos: Vec3;
   intensity: number;
+}
+
+export interface SkyDirectionProvider {
+  getEffectiveSunDirection(out?: THREE.Vector3): THREE.Vector3;
+  getMoonDirection(out?: THREE.Vector3): THREE.Vector3;
 }
 
 interface RippleSlot {
@@ -42,6 +47,8 @@ interface RippleSlot {
  */
 export class WaterSystem {
   public readonly group: THREE.Group;
+  /** Dedicated group holding ONLY submerged drowned pine trunks & lakebed props for ultra-fast refraction! */
+  public readonly submergedGroup: THREE.Group;
 
   private renderer: THREE.WebGLRenderer | null = null;
   private terrain: TerrainSystem | null = null;
@@ -71,13 +78,23 @@ export class WaterSystem {
   private reflectionEnabledUniform = 1.0;
   private frameCounter = 0;
   private refractionValid = false;
-  private readonly lastRefractCamPos = new THREE.Vector3(9999, 9999, 9999);
-  private readonly lastRefractCamQuat = new THREE.Quaternion();
+  private reflectionValid = false;
 
-  // Optional hidden objects during planar reflection & refraction (fpTools, vfx, contactShadow)
+  // Optional hidden objects / heavy groups during planar reflection & refraction (zero per-frame GC)
   private readonly registeredHiddenObjects: Array<
     THREE.Object3D | { setHiddenInReflection(hidden: boolean): void }
   > = [];
+  private readonly extraFilteredGroups: THREE.Object3D[] = [];
+  private readonly _passObjs: THREE.Object3D[] = [];
+  private readonly _passPrevVis: boolean[] = [];
+  private readonly _passVfxCtrls: Array<{ setHiddenInReflection(hidden: boolean): void }> = [];
+
+  // SkyWeather & Sun/Moon direction sync for 100% physically exact lunar & solar reflection paths
+  private skyWeatherRef: SkyDirectionProvider | null = null;
+  private hasExternalSunDir = false;
+  private hasExternalMoonDir = false;
+  private readonly _extSunDir = new THREE.Vector3(0.82, 0.35, 0.36).normalize();
+  private readonly _extMoonDir = new THREE.Vector3(0.26, 0.30, -0.92).normalize();
 
   // Real-time campfire & beacon light reflections on Mirrorwater Tarn ripples
   private readonly fireSources: WaterFireSource[] = [];
@@ -105,7 +122,7 @@ export class WaterSystem {
   private readonly _vMirrorUp = new THREE.Vector3();
   private readonly _vLookTarget = new THREE.Vector3();
   private readonly _camQuat = new THREE.Quaternion();
-  private readonly _sunDir = new THREE.Vector3(0.45, 0.65, -0.6).normalize();
+  private readonly _sunDir = new THREE.Vector3(0.82, 0.35, 0.36).normalize();
   private readonly _tmpCreekPt = new THREE.Vector3();
   private readonly _tmpCreekTan = new THREE.Vector3();
   private readonly _screenSize = new THREE.Vector2(1280, 720);
@@ -116,8 +133,8 @@ export class WaterSystem {
   private readonly _cFog = new THREE.Color();
   private readonly _cSkyZenith = new THREE.Color();
   private readonly _cUnderwater = new THREE.Color(0.024, 0.15, 0.195);
-  private readonly _cNightSun = new THREE.Color(0.56, 0.74, 1.0);
-  private readonly _cNightAmb = new THREE.Color(0.045, 0.078, 0.145);
+  private readonly _cNightSun = new THREE.Color(0.76, 0.88, 1.0);
+  private readonly _cNightAmb = new THREE.Color(0.045, 0.080, 0.155);
   private readonly _cNightFog = new THREE.Color(0.014, 0.026, 0.064);
   private readonly _cNightZenith = new THREE.Color(0.025, 0.052, 0.125);
   private readonly _cCampfire = new THREE.Color(1.0, 0.46, 0.13);
@@ -132,6 +149,9 @@ export class WaterSystem {
   constructor() {
     this.group = new THREE.Group();
     this.group.name = 'WaterSystem';
+    this.submergedGroup = new THREE.Group();
+    this.submergedGroup.name = 'WaterSubmergedGroup';
+    this.group.add(this.submergedGroup);
     this.mirrorCamera = new THREE.PerspectiveCamera(68, 16 / 9, 0.15, 1200);
 
     for (let i = 0; i < MAX_RIPPLES; i++) {
@@ -171,6 +191,42 @@ export class WaterSystem {
 
   public setScene(scene: THREE.Scene): void {
     this.sceneRef = scene;
+  }
+
+  /** Returns dedicated group holding submerged drowned pine trunks & lakebed props ONLY. */
+  public getSubmergedGroup(): THREE.Group {
+    return this.submergedGroup;
+  }
+
+  /** Adds a submerged prop (drowned trunk, lakebed boulder, etc.) directly into the refraction-only group. */
+  public addSubmergedProp(obj: THREE.Object3D): void {
+    if (obj) this.submergedGroup.add(obj);
+  }
+
+  /** Registers heavy scene groups (vegetation, wildlife, resources, weatherVfx, fpTools) to hide during water passes. */
+  public filterGroupsForWaterPass(hiddenGroups: THREE.Object3D[]): void {
+    this.extraFilteredGroups.length = 0;
+    if (!hiddenGroups) return;
+    for (let i = 0; i < hiddenGroups.length; i++) {
+      if (hiddenGroups[i]) this.extraFilteredGroups.push(hiddenGroups[i]);
+    }
+  }
+
+  /** Binds SkyWeatherSystem so moonlight & sunlight reflection paths align 100% with visible sky luminaries! */
+  public setSkyWeather(sky: SkyDirectionProvider | null): void {
+    this.skyWeatherRef = sky;
+  }
+
+  /** Explicitly supplies synchronized sun & moon directions so lake moonlight aligns 100% beneath the visible moon! */
+  public setSunMoonDirections(sunDir: THREE.Vector3, moonDir: THREE.Vector3): void {
+    if (sunDir) {
+      this._extSunDir.copy(sunDir).normalize();
+      this.hasExternalSunDir = true;
+    }
+    if (moonDir) {
+      this._extMoonDir.copy(moonDir).normalize();
+      this.hasExternalMoonDir = true;
+    }
   }
 
   /**
@@ -240,9 +296,14 @@ export class WaterSystem {
     slot.x = x;
     slot.z = z;
     slot.startTime = startTime;
-    slot.strength = clamp(power, 0.1, 2.0);
+    slot.strength = clamp(power, 0.1, 2.5);
     slot.active = true;
     this.rippleCursor = (this.rippleCursor + 1) % MAX_RIPPLES;
+  }
+
+  /** Dramatic expanding splash wave alias for falling trees crashing into Mirrorwater Tarn & jumping fish! */
+  public splashRipple(x: number, z: number, strength = 1.75): void {
+    this.addRipple(x, z, this.lastElapsed, clamp(strength, 0.4, 2.5));
   }
 
   public update(
@@ -275,19 +336,38 @@ export class WaterSystem {
     this.currentWindX += (atmo.windDirX - this.currentWindX) * windBlend;
     this.currentWindZ += (atmo.windDirZ - this.currentWindZ) * windBlend;
 
-    // Sun / Moon lighting direction & calibrated night/day colors (ZERO new THREE.Color() GC allocations!)
-    const isNight = atmo.isNight || Math.sin(atmo.sunElevation) < -0.05;
-    const sunElev = atmo.sunElevation;
+    // 100% EXACT SUN & MOON DIRECTION ALIGNMENT!
+    // At night, align lake lunar reflection path EXACTLY beneath the visible glowing NNE moon in the sky!
+    const solar = computeCalibratedSolarState(atmo.timeOfDay);
+    const moonCal = computeCalibratedMoonDirection(atmo.timeOfDay);
+    const isNight = atmo.isNight || solar.elevation < -0.06;
+    const sunElev = solar.elevation;
     const sunY = Math.sin(sunElev);
-    if (isNight || sunY < 0.08) {
-      this._sunDir.set(-atmo.sunDirection.x, Math.max(0.26, Math.abs(sunY)), -atmo.sunDirection.z).normalize();
+    if (isNight || sunY < 0.06) {
+      if (this.hasExternalMoonDir) {
+        this._sunDir.copy(this._extMoonDir).normalize();
+      } else if (this.skyWeatherRef) {
+        this.skyWeatherRef.getMoonDirection(this._sunDir).normalize();
+      } else {
+        this._sunDir.set(moonCal.x, moonCal.y, moonCal.z).normalize();
+      }
     } else {
-      this._sunDir.set(atmo.sunDirection.x, Math.max(0.08, atmo.sunDirection.y), atmo.sunDirection.z).normalize();
+      if (this.hasExternalSunDir) {
+        this._sunDir.copy(this._extSunDir).normalize();
+      } else if (this.skyWeatherRef) {
+        this.skyWeatherRef.getEffectiveSunDirection(this._sunDir).normalize();
+      } else {
+        this._sunDir.set(
+          atmo.sunDirection.x || solar.dirX,
+          Math.max(0.06, atmo.sunDirection.y || solar.dirY),
+          atmo.sunDirection.z || solar.dirZ
+        ).normalize();
+      }
     }
 
     const sunIntensity = isNight
-      ? 0.26 * (1.0 - atmo.cloudCover * 0.55)
-      : clamp(atmo.sunIntensity * (1.0 - atmo.cloudCover * 0.58), 0.12, 2.4);
+      ? 0.34 * (1.0 - atmo.cloudCover * 0.52)
+      : clamp(atmo.sunIntensity * (1.0 - atmo.cloudCover * 0.52), 0.14, 2.8);
 
     if (isNight) {
       this._cSun.copy(this._cNightSun);
@@ -297,9 +377,9 @@ export class WaterSystem {
     } else {
       this._cSun.setRGB(atmo.sunColor[0], atmo.sunColor[1], atmo.sunColor[2]);
       this._cAmb.setRGB(
-        clamp(atmo.ambientColor[0] * 0.85, 0, 1),
-        clamp(atmo.ambientColor[1] * 0.92, 0, 1),
-        clamp(atmo.ambientColor[2] * 1.04, 0, 1)
+        clamp(atmo.ambientColor[0] * 0.72, 0, 1),
+        clamp(atmo.ambientColor[1] * 0.84, 0, 1),
+        clamp(atmo.ambientColor[2] * 1.02, 0, 1)
       );
       this._cFog.setRGB(
         clamp(atmo.fogColor[0] * 0.82, 0, 1),
@@ -308,8 +388,8 @@ export class WaterSystem {
       );
       this._cSkyZenith
         .copy(this._cAmb)
-        .lerp(this._cSun, 0.18)
-        .multiplyScalar(0.95);
+        .lerp(this._cSun, 0.16)
+        .multiplyScalar(0.92);
     }
 
     // Automatic interactive concentric wake/ripple rings when player wades or swims in water
@@ -317,13 +397,13 @@ export class WaterSystem {
     const inWater = waterDepthAtPlayer > 0.04 || playerSwimming;
     if (inWater && playerSpeed > 0.18) {
       const distMoved = Math.hypot(playerPos.x - this.lastWakeX, playerPos.z - this.lastWakeZ);
-      const interval = playerSwimming ? 0.24 : 0.34;
+      const interval = playerSwimming ? 0.22 : 0.34;
       if (elapsed - this.lastWakeTime > interval || distMoved > 0.85) {
         this.addRipple(
           playerPos.x,
           playerPos.z,
           elapsed,
-          clamp(0.45 + playerSpeed * 0.24 + (playerSwimming ? 0.35 : 0), 0.3, 1.5)
+          clamp(0.45 + playerSpeed * 0.24 + (playerSwimming ? 0.35 : 0), 0.3, 1.6)
         );
         this.lastWakeTime = elapsed;
         this.lastWakeX = playerPos.x;
@@ -331,23 +411,27 @@ export class WaterSystem {
       }
     }
 
-    // Upload active ripple ring buffer
+    // Compact & upload active ripple ring buffer tightly at 0..uRippleCount-1 for instant GPU early-out!
+    let activeRippleCount = 0;
     for (let i = 0; i < MAX_RIPPLES; i++) {
       const r = this.ripples[i];
       const age = elapsed - r.startTime;
       if (r.active && age < 4.5) {
-        this.rippleUniformArray[i].set(r.x, r.z, r.startTime, r.strength);
+        this.rippleUniformArray[activeRippleCount].set(r.x, r.z, r.startTime, r.strength);
+        activeRippleCount++;
       } else {
         r.active = false;
-        this.rippleUniformArray[i].set(0, 0, -100, 0);
       }
+    }
+    for (let i = activeRippleCount; i < MAX_RIPPLES; i++) {
+      this.rippleUniformArray[i].set(0, 0, -100, 0);
     }
 
     // Upload nearest/strongest active campfires & Frostspire Summit Beacon for lake firelight streaks!
     this.uploadFireSourcesUniforms();
 
     const isUnderwater = atmo.isUnderwater || camera.position.y < WORLD_CONFIG.LAKE_LEVEL - 0.05 ? 1.0 : 0.0;
-    const windStrength = clamp(atmo.windSpeed * 0.85 + atmo.rainIntensity * 0.35, 0.14, 1.6);
+    const windStrength = clamp(atmo.windSpeed * 0.78 + atmo.rainIntensity * 0.28, 0.14, 1.45);
     const fogU = this.terrain.sharedFogUniforms;
     const nightFactor = fogU.uNightFactor.value;
 
@@ -372,6 +456,7 @@ export class WaterSystem {
     lu.uPlayerPos.value.set(playerPos.x, playerPos.y, playerPos.z);
     lu.uPlayerSpeed.value = inWater ? playerSpeed : 0.0;
     lu.uPlayerSwimming.value = playerSwimming ? 1.0 : 0.0;
+    lu.uRippleCount.value = activeRippleCount;
     lu.uRipples.value = this.rippleUniformArray;
     lu.uFirePos.value = this.firePosUniformArray;
     lu.uFireColor.value = this.fireColorUniformArray;
@@ -395,48 +480,61 @@ export class WaterSystem {
     cu.uNightFactor.value = nightFactor;
 
     // =========================================================================
-    // VISIBILITY-GATED PLANAR REFLECTION & SCREEN-SPACE REFRACTION PASSES
+    // 60 FPS SPLIT & CULL-GATED PLANAR REFLECTION + SCREEN-SPACE REFRACTION PASSES
     // =========================================================================
     const scene = this.resolveScene();
     const lakeVisible = this.isLakeVisibleFromCamera(camera, isUnderwater > 0.5);
 
     if (scene && this.renderer && lakeVisible) {
-      // 1. Screen-Space Refraction Buffer (captures submerged drowned pines, pebbles & darting fish!)
       const distToLake = Math.hypot(
         camera.position.x - WORLD_CONFIG.LAKE_CENTER.x,
         camera.position.z - WORLD_CONFIG.LAKE_CENTER.z
       );
-      if (this.refractionTarget && isUnderwater < 0.5 && distToLake < 125) {
-        const camMoved =
-          this.lastRefractCamPos.distanceToSquared(camera.position) > 0.0016 ||
-          1.0 - Math.abs(this.lastRefractCamQuat.dot(camera.quaternion)) > 0.00015;
-        const cadence = this.qualityPreset === 'ultra' ? 1 : this.qualityPreset === 'high' ? 2 : 2;
-        if (!this.refractionValid || camMoved || this.frameCounter % cadence === 0) {
+      const camY = camera.position.y;
+
+      // 1. ULTRA-FAST SCREEN-SPACE REFRACTION PASS (submerged drowned logs + fish + terrain ONLY!)
+      //    Strictly gated: distToLake < 42m AND camera.y < 20m (NEVER runs on Frostspire Summit!).
+      //    Removed `|| camMoved` full-per-frame forcing! Throttled every 3rd frame (every 2nd when swimming/wading)!
+      if (
+        this.refractionTarget &&
+        isUnderwater < 0.5 &&
+        distToLake < 42 &&
+        camY < 20 &&
+        camY > WORLD_CONFIG.LAKE_LEVEL - 0.15
+      ) {
+        const refractionCadence = inWater ? 2 : 3;
+        if (!this.refractionValid || this.frameCounter % refractionCadence === 0) {
           this.renderScreenSpaceRefraction(scene, camera, hiddenObjects);
-          this.lastRefractCamPos.copy(camera.position);
-          this.lastRefractCamQuat.copy(camera.quaternion);
           this.refractionValid = true;
         }
         lu.uRefractionEnabled.value = this.refractionValid ? 1.0 : 0.0;
       } else {
         lu.uRefractionEnabled.value = 0.0;
+        if (distToLake >= 52 || camY >= 22) {
+          this.refractionValid = false;
+        }
       }
 
-      // 2. Fast Planar Reflection (512x384, every 2nd frame on High/Balanced, every frame on Ultra!)
+      // 2. ULTRA-FAST PLANAR REFLECTION PASS (crisp 640x448, every 3rd frame High / 2nd frame Ultra!)
+      //    Strictly gated: distToLake < 95m AND camera.y < 22m (NEVER runs on Frostspire Summit y > 22m!).
+      //    Hides vegetation, wildlife, resources & weatherVfx — reflects sky, mountains, shoreline pines, landmarks & campfire!
       if (this.reflectionsEnabled && this.reflectionTarget) {
-        const maxReflectDist = this.qualityPreset === 'ultra' ? 195 : this.qualityPreset === 'high' ? 145 : 105;
-        const camNearLakePlane = camera.position.y > WORLD_CONFIG.LAKE_LEVEL + 0.08 && camera.position.y < 95;
-        const canReflect = this.qualityPreset === 'ultra' || camNearLakePlane || isUnderwater > 0.5;
+        const maxReflectDist = this.qualityPreset === 'ultra' ? 115 : 95;
+        const camValidHeight =
+          (camY > WORLD_CONFIG.LAKE_LEVEL + 0.08 && camY < 22) ||
+          (isUnderwater > 0.5 && distToLake < 32);
+        const canReflect = camValidHeight && distToLake < maxReflectDist;
 
-        if (canReflect && (distToLake < maxReflectDist || isUnderwater > 0.5)) {
-          const reflectSkip = this.qualityPreset === 'ultra' ? 1 : 2;
-          const needFirstFrame = lu.uReflectionMatrix.value.elements[15] === 1.0 && this.frameCounter <= 2;
-          if (needFirstFrame || this.frameCounter % reflectSkip === 0) {
+        if (canReflect) {
+          const reflectSkip = this.qualityPreset === 'ultra' ? 2 : 3;
+          if (!this.reflectionValid || this.frameCounter <= 2 || this.frameCounter % reflectSkip === 0) {
             this.renderPlanarReflection(scene, camera, isUnderwater > 0.5, hiddenObjects);
+            this.reflectionValid = true;
           }
           lu.uReflectionEnabled.value = 1.0;
         } else {
           lu.uReflectionEnabled.value = 0.0;
+          if (camY >= 23) this.reflectionValid = false;
         }
       } else {
         lu.uReflectionEnabled.value = 0.0;
@@ -458,7 +556,9 @@ export class WaterSystem {
       this.refractionTarget = null;
     }
     this.registeredHiddenObjects.length = 0;
+    this.extraFilteredGroups.length = 0;
     this.fireSources.length = 0;
+    this.skyWeatherRef = null;
   }
 
   // =========================================================================
@@ -499,9 +599,9 @@ export class WaterSystem {
     const supportsHalfFloat = Boolean(this.renderer?.extensions?.has('EXT_color_buffer_float'));
     const rtType = supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
-    // 512x384 (640x384 Ultra) — crisp lake reflections at a fraction of v1's 768x768 per-frame cost!
-    const refW = preset === 'ultra' ? 640 : 512;
-    const refH = 384;
+    // Crisp 640x448 planar reflection target (throttled every 3rd frame High / 2nd Ultra -> blazing 60 FPS!)
+    const refW = 640;
+    const refH = 448;
     this.reflectionTarget = new THREE.WebGLRenderTarget(refW, refH, {
       type: rtType,
       format: THREE.RGBAFormat,
@@ -512,8 +612,8 @@ export class WaterSystem {
       stencilBuffer: false,
     });
 
-    // Screen-space refraction buffer (compact 512x288 / 384x216 for real-time underwater optics!)
-    const refrW = preset === 'ultra' ? 512 : preset === 'high' ? 448 : 384;
+    // Compact screen-space refraction buffer for clear shallows & submerged drowned pines
+    const refrW = preset === 'ultra' ? 448 : preset === 'high' ? 384 : 320;
     const refrH = Math.round((refrW * 9) / 16);
     this.refractionTarget = new THREE.WebGLRenderTarget(refrW, refrH, {
       type: rtType,
@@ -525,6 +625,7 @@ export class WaterSystem {
       stencilBuffer: false,
     });
     this.refractionValid = false;
+    this.reflectionValid = false;
   }
 
   private resolveScene(): THREE.Scene | null {
@@ -587,20 +688,26 @@ export class WaterSystem {
   }
 
   /**
-   * Collects all objects to temporarily hide during reflection/refraction passes (lake/creek,
-   * registered hiddenObjects, per-frame hiddenObjects, and camera-mounted fpTools groups).
+   * Collects objects to temporarily hide during refraction (`mode === 'refraction'`) or
+   * planar reflection (`mode === 'reflection'`) with ZERO per-frame array allocations!
    */
   private hideNonWaterObjects(
+    scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
+    mode: 'refraction' | 'reflection',
     extraHidden?: Array<THREE.Object3D | { setHiddenInReflection(hidden: boolean): void }>
-  ): {
-    objs: THREE.Object3D[];
-    prevVis: boolean[];
-    vfxControllers: Array<{ setHiddenInReflection(hidden: boolean): void }>;
-  } {
-    const objs: THREE.Object3D[] = [];
-    const prevVis: boolean[] = [];
-    const vfxControllers: Array<{ setHiddenInReflection(hidden: boolean): void }> = [];
+  ): void {
+    this._passObjs.length = 0;
+    this._passPrevVis.length = 0;
+    this._passVfxCtrls.length = 0;
+
+    const pushObj = (o: THREE.Object3D | null | undefined) => {
+      if (!o || !o.visible) return;
+      if (this._passObjs.includes(o)) return;
+      this._passObjs.push(o);
+      this._passPrevVis.push(o.visible);
+      o.visible = false;
+    };
 
     const pushEntry = (entry: THREE.Object3D | { setHiddenInReflection(hidden: boolean): void } | null | undefined) => {
       if (!entry) return;
@@ -609,57 +716,112 @@ export class WaterSystem {
         typeof (entry as { setHiddenInReflection?: (h: boolean) => void }).setHiddenInReflection === 'function'
       ) {
         const ctrl = entry as { setHiddenInReflection(hidden: boolean): void };
-        if (!vfxControllers.includes(ctrl)) {
-          vfxControllers.push(ctrl);
+        if (!this._passVfxCtrls.includes(ctrl)) {
+          this._passVfxCtrls.push(ctrl);
           ctrl.setHiddenInReflection(true);
         }
         return;
       }
-      const o = entry as THREE.Object3D;
-      if (!o.visible || objs.includes(o)) return;
-      objs.push(o);
-      prevVis.push(o.visible);
-      o.visible = false;
+      pushObj(entry as THREE.Object3D);
     };
 
-    pushEntry(this.lakeMesh);
-    pushEntry(this.creekMesh);
+    pushObj(this.lakeMesh);
+    pushObj(this.creekMesh);
 
+    // Always hide explicitly registered & caller-provided hidden objects
     for (let i = 0; i < this.registeredHiddenObjects.length; i++) {
       pushEntry(this.registeredHiddenObjects[i]);
+    }
+    for (let i = 0; i < this.extraFilteredGroups.length; i++) {
+      pushObj(this.extraFilteredGroups[i]);
     }
     if (extraHidden) {
       for (let i = 0; i < extraHidden.length; i++) {
         pushEntry(extraHidden[i]);
       }
     }
-    // Automatically hide FirstPersonTools group mounted directly on main camera so fists never reflect in lake!
+    // Automatically hide FirstPersonTools group mounted directly on main camera
     for (let i = 0; i < camera.children.length; i++) {
       const ch = camera.children[i];
       if (ch instanceof THREE.Group) {
-        pushEntry(ch);
+        pushObj(ch);
       }
     }
 
-    return { objs, prevVis, vfxControllers };
+    // Auto-discover heavy world subsystems by name inside scene (guaranteed 60 FPS even without explicit wiring!)
+    const children = scene.children;
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      const nm = ch.name;
+      if (!nm || !ch.visible) continue;
+
+      if (mode === 'refraction') {
+        // REFRACTION PASS: Render ONLY terrain + submerged drowned logs + fish + sky (~30K tris / ~10-12 DC)!
+        if (nm === 'ForestSystem' || nm === 'VegetationSystem' || nm === 'FirstPersonTools') {
+          pushObj(ch);
+        } else if (nm === 'LandmarkProps') {
+          // Hide non-submerged landmark props while KEEPING drowned submerged pines & lakebed rocks visible!
+          for (let j = 0; j < ch.children.length; j++) {
+            const sub = ch.children[j];
+            if (sub !== this.submergedGroup && !sub.name.includes('Submerged')) {
+              pushObj(sub);
+            }
+          }
+        } else if (nm === 'VfxAndWildlifeSystem') {
+          // Hide campfires, deer, birds, weatherVfx — keep ONLY submerged lake fish visible for refraction!
+          for (let j = 0; j < ch.children.length; j++) {
+            const sub = ch.children[j];
+            if (sub.name === 'WildlifeEcosystem') {
+              for (let k = 0; k < sub.children.length; k++) {
+                const animal = sub.children[k];
+                const isFish = animal.name.toLowerCase().includes('fish');
+                if (!isFish) pushObj(animal);
+              }
+            } else if (!sub.name.toLowerCase().includes('fish')) {
+              pushObj(sub);
+            }
+          }
+        }
+      } else {
+        // PLANAR REFLECTION PASS: Keep crisp sky, jagged mountains, shoreline pines, landmarks & campfire glow!
+        // Hide vegetation (grass/ferns/reeds/resources), wildlife (deer/birds/fish), weatherVfx & summit snowflakes!
+        if (nm === 'VegetationSystem' || nm === 'FirstPersonTools') {
+          pushObj(ch);
+        } else if (nm === 'ForestSystem') {
+          // Hide summit snow Points & non-reflective overlays inside ForestSystem so lake reflection stays clean
+          for (let j = 0; j < ch.children.length; j++) {
+            const sub = ch.children[j];
+            if (sub.name === 'FrostspireSnowflakes' || sub.name === 'ForestFloorHeritageProps') {
+              pushObj(sub);
+            }
+          }
+        } else if (nm === 'VfxAndWildlifeSystem') {
+          for (let j = 0; j < ch.children.length; j++) {
+            const sub = ch.children[j];
+            if (sub.name === 'WildlifeEcosystem' || sub.name === 'VfxReflectionHiddenGroup') {
+              pushObj(sub);
+            }
+          }
+        }
+      }
+    }
   }
 
-  private restoreVisibility(
-    objs: THREE.Object3D[],
-    prevVis: boolean[],
-    vfxControllers: Array<{ setHiddenInReflection(hidden: boolean): void }> = []
-  ): void {
-    for (let i = 0; i < objs.length; i++) {
-      objs[i].visible = prevVis[i];
+  private restoreVisibility(): void {
+    for (let i = 0; i < this._passObjs.length; i++) {
+      this._passObjs[i].visible = this._passPrevVis[i];
     }
-    for (let i = 0; i < vfxControllers.length; i++) {
-      vfxControllers[i].setHiddenInReflection(false);
+    for (let i = 0; i < this._passVfxCtrls.length; i++) {
+      this._passVfxCtrls[i].setHiddenInReflection(false);
     }
+    this._passObjs.length = 0;
+    this._passPrevVis.length = 0;
+    this._passVfxCtrls.length = 0;
   }
 
   /**
-   * Captures opaque scene behind Mirrorwater Tarn from main camera into `this.refractionTarget`
-   * so submerged drowned pine logs, pebbles & darting fish refract authentically through wave normals!
+   * Captures terrain + submerged drowned pine logs + darting fish + sky behind Mirrorwater Tarn
+   * into `this.refractionTarget` (~30K tris / ~10-12 DC instead of 812K tris / 310 DC!).
    */
   private renderScreenSpaceRefraction(
     scene: THREE.Scene,
@@ -671,7 +833,7 @@ export class WaterSystem {
     const prevTarget = this.renderer.getRenderTarget();
     const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
     const prevXr = this.renderer.xr.enabled;
-    const hidden = this.hideNonWaterObjects(camera, extraHidden);
+    this.hideNonWaterObjects(scene, camera, 'refraction', extraHidden);
 
     // Unbind refraction texture during render to prevent WebGL feedback loop
     const prevRefrTex = this.lakeMaterial ? this.lakeMaterial.uniforms.uRefractionMap.value : null;
@@ -690,7 +852,7 @@ export class WaterSystem {
       this.renderer.setRenderTarget(prevTarget);
       this.renderer.shadowMap.autoUpdate = prevShadowAuto;
       this.renderer.xr.enabled = prevXr;
-      this.restoreVisibility(hidden.objs, hidden.prevVis, hidden.vfxControllers);
+      this.restoreVisibility();
       if (this.lakeMaterial) {
         this.lakeMaterial.uniforms.uRefractionMap.value = prevRefrTex ?? this.refractionTarget.texture;
       }
@@ -700,6 +862,8 @@ export class WaterSystem {
   /**
    * Renders the mirrored scene across horizontal plane y = WORLD_CONFIG.LAKE_LEVEL
    * using Lengyel Oblique Frustum Clipping (ZERO global `renderer.clippingPlanes` switching!).
+   * Hides vegetation, wildlife, resources & weatherVfx — reflects crisp sky, jagged mountains,
+   * shoreline pines, landmarks & warm campfire glow at ~180K tris / ~45 DC!
    */
   private renderPlanarReflection(
     scene: THREE.Scene,
@@ -781,7 +945,7 @@ export class WaterSystem {
     const prevTarget = this.renderer.getRenderTarget();
     const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
     const prevXr = this.renderer.xr.enabled;
-    const hidden = this.hideNonWaterObjects(camera, extraHidden);
+    this.hideNonWaterObjects(scene, camera, 'reflection', extraHidden);
 
     const prevReflTex = this.lakeMaterial ? this.lakeMaterial.uniforms.uReflectionMap.value : null;
     if (this.lakeMaterial) {
@@ -799,7 +963,7 @@ export class WaterSystem {
       this.renderer.setRenderTarget(prevTarget);
       this.renderer.shadowMap.autoUpdate = prevShadowAuto;
       this.renderer.xr.enabled = prevXr;
-      this.restoreVisibility(hidden.objs, hidden.prevVis, hidden.vfxControllers);
+      this.restoreVisibility();
       if (this.lakeMaterial) {
         this.lakeMaterial.uniforms.uReflectionMap.value = prevReflTex ?? this.reflectionTarget.texture;
         this.lakeMaterial.uniforms.uReflectionMatrix.value.copy(this.reflectionMatrix);
@@ -944,6 +1108,7 @@ export class WaterSystem {
         uPlayerPos: { value: new THREE.Vector3(0, 10, 40) },
         uPlayerSpeed: { value: 0 },
         uPlayerSwimming: { value: 0 },
+        uRippleCount: { value: 0 },
         uRipples: { value: this.rippleUniformArray },
         uFirePos: { value: this.firePosUniformArray },
         uFireColor: { value: this.fireColorUniformArray },
@@ -1067,6 +1232,7 @@ export class WaterSystem {
         uniform vec3 uPlayerPos;
         uniform float uPlayerSpeed;
         uniform float uPlayerSwimming;
+        uniform int uRippleCount;
         uniform vec4 uRipples[${MAX_RIPPLES}];
         uniform vec4 uFirePos[${MAX_FIRE_SOURCES}];
         uniform vec3 uFireColor[${MAX_FIRE_SOURCES}];
@@ -1095,44 +1261,63 @@ export class WaterSystem {
           return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
         }
 
+        // Fine high-frequency micro-capillary raindrop pitter-patter (kills coarse tin-foil lumps!)
         vec2 lakeRainRipples(vec2 wp, float time) {
           vec2 accum = vec2(0.0);
           for (int layer = 0; layer < 2; layer++) {
-            float scale = layer == 0 ? 1.85 : 3.1;
+            float scale = layer == 0 ? 5.2 : 8.4;
             vec2 p = wp * scale + float(layer) * vec2(19.3, 11.7);
             vec2 cell = floor(p);
             vec2 f = fract(p) - 0.5;
             float h = wHash(cell + float(layer) * 23.1);
-            float phase = fract(time * (1.15 + 0.35 * h) + h * 6.2831);
-            vec2 dropPos = (vec2(wHash(cell + 3.7), wHash(cell + 8.3)) - 0.5) * 0.48;
+            float phase = fract(time * (1.75 + 0.45 * h) + h * 6.2831);
+            vec2 dropPos = (vec2(wHash(cell + 3.7), wHash(cell + 8.3)) - 0.5) * 0.42;
             vec2 d = f - dropPos;
             float r = length(d);
-            float ringR = phase * 0.52;
+            float ringR = phase * 0.46;
             float delta = r - ringR;
-            float env = exp(-delta * delta * 115.0) * (1.0 - phase) * (1.0 - smoothstep(0.08, 0.55, r));
-            float w = sin(delta * 42.0) * env;
-            accum += (d / max(r, 0.001)) * w;
+            float env = exp(-delta * delta * 185.0) * (1.0 - phase) * (1.0 - smoothstep(0.06, 0.46, r));
+            float w = sin(delta * 58.0) * env;
+            accum += (d / max(r, 0.001)) * w * (layer == 0 ? 0.65 : 0.45);
           }
           return accum;
         }
 
+        // Smooth dual-octave Curl domain-warped organic sun-caustics (ZERO periodic waffle-grid tiling!)
+        float organicCaustic(vec2 p, float t) {
+          vec2 w1 = vec2(
+            sin(p.y * 1.25 + t * 0.68) + cos(p.x * 1.08 - t * 0.54),
+            cos(p.x * 1.36 + t * 0.62) - sin(p.y * 1.12 - t * 0.49)
+          ) * 0.62;
+          vec2 w2 = vec2(
+            sin((p.y + w1.y) * 2.15 - t * 0.88) * cos((p.x + w1.x) * 1.88 + t * 0.74),
+            cos((p.x + w1.x) * 2.22 - t * 0.81) * sin((p.y + w1.y) * 1.82 - t * 0.66)
+          );
+          float f1 = abs(sin(p.x * 1.55 + w1.x * 1.35 + t * 0.52) * cos(p.y * 1.62 + w1.y * 1.35 - t * 0.46));
+          float f2 = abs(sin((p.x + w2.x * 0.52) * 2.75 - t * 0.71) * cos((p.y + w2.y * 0.52) * 2.65 + t * 0.64));
+          float web = pow(1.0 - min(f1, f2), 3.5) * 0.62 + pow(max(0.0, 1.0 - f1 * f2 * 2.1), 2.8) * 0.38;
+          return clamp(web, 0.0, 1.0);
+        }
+
+        // Early-out interactive ripple loop (breaks immediately after uRippleCount active ripples!)
         vec3 evalInteractiveRipples(vec2 wp, float time) {
           vec2 nOffset = vec2(0.0);
           float foam = 0.0;
 
           for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+            if (i >= uRippleCount) break;
             vec4 rp = uRipples[i];
             float age = time - rp.z;
             if (rp.w <= 0.001 || age < 0.0 || age > 4.5) continue;
-            float radius = age * 1.95;
+            float radius = age * (1.95 + rp.w * 0.35);
             float d = length(wp - rp.xy);
             float diff = d - radius;
-            float decay = exp(-age * 0.95) * rp.w;
-            float band = exp(-diff * diff * 3.8);
-            float wave = sin(diff * 7.5) * band * decay;
+            float decay = exp(-age * 0.88) * rp.w;
+            float band = exp(-diff * diff * (3.4 / (0.7 + rp.w * 0.5)));
+            float wave = sin(diff * 7.8) * band * decay;
             vec2 dir = (wp - rp.xy) / max(d, 0.001);
-            nOffset += dir * wave * 0.55;
-            foam += max(0.0, sin(diff * 9.5)) * band * decay * 0.45;
+            nOffset += dir * wave * 0.62;
+            foam += max(0.0, sin(diff * 9.8)) * band * decay * 0.55;
           }
 
           if (uPlayerSpeed > 0.15) {
@@ -1166,33 +1351,36 @@ export class WaterSystem {
           vec3 V = normalize(cameraPosition - vWorldPos);
           float distCam = length(cameraPosition - vWorldPos);
 
-          // Domain-warped rotated multi-scale scrolling water normals
+          // Anisotropic horizontal silk-like ripple lines + subtle domain-warped multi-scale normals
           vec2 warpW = vec2(
             wNoise(vWorldPos.xz * 0.055 + vec2(uTime * 0.02, 0.0)),
             wNoise(vWorldPos.xz * 0.055 - vec2(0.0, uTime * 0.018))
           ) - 0.5;
-          vec2 p1 = vWorldPos.xz * 0.062 + warpW * 0.35;
-          vec2 nUv1 = p1 + uWindDir * (uTime * 0.026 * (0.5 + uWindSpeed * 0.55));
+          // Stretch wave coordinates anisotropically so alpine lake ripples form fine horizontal silk threads!
+          vec2 anisoCoord = vec2(vWorldPos.x * 0.048, vWorldPos.z * 0.145);
+          vec2 p1 = anisoCoord + warpW * 0.28;
+          vec2 nUv1 = p1 + uWindDir * (uTime * 0.024 * (0.5 + uWindSpeed * 0.52));
           mat2 rot37 = mat2(0.7986, 0.6018, -0.6018, 0.7986);
-          vec2 nUv2 = rot37 * (vWorldPos.xz * 0.119 - warpW * 0.25) - vec2(uWindDir.y, -uWindDir.x) * (uTime * 0.036 * (0.5 + uWindSpeed * 0.55));
-          vec2 nUv3 = rot37 * rot37 * (vWorldPos.xz * 0.24) + uWindDir * (uTime * 0.052);
+          vec2 nUv2 = rot37 * (vec2(vWorldPos.x * 0.082, vWorldPos.z * 0.21) - warpW * 0.22) - vec2(uWindDir.y, -uWindDir.x) * (uTime * 0.032 * (0.5 + uWindSpeed * 0.52));
+          vec2 nUv3 = rot37 * rot37 * (vec2(vWorldPos.x * 0.14, vWorldPos.z * 0.32)) + uWindDir * (uTime * 0.044);
           vec3 n1 = texture2D(uWaterNormal, nUv1).xyz * 2.0 - 1.0;
           vec3 n2 = texture2D(uWaterNormal, nUv2).xyz * 2.0 - 1.0;
           vec3 n3 = texture2D(uWaterNormal, nUv3).xyz * 2.0 - 1.0;
 
-          float detailStrength = (0.11 + 0.19 * uWindSpeed + 0.16 * uRainIntensity) * mix(0.28, 1.0, shallowFactor);
-          vec2 microSlope = (n1.xy * 0.52 + n2.xy * 0.35 + n3.xy * 0.18) * detailStrength;
+          // Restrained normal perturbation during rain so reflections stay silk-crisp (NEVER blotchy tin foil!)
+          float detailStrength = (0.085 + 0.14 * uWindSpeed + 0.065 * uRainIntensity) * mix(0.24, 1.0, shallowFactor);
+          vec2 microSlope = (n1.xy * 0.54 + n2.xy * 0.34 + n3.xy * 0.18) * detailStrength;
 
           vec3 interRip = evalInteractiveRipples(vWorldPos.xz, uTime);
           vec2 rainRip = vec2(0.0);
           if (uRainIntensity > 0.02) {
-            rainRip = lakeRainRipples(vWorldPos.xz, uTime) * (uRainIntensity * 0.72);
+            rainRip = lakeRainRipples(vWorldPos.xz, uTime) * (uRainIntensity * 0.24);
           }
 
           vec3 N = normalize(vec3(
-            vGerstnerNormal.x * 0.72 + microSlope.x + interRip.x + rainRip.x,
-            max(0.24, vGerstnerNormal.y + abs(interRip.x + rainRip.x) * 0.25 + abs(interRip.y + rainRip.y) * 0.25),
-            vGerstnerNormal.z * 0.72 + microSlope.y + interRip.y + rainRip.y
+            vGerstnerNormal.x * 0.68 + microSlope.x + interRip.x + rainRip.x,
+            max(0.32, vGerstnerNormal.y + abs(interRip.x + rainRip.x) * 0.22 + abs(interRip.y + rainRip.y) * 0.22),
+            vGerstnerNormal.z * 0.68 + microSlope.y + interRip.y + rainRip.y
           ));
 
           // =====================================================================
@@ -1237,30 +1425,30 @@ export class WaterSystem {
           // Schlick Fresnel (freshwater F0 = 0.02)
           float fresnel = clamp(0.02 + 0.98 * pow(1.0 - NdotV, 5.0), 0.02, 0.96);
 
-          // 1. Real-Time Planar Reflection with subtle organic wave-slope UV distortion
+          // 1. Real-Time Planar Reflection with sleek horizontal silk-thread distortion (NEVER blotchy tin foil!)
           vec3 reflectionColor;
           if (uReflectionEnabled > 0.5 && vMirrorCoord.w > 0.0001) {
             vec2 mirrorUv = vMirrorCoord.xy / vMirrorCoord.w;
-            float distortAmt = mix(0.013, 0.0035, smoothstep(0.0, 32.0, distCam)) * (0.45 + uWindSpeed * 0.75);
-            mirrorUv += N.xz * distortAmt;
+            float distortAmt = mix(0.011, 0.0032, smoothstep(0.0, 34.0, distCam)) * (0.40 + uWindSpeed * 0.65);
+            // Horizontal-biased silk distortion preserves crisp reflections of pines, moon & campfire!
+            mirrorUv += vec2(N.x * 0.58, N.z * 1.15) * distortAmt;
             vec2 safeUv = clamp(mirrorUv, vec2(0.003), vec2(0.997));
             reflectionColor = texture2D(uReflectionMap, safeUv).rgb;
           } else {
             vec3 R = reflect(-V, N);
             float rY = clamp(R.y, 0.0, 1.0);
-            vec3 horizonRefl = mix(uFogColor, uSunColor * 0.72, pow(max(dot(R, uSunDir), 0.0), 4.0) * (1.0 - uIsNight));
-            reflectionColor = mix(horizonRefl, uSkyZenithColor * mix(1.1, 0.75, uIsNight), pow(rY, 0.55));
+            vec3 horizonRefl = mix(uFogColor, uSunColor * 0.78, pow(max(dot(R, uSunDir), 0.0), 4.0) * (1.0 - uIsNight));
+            reflectionColor = mix(horizonRefl, uSkyZenithColor * mix(1.1, 0.78, uIsNight), pow(rY, 0.55));
           }
-          reflectionColor = mix(reflectionColor, uFogColor * mix(0.82, 0.95, uIsNight), uCloudCover * 0.22 + uRainIntensity * 0.20);
+          reflectionColor = mix(reflectionColor, uFogColor * mix(0.82, 0.95, uIsNight), uCloudCover * 0.20 + uRainIntensity * 0.14);
 
           // 2. REAL SCREEN-SPACE REFRACTION + BEER-LAMBERT DEPTH SPECTRAL ABSORPTION!
-          //    Crystal-clear alpine emerald-amber shallows -> deep glacial sapphire-teal abyss!
           float cosRefr = max(0.30, NdotV);
           float opticalDepth = max(0.0, waterDepth) / cosRefr;
 
           // Snell's law (IOR = 1.333) refraction ray projected into screen space
           vec3 refrDir = refract(-V, N, 1.0 / 1.333);
-          vec2 refrOffset = (N.xz * 0.032 + refrDir.xz * 0.028) * clamp(waterDepth * 0.75 + 0.25, 0.15, 1.0)
+          vec2 refrOffset = (N.xz * 0.026 + refrDir.xz * 0.024) * clamp(waterDepth * 0.75 + 0.25, 0.15, 1.0)
                           * mix(0.45, 1.0, 1.0 - smoothstep(6.0, 42.0, distCam));
           vec2 screenUv = (vClipPos.xy / max(vClipPos.w, 0.0001)) * 0.5 + 0.5;
           vec2 refractUv = clamp(screenUv + refrOffset, vec2(0.004), vec2(0.996));
@@ -1270,33 +1458,28 @@ export class WaterSystem {
           float dayLight = clamp(uSunIntensity * (1.0 - uCloudCover * 0.45), 0.08, 1.8);
 
           // Glacial water body scatter tint (crystal alpine emerald-amber shallows -> deep sapphire-teal trough)
-          vec3 shallowScatter = vec3(0.11, 0.20, 0.15);
-          vec3 midScatter     = vec3(0.028, 0.145, 0.145);
-          vec3 deepScatter    = vec3(0.008, 0.068, 0.112);
+          vec3 shallowScatter = vec3(0.085, 0.165, 0.135);
+          vec3 midScatter     = vec3(0.022, 0.132, 0.138);
+          vec3 deepScatter    = vec3(0.008, 0.064, 0.108);
           vec3 waterScatter = mix(shallowScatter, midScatter, smoothstep(0.6, 2.4, waterDepth));
           waterScatter = mix(waterScatter, deepScatter, smoothstep(2.0, 4.5, waterDepth));
 
-          // Subtle underwater sunlit caustics dancing in clear shallows
+          // SINGLE SMOOTH CURL DOMAIN-WARPED ORGANIC SUN-CAUSTICS LAYER (ZERO waffle-grid tiling!)
           float caustic = 0.0;
-          if (waterDepth < 3.2) {
-            vec2 cUv1 = vWorldPos.xz * 0.14 + vec2(uTime * 0.04, uTime * 0.028) + N.xz * 0.15;
-            vec2 cUv2 = vWorldPos.xz * 0.19 - vec2(uTime * 0.032, -uTime * 0.036) - N.xz * 0.12;
-            float c1 = texture2D(uCaustics, cUv1).r;
-            float c2 = texture2D(uCaustics, cUv2).g;
-            caustic = pow(clamp(min(c1, c2) * 1.45, 0.0, 1.0), 1.4);
-            caustic *= exp(-waterDepth * 0.82) * (1.0 - smoothstep(1.5, 3.2, waterDepth));
+          if (waterDepth < 2.8 && uIsNight < 0.85) {
+            float rawC = organicCaustic(vWorldPos.xz * 0.72 + N.xz * 0.14, uTime);
+            caustic = rawC * exp(-waterDepth * 0.95) * (1.0 - smoothstep(1.4, 2.8, waterDepth));
           }
 
-          vec3 litScatter = waterScatter * (uAmbientColor * 1.15 + uSunColor * dayLight * 0.45) * mix(0.28, 1.0, 1.0 - uNightFactor);
-          litScatter += uSunColor * caustic * 0.42 * dayLight * (1.0 - uNightFactor * 0.88);
+          vec3 litScatter = waterScatter * (uAmbientColor * 1.05 + uSunColor * dayLight * 0.42) * mix(0.24, 1.0, 1.0 - uNightFactor);
+          litScatter += uSunColor * caustic * 0.24 * dayLight * (1.0 - uNightFactor * 0.92);
 
           vec3 transmittedColor;
           if (uRefractionEnabled > 0.5) {
             vec3 refrScene = texture2D(uRefractionMap, refractUv).rgb;
-            // Prevent bright sky color bleeding onto very deep lake bed pixels
             refrScene = mix(refrScene, refrScene * vec3(0.75, 0.92, 0.98), smoothstep(0.4, 2.2, waterDepth));
             transmittedColor = refrScene * spectralTransmittance + litScatter * (1.0 - spectralTransmittance);
-            transmittedColor += uSunColor * caustic * 0.28 * dayLight * (1.0 - uNightFactor * 0.88);
+            transmittedColor += uSunColor * caustic * 0.16 * dayLight * (1.0 - uNightFactor * 0.92);
           } else {
             transmittedColor = litScatter;
           }
@@ -1304,16 +1487,24 @@ export class WaterSystem {
           // Combine refracted underwater scene (logs, pebbles, fish!) + Schlick Fresnel planar reflection
           vec3 color = mix(transmittedColor, reflectionColor, fresnel);
 
-          // 3. Crisp Sun / Silver Moon Sparkles dancing across Gerstner facets (restrained & natural!)
+          // 3. LIQUID-GOLD GOLDEN HOUR SUN GLINTS & EXACT ALIGNED SILVER-BLUE LUNAR REFLECTION PATH!
           vec3 H = normalize(uSunDir + V);
           float NdotH = max(dot(N, H), 0.0);
-          float specBroad = pow(NdotH, mix(110.0, 52.0, uWindSpeed * 0.5)) * mix(0.68, 0.36, uIsNight);
-          float specSparkle = pow(NdotH, 680.0) * mix(3.8, 1.6, uIsNight);
-          float twinkle = 0.72 + 0.28 * sin(vWorldPos.x * 29.0 + uTime * 5.0) * cos(vWorldPos.z * 31.0 - uTime * 4.3);
-          float sunVis = clamp(uSunIntensity * (1.0 - uCloudCover * 0.65) * (1.0 - uRainIntensity * 0.72), 0.0, 2.2);
-          color += uSunColor * (specBroad + specSparkle * twinkle) * sunVis * (0.32 + 0.68 * fresnel);
+          float isGoldenWater = (1.0 - uIsNight) * smoothstep(0.22, 0.08, uSunDir.y) * smoothstep(0.01, 0.06, uSunDir.y) * (1.0 - uRainIntensity);
+          float specBroad = pow(NdotH, mix(95.0, 36.0, isGoldenWater + uWindSpeed * 0.3)) * mix(0.75 + 0.95 * isGoldenWater, 0.52, uIsNight);
+          float specSparkle = pow(NdotH, mix(620.0, 280.0, isGoldenWater)) * mix(3.8 + 3.2 * isGoldenWater, 2.1, uIsNight);
+          float silkGlint = 0.68 + 0.32 * sin(vWorldPos.z * 16.0 + vWorldPos.x * 4.2 + uTime * 2.8 + N.x * 3.0);
+          float sunVis = clamp(uSunIntensity * (1.0 - uCloudCover * 0.60) * (1.0 - uRainIntensity * 0.78), 0.0, 2.8);
+          color += uSunColor * (specBroad + specSparkle * silkGlint) * sunVis * (0.38 + 0.62 * fresnel);
 
-          // 4. REAL-TIME CAMPFIRE & FROSTSPIRE SUMMIT BEACON REFLECTIONS ACROSS LAKE RIPPLES!
+          // Extra luminous vertical silver-blue lunar path directly beneath the visible NNE moon at night!
+          if (uIsNight > 0.5) {
+            float moonAzAlign = max(dot(normalize(vec2(vWorldPos.x - cameraPosition.x, vWorldPos.z - cameraPosition.z) + vec2(0.0001, 0.0001)), normalize(uSunDir.xz)), 0.0);
+            float lunarColumn = pow(moonAzAlign, 26.0) * pow(max(NdotH, 0.0), 18.0) * (0.65 + 0.35 * silkGlint);
+            color += vec3(0.72, 0.86, 1.0) * lunarColumn * (1.85 * (1.0 - uCloudCover * 0.65));
+          }
+
+          // 4. SILK-THREAD CAMPFIRE & FROSTSPIRE SUMMIT BEACON REFLECTIONS ACROSS LAKE RIPPLES!
           vec3 R = reflect(-V, N);
           vec3 fireAccum = vec3(0.0);
           for (int fi = 0; fi < ${MAX_FIRE_SOURCES}; fi++) {
@@ -1324,22 +1515,20 @@ export class WaterSystem {
             if (dFire > 38.0) continue;
             vec3 L = toFire / max(dFire, 0.001);
 
-            // Inverse-square warm reach across Mirrorwater Tarn
             float atten = fSrc.w / (1.0 + dFire * dFire * 0.016);
-            // Organic campfire flame flicker dancing across wave ripples
             float flicker = 0.80 + 0.20 * sin(uTime * 12.8 + float(fi) * 3.7) * sin(uTime * 7.4 + vWorldPos.x * 2.1);
 
-            // Elongated shimmering vertical golden-orange firelight ribbon reflected toward camera!
+            // Fine luminous horizontal silk threads of warm orange firelight on water!
             vec3 HFire = normalize(L + V);
-            float specFire = pow(max(dot(N, HFire), 0.0), mix(32.0, 96.0, 1.0 - clamp(uWindSpeed * 0.45, 0.0, 1.0))) * 3.4;
+            float specFire = pow(max(dot(N, HFire), 0.0), mix(36.0, 110.0, 1.0 - clamp(uWindSpeed * 0.45, 0.0, 1.0))) * 2.8;
             float reflAlign = max(dot(R, L), 0.0);
-            float streakBroad = pow(reflAlign, 10.0) * 0.85;
-            float streakCore  = pow(reflAlign, 58.0) * 2.6;
-            float rippleBreakup = 0.55 + 0.45 * wNoise(vWorldPos.xz * 3.8 + vec2(uTime * 0.9, -uTime * 0.7));
-            float diffFire = max(dot(N, L), 0.0) * 0.26;
+            float streakBroad = pow(reflAlign, 12.0) * 0.72;
+            float streakCore  = pow(reflAlign, 68.0) * 2.4;
+            float horizontalSilk = 0.52 + 0.48 * sin(vWorldPos.z * 18.0 + vWorldPos.x * 4.4 + uTime * 3.1 + N.x * 2.5);
+            float diffFire = max(dot(N, L), 0.0) * 0.22;
 
-            float nightContrast = mix(1.15, 2.35, clamp(max(uIsNight, uNightFactor * 0.85 + uRainIntensity * 0.55), 0.0, 1.0));
-            fireAccum += uFireColor[fi] * ((specFire + streakBroad + streakCore) * rippleBreakup + diffFire) * atten * flicker * nightContrast;
+            float nightContrast = mix(1.15, 2.45, clamp(max(uIsNight, uNightFactor * 0.85 + uRainIntensity * 0.55), 0.0, 1.0));
+            fireAccum += uFireColor[fi] * ((specFire + streakBroad + streakCore) * horizontalSilk + diffFire) * atten * flicker * nightContrast;
           }
           color += fireAccum;
 

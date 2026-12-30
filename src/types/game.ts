@@ -1,4 +1,4 @@
-export type WeatherType = 'clear' | 'misty' | 'overcast' | 'rain' | 'storm';
+export type WeatherType = 'clear' | 'misty' | 'overcast' | 'rain' | 'storm' | 'snow';
 export type TimeOfDayPreset = 'dawn' | 'morning' | 'noon' | 'golden_hour' | 'dusk' | 'night';
 export type QualityPreset = 'ultra' | 'high' | 'balanced';
 export type SurfaceType = 'grass' | 'forest' | 'gravel' | 'rock' | 'snow' | 'water' | 'wood';
@@ -318,9 +318,11 @@ export interface GameSnapshot {
   hudHidden?: boolean;
   damageFlash?: number;
   canteenCharges?: number;
+  canteenRawCharges?: number;
   warmthGear?: string[];
   clothing?: Record<string, boolean>;
   colorGrade?: number;
+  hasSaveData?: boolean;
   vitals: SurvivalVitals;
   inventory: InventoryState;
   player: PlayerTransform;
@@ -473,6 +475,7 @@ export interface PlayerActionInput {
 
 export interface IUICallbacks {
   onStartGame: () => void;
+  onContinueSave?: () => void;
   onResumeGame: () => void;
   onReturnToTitle?: () => void;
   onOpenCrafting: () => void;

@@ -42,6 +42,7 @@ export interface FoliageAssets {
   grassAlbedo: THREE.Texture;
   shrubLeafAlbedo: THREE.Texture;
   berryLeafAlbedo: THREE.Texture;
+  herbSageAlbedo: THREE.Texture;
   flowerDaisyAlbedo: THREE.Texture;
   flowerLupineAlbedo: THREE.Texture;
   flowerButtercupAlbedo: THREE.Texture;
@@ -313,6 +314,7 @@ export class TextureLibrary {
       const grassBladeAlbedo = createGrassBladeTexture(renderer);
       const shrubLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'shrub');
       const berryLeafAlbedo = createAlpineFoliageClusterTexture(renderer, 'berry_leaf');
+      const herbSageAlbedo = createAlpineFoliageClusterTexture(renderer, 'herb_sage');
       const flowerDaisyAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_daisy');
       const flowerLupineAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_lupine');
       const flowerButtercupAlbedo = createAlpineFoliageClusterTexture(renderer, 'flower_buttercup');
@@ -335,6 +337,7 @@ export class TextureLibrary {
         grassAlbedo: grassBladeAlbedo,
         shrubLeafAlbedo,
         berryLeafAlbedo,
+        herbSageAlbedo,
         flowerDaisyAlbedo,
         flowerLupineAlbedo,
         flowerButtercupAlbedo,
@@ -579,8 +582,8 @@ export class TextureLibrary {
           mat.transparent = false;
           mat.depthWrite = true;
           mat.side = THREE.DoubleSide;
-          mat.roughness = 0.78;
-          mat.envMapIntensity = 0.55;
+          mat.roughness = 0.90;
+          mat.envMapIntensity = 0.24;
           obj.castShadow = false;
         }
         mat.needsUpdate = true;

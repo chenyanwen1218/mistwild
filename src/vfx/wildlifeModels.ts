@@ -7,18 +7,27 @@ import {
 } from '../types/game';
 import type { ITerrainSystem } from '../world/TerrainSystem';
 
+// ============================================================================
+// STRICT DRY-LAND CONSTANTS (NEVER ALLOW DEER HOOVES IN MIRRORWATER TARN!)
+// ============================================================================
+
+/** Minimum signed distance from Mirrorwater Tarn shore — strictly >= 2.2m EVERY frame! */
+export const MIN_DEER_LAKE_SDF = 2.25;
+/** Minimum terrain height for deer hooves — strictly >= 0.45m (WaterSystem renders up to +0.14m + waves)! */
+export const MIN_DEER_GROUND_Y = 0.48;
+/** Minimum distance from mountain creek banks for deer hooves. */
+export const MIN_DEER_CREEK_DIST = 2.4;
+
 export interface DeerRig {
   root: THREE.Group;
   bodyGroup: THREE.Group;
-  neckGroup: THREE.Group;
-  headGroup: THREE.Group;
-  earL: THREE.Mesh;
-  earR: THREE.Mesh;
-  tail: THREE.Mesh;
-  contactShadow: THREE.Mesh;
+  bones: THREE.Bone[];
+  coatMesh: THREE.SkinnedMesh;
+  detailMesh: THREE.SkinnedMesh;
+  antlerMesh: THREE.SkinnedMesh | null;
   legs: Array<{
-    upper: THREE.Group;
-    lower: THREE.Group;
+    upperBone: THREE.Bone;
+    lowerBone: THREE.Bone;
     phaseOffset: number;
     side: number;
     isFront: boolean;
@@ -29,14 +38,18 @@ export interface DeerRig {
   turnRate: number;
   hoofStepTimer: number;
   fleeDuration: number;
+  startleFleeTimer: number;
   isBuck: boolean;
   baseScale: number;
+  neckRestPos: THREE.Vector3;
+  headRestPos: THREE.Vector3;
+  deadRoll: number;
 }
 
 export interface BirdRig {
-  root: THREE.Group;
-  wingL: THREE.Mesh;
-  wingR: THREE.Mesh;
+  index: number;
+  scale: number;
+  isEagle: boolean;
   orbitCenterX: number;
   orbitCenterZ: number;
   orbitRadius: number;
@@ -46,15 +59,21 @@ export interface BirdRig {
   orbitPhase: number;
   startleTimer: number;
   startleSoundCooldown: number;
+  /** Active duration (seconds) of dramatic coordinated flock crossing across Mirrorwater Tarn! */
+  lakeCrossingTimer: number;
+  lakeCrossingPhase: number;
   lastHealth: number;
   flapSpeed: number;
+  currentFlapAngle: number;
+  bankAngle: number;
+  tumbleRotX: number;
+  tumbleRotZ: number;
   hitRadius: number;
 }
 
 export interface FishRig {
-  root: THREE.Group;
-  bodyGroup: THREE.Group;
-  tailGroup: THREE.Group;
+  slotIndex: number;
+  bodyScale: number;
   orbitRadiusX: number;
   orbitRadiusZ: number;
   centerX: number;
@@ -64,6 +83,13 @@ export interface FishRig {
   swimPhase: number;
   nextRippleTimer: number;
   spookTimer: number;
+  /** Seconds remaining floating belly-up on the lake surface (20s before sinking!). */
+  deadFloatTimer: number;
+  isFloatingDead: boolean;
+  sinkOffsetY: number;
+  driftX: number;
+  driftZ: number;
+  tailWagAngle: number;
 }
 
 export interface WildlifeRuntime {
@@ -86,8 +112,47 @@ export interface DeerSharedPalette {
   antler: THREE.MeshStandardMaterial;
   dark: THREE.MeshStandardMaterial;
   contactShadowTex: THREE.Texture;
+  coatUniforms: {
+    uDeerNightFactor: { value: number };
+    uDeerRimStrength: { value: number };
+  };
   ownedTextures: THREE.Texture[];
 }
+
+export interface DeerContactShadowSystem {
+  mesh: THREE.InstancedMesh;
+  dummy: THREE.Object3D;
+  count: number;
+}
+
+export interface BirdInstancedFlock {
+  bodyInstanced: THREE.InstancedMesh;
+  wingsInstanced: THREE.InstancedMesh;
+  wingFlapAttr: THREE.InstancedBufferAttribute;
+  count: number;
+  ownedGeometries: THREE.BufferGeometry[];
+  ownedMaterials: THREE.MeshStandardMaterial[];
+}
+
+export interface FishInstancedSchool {
+  bodyInstanced: THREE.InstancedMesh;
+  tailInstanced: THREE.InstancedMesh;
+  tailWagAttr: THREE.InstancedBufferAttribute;
+  maxSlots: number;
+  ownedGeometries: THREE.BufferGeometry[];
+  ownedMaterials: THREE.MeshStandardMaterial[];
+}
+
+export const MAX_FISH_SLOTS = 12; // 8 living Mirrorwater Tarn trout + up to 4 simultaneous floating dead fish!
+
+// Reusable scratch objects (zero per-frame GC)
+const _tmpMat4 = new THREE.Matrix4();
+const _tmpPos = new THREE.Vector3();
+const _tmpQuat = new THREE.Quaternion();
+const _tmpScale = new THREE.Vector3();
+const _tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _tmpColor = new THREE.Color();
+const _hiddenMat4 = new THREE.Matrix4().makeScale(0, 0, 0);
 
 // ============================================================================
 // DETERMINISTIC RNG & GEOMETRY MERGING HELPERS
@@ -104,10 +169,13 @@ function createRng(seed: number): () => number {
 }
 
 /**
- * Merges multiple non-indexed/indexed BufferGeometries that share position/normal/color/uv attributes
- * into a single crisp BufferGeometry (dramatically cutting wildlife Draw Calls!).
+ * Merges multiple BufferGeometries (position, normal, color, uv) into a single crisp BufferGeometry
+ * with optional rigid bone binding for THREE.SkinnedMesh!
  */
-function mergeColoredGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+function mergeColoredGeometries(
+  parts: THREE.BufferGeometry[],
+  bindBoneIndex?: number
+): THREE.BufferGeometry {
   let totalVerts = 0;
   let totalIndices = 0;
   for (const g of parts) {
@@ -120,6 +188,11 @@ function mergeColoredGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeom
   const colors = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
   const indices = new Uint32Array(totalIndices);
+  const hasSkinAttrs =
+    bindBoneIndex !== undefined ||
+    parts.some((g) => Boolean(g.attributes.skinIndex && g.attributes.skinWeight));
+  const skinIndices = hasSkinAttrs ? new Uint16Array(totalVerts * 4) : null;
+  const skinWeights = hasSkinAttrs ? new Float32Array(totalVerts * 4) : null;
 
   let vOff = 0;
   let iOff = 0;
@@ -130,6 +203,8 @@ function mergeColoredGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeom
     const norm = g.attributes.normal as THREE.BufferAttribute;
     const col = g.attributes.color as THREE.BufferAttribute | undefined;
     const uv = g.attributes.uv as THREE.BufferAttribute | undefined;
+    const gSkinIdx = g.attributes.skinIndex as THREE.BufferAttribute | undefined;
+    const gSkinWgt = g.attributes.skinWeight as THREE.BufferAttribute | undefined;
 
     positions.set(pos.array as Float32Array, vOff * 3);
     normals.set(norm.array as Float32Array, vOff * 3);
@@ -140,6 +215,40 @@ function mergeColoredGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeom
     }
     if (uv) {
       uvs.set(uv.array as Float32Array, vOff * 2);
+    }
+
+    if (skinIndices && skinWeights) {
+      if (bindBoneIndex !== undefined) {
+        for (let i = 0; i < pos.count; i++) {
+          const vi = (vOff + i) * 4;
+          skinIndices[vi] = bindBoneIndex;
+          skinIndices[vi + 1] = 0;
+          skinIndices[vi + 2] = 0;
+          skinIndices[vi + 3] = 0;
+          skinWeights[vi] = 1.0;
+          skinWeights[vi + 1] = 0.0;
+          skinWeights[vi + 2] = 0.0;
+          skinWeights[vi + 3] = 0.0;
+        }
+      } else if (gSkinIdx && gSkinWgt) {
+        for (let i = 0; i < pos.count; i++) {
+          const vi = (vOff + i) * 4;
+          skinIndices[vi] = gSkinIdx.getX(i);
+          skinIndices[vi + 1] = gSkinIdx.getY(i);
+          skinIndices[vi + 2] = gSkinIdx.getZ(i);
+          skinIndices[vi + 3] = gSkinIdx.getW(i);
+          skinWeights[vi] = gSkinWgt.getX(i);
+          skinWeights[vi + 1] = gSkinWgt.getY(i);
+          skinWeights[vi + 2] = gSkinWgt.getZ(i);
+          skinWeights[vi + 3] = gSkinWgt.getW(i);
+        }
+      } else {
+        for (let i = 0; i < pos.count; i++) {
+          const vi = (vOff + i) * 4;
+          skinIndices[vi] = 0;
+          skinWeights[vi] = 1.0;
+        }
+      }
     }
 
     if (g.index) {
@@ -161,13 +270,17 @@ function mergeColoredGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeom
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   merged.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  if (skinIndices && skinWeights) {
+    merged.setAttribute('skinIndex', new THREE.BufferAttribute(skinIndices, 4));
+    merged.setAttribute('skinWeight', new THREE.BufferAttribute(skinWeights, 4));
+  }
   merged.setIndex(new THREE.BufferAttribute(indices, 1));
   merged.computeBoundingSphere();
   return merged;
 }
 
 /**
- * Paints uniform or gradient vertex colors onto a geometry.
+ * Paints vertex colors onto a geometry in-place.
  */
 function paintGeometryColor(
   geo: THREE.BufferGeometry,
@@ -186,7 +299,7 @@ function paintGeometryColor(
 }
 
 /**
- * Builds a smooth tapered tubular branch along a 3D CatmullRomCurve3 (used for organic curving antlers & limbs).
+ * Builds a smooth tapered tubular branch along a 3D CatmullRomCurve3 (used for organic curving antlers).
  */
 function buildTaperedTube(
   curve: THREE.Curve<THREE.Vector3>,
@@ -241,7 +354,6 @@ function buildTaperedTube(
     }
   }
 
-  // Cap tip cleanly
   const tipIdx = positions.length / 3;
   const tipPt = curve.getPoint(1.0);
   positions.push(tipPt.x, tipPt.y, tipPt.z);
@@ -264,47 +376,45 @@ function buildTaperedTube(
 }
 
 // ============================================================================
-// PROCEDURAL ALPINE RED DEER FUR-GRAIN PBR COAT TEXTURES & SHARED PALETTE
+// PROCEDURAL ALPINE RED DEER FUR-GRAIN PBR COAT WITH SUBTLE RIM-LIGHTING
 // ============================================================================
 
 /**
- * Generates procedural fur-grain PBR textures (albedo + subtle fur-strand normal + roughness)
- * and soft contact shadow disc shared across all Alpine Red Deer (low memory, zero per-deer canvas cost!).
+ * Generates procedural fur-grain PBR textures (albedo + subtle fur-strand normal + roughness),
+ * subtle Fresnel fur rim-lighting shader enhancement, and shared instanced contact shadow texture!
  */
 export function createDeerSharedPalette(): DeerSharedPalette {
   const size = 256;
 
-  // 1. Fine directional fur-grain albedo (light warm neutral base multiplied by anatomical vertex colors!)
+  // 1. Fine directional alpine fur-grain albedo
   const albedoCanvas = document.createElement('canvas');
   albedoCanvas.width = size;
   albedoCanvas.height = size;
   const actx = albedoCanvas.getContext('2d')!;
-  actx.fillStyle = '#e8dcd0';
+  actx.fillStyle = '#e6d9ca';
   actx.fillRect(0, 0, size, size);
 
   const rng = createRng(44019);
-  // Fine directional alpine hair strands running smoothly horizontally along the torso
   for (let i = 0; i < 2400; i++) {
     const x = rng() * size;
     const y = rng() * size;
     const len = 6 + rng() * 18;
     const ang = (rng() - 0.5) * 0.22;
-    const shade = 198 + Math.floor(rng() * 52);
-    actx.strokeStyle = `rgba(${shade}, ${shade - 10}, ${shade - 20}, 0.32)`;
+    const shade = 194 + Math.floor(rng() * 54);
+    actx.strokeStyle = `rgba(${shade}, ${shade - 10}, ${shade - 20}, 0.34)`;
     actx.lineWidth = 1 + rng() * 1.1;
     actx.beginPath();
     actx.moveTo(x, y);
     actx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
     actx.stroke();
   }
-  // Subtle natural coat mottling
   for (let i = 0; i < 60; i++) {
     const x = rng() * size;
     const y = rng() * size;
     const r = 10 + rng() * 26;
     const grad = actx.createRadialGradient(x, y, 1, x, y, r);
     const warm = rng() > 0.5;
-    grad.addColorStop(0, warm ? 'rgba(255,246,232,0.16)' : 'rgba(145,118,95,0.14)');
+    grad.addColorStop(0, warm ? 'rgba(255,246,232,0.16)' : 'rgba(138,108,84,0.16)');
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     actx.fillStyle = grad;
     actx.fillRect(x - r, y - r, r * 2, r * 2);
@@ -317,7 +427,7 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   furAlbedo.repeat.set(2, 2);
   furAlbedo.needsUpdate = true;
 
-  // 2. Procedural fur-grain subtle normal map from directional hair height
+  // 2. Procedural fur-grain normal map
   const normalCanvas = document.createElement('canvas');
   normalCanvas.width = size;
   normalCanvas.height = size;
@@ -325,7 +435,6 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   const hBuf = new Float32Array(size * size);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      // Fine directional fur grooves + soft organic ripple
       const strand =
         Math.sin(y * 1.15 + Math.sin(x * 0.08) * 2.4) * 0.45 +
         Math.sin(y * 2.7 + x * 0.25) * 0.25 +
@@ -359,7 +468,7 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   furNormal.repeat.set(2, 2);
   furNormal.needsUpdate = true;
 
-  // 3. Subtle matte fur roughness map (~0.80..0.94)
+  // 3. Matte fur roughness map (~0.82..0.94)
   const roughCanvas = document.createElement('canvas');
   roughCanvas.width = 128;
   roughCanvas.height = 128;
@@ -367,7 +476,7 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   const rImg = rctx.createImageData(128, 128);
   for (let y = 0; y < 128; y++) {
     for (let x = 0; x < 128; x++) {
-      const v = 208 + Math.floor(Math.sin(y * 0.8 + Math.sin(x * 0.25) * 2.0) * 16);
+      const v = 210 + Math.floor(Math.sin(y * 0.8 + Math.sin(x * 0.25) * 2.0) * 14);
       const idx = (y * 128 + x) * 4;
       rImg.data[idx] = v;
       rImg.data[idx + 1] = v;
@@ -398,28 +507,56 @@ export function createDeerSharedPalette(): DeerSharedPalette {
   contactShadowTex.colorSpace = THREE.SRGBColorSpace;
   contactShadowTex.needsUpdate = true;
 
+  const coatUniforms = {
+    uDeerNightFactor: { value: 0.0 },
+    uDeerRimStrength: { value: 0.28 },
+  };
+
   const coat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     vertexColors: true,
     map: furAlbedo,
     normalMap: furNormal,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(0.82, 0.82),
     roughnessMap: furRoughness,
     roughness: 0.88,
     metalness: 0.02,
-    envMapIntensity: 0.9,
+    envMapIntensity: 0.85,
   });
+
+  // Subtle alpine fur rim-lighting (Fresnel grazing coat sheen — warm sunlit rim by day, silver-blue moonlit rim by night!)
+  coat.onBeforeCompile = (shader) => {
+    shader.uniforms.uDeerNightFactor = coatUniforms.uDeerNightFactor;
+    shader.uniforms.uDeerRimStrength = coatUniforms.uDeerRimStrength;
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uDeerNightFactor;\nuniform float uDeerRimStrength;'
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+          float furRim = pow(1.0 - clamp(dot(normalize(vViewPosition), normal), 0.0, 1.0), 3.1);
+          vec3 sunlitFurRim = vec3(0.48, 0.38, 0.26);
+          vec3 moonlitFurRim = vec3(0.10, 0.16, 0.26);
+          vec3 rimTint = mix(sunlitFurRim, moonlitFurRim, uDeerNightFactor);
+          outgoingLight += rimTint * furRim * uDeerRimStrength;
+          #include <opaque_fragment>
+        `
+      );
+  };
+  coat.customProgramCacheKey = () => 'alpine_red_deer_fur_rim_v3';
 
   const antler = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     vertexColors: true,
-    roughness: 0.72,
+    roughness: 0.70,
     metalness: 0.04,
-    envMapIntensity: 0.85,
+    envMapIntensity: 0.82,
   });
 
   const dark = new THREE.MeshStandardMaterial({
-    color: 0x16110e,
+    color: 0x140f0c,
     roughness: 0.22,
     metalness: 0.08,
     envMapIntensity: 1.35,
@@ -430,20 +567,65 @@ export function createDeerSharedPalette(): DeerSharedPalette {
     antler,
     dark,
     contactShadowTex,
+    coatUniforms,
     ownedTextures: [furAlbedo, furNormal, furRoughness, contactShadowTex],
   };
 }
 
+/**
+ * Shared 1-Draw-Call InstancedMesh for ALL 6 deer soft grounded contact shadows!
+ */
+export function createDeerContactShadowSystem(
+  count: number,
+  palette: DeerSharedPalette
+): DeerContactShadowSystem {
+  const geo = new THREE.PlaneGeometry(1.05, 1.85);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    map: palette.contactShadowTex,
+    transparent: true,
+    opacity: 0.44,
+    depthWrite: false,
+  });
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  mesh.frustumCulled = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.renderOrder = 1;
+  const dummy = new THREE.Object3D();
+  dummy.scale.setScalar(0.001);
+  dummy.updateMatrix();
+  for (let i = 0; i < count; i++) {
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  return { mesh, dummy, count };
+}
+
 // ============================================================================
-// ANATOMICALLY SCULPTED ALPINE RED DEER GEOMETRY BUILDERS
+// ANATOMICALLY SCULPTED ALPINE RED DEER (3 DC PER DEER VIA SKINNED MESH!)
 // ============================================================================
 
+function geoFromArrays(
+  positions: number[],
+  colors: number[],
+  uvs: number[],
+  indices: number[]
+): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 /**
- * Sculpted continuous lofted cervid torso (tapered hindquarters, athletic tucked flank, deep chest, proud withers)
- * with baked anatomical vertex colors: warm chestnut flanks, dark dorsal spine stripe, creamy belly & pale buff rump!
+ * Muscular deep-chested alpine red-deer torso (rest pose in deer-local bind space!).
+ * Proud muscular withers & shoulder collar blending smoothly into the shorter sloping neck!
  */
-function buildDeerTorsoGeometry(isBuck: boolean): THREE.BufferGeometry {
-  // Longitudinal stations from rump (z = -0.66) to front chest/neck-collar (z = +0.46)
+function buildDeerTorsoBindGeometry(isBuck: boolean): THREE.BufferGeometry {
   const stations: Array<{
     z: number;
     yCenter: number;
@@ -451,35 +633,36 @@ function buildDeerTorsoGeometry(isBuck: boolean): THREE.BufferGeometry {
     ryTop: number;
     ryBot: number;
   }> = [
-    { z: -0.66, yCenter: 0.94, rx: 0.08, ryTop: 0.10, ryBot: 0.10 }, // Tail base / pale rump center
-    { z: -0.56, yCenter: 0.95, rx: 0.19, ryTop: 0.17, ryBot: 0.19 }, // Muscular hindquarters (pale buff patch!)
-    { z: -0.40, yCenter: 0.96, rx: isBuck ? 0.25 : 0.22, ryTop: 0.21, ryBot: 0.23 }, // Haunch / pelvis
-    { z: -0.20, yCenter: 0.97, rx: 0.22, ryTop: 0.19, ryBot: 0.20 }, // Tucked athletic loin/flank
-    { z: 0.02, yCenter: 0.95, rx: 0.24, ryTop: 0.21, ryBot: 0.24 }, // Ribcage barrel
-    { z: 0.22, yCenter: 0.96, rx: isBuck ? 0.27 : 0.23, ryTop: isBuck ? 0.25 : 0.22, ryBot: 0.27 }, // Deep chest & withers!
-    { z: 0.38, yCenter: 0.99, rx: isBuck ? 0.24 : 0.20, ryTop: 0.23, ryBot: 0.23 }, // Shoulder collar
-    { z: 0.49, yCenter: 1.03, rx: 0.14, ryTop: 0.15, ryBot: 0.14 }, // Smooth neck-join taper
+    { z: -0.64, yCenter: 0.94, rx: 0.08, ryTop: 0.10, ryBot: 0.10 }, // Rump center / tail root
+    { z: -0.54, yCenter: 0.95, rx: 0.20, ryTop: 0.18, ryBot: 0.20 }, // Muscular hindquarters (pale buff patch!)
+    { z: -0.38, yCenter: 0.96, rx: isBuck ? 0.26 : 0.22, ryTop: 0.22, ryBot: 0.23 }, // Haunch
+    { z: -0.18, yCenter: 0.97, rx: isBuck ? 0.23 : 0.21, ryTop: 0.20, ryBot: 0.20 }, // Athletic flank
+    { z: 0.04, yCenter: 0.95, rx: isBuck ? 0.25 : 0.22, ryTop: 0.22, ryBot: 0.24 }, // Deep ribcage barrel
+    { z: 0.24, yCenter: 0.97, rx: isBuck ? 0.29 : 0.24, ryTop: isBuck ? 0.28 : 0.24, ryBot: isBuck ? 0.29 : 0.25 }, // Powerful muscular chest & withers hump!
+    { z: 0.39, yCenter: 1.00, rx: isBuck ? 0.25 : 0.21, ryTop: isBuck ? 0.25 : 0.22, ryBot: 0.24 }, // Broad sloping shoulder collar
+    { z: 0.49, yCenter: 1.02, rx: isBuck ? 0.16 : 0.13, ryTop: 0.16, ryBot: 0.15 }, // Seamless neck-base join
   ];
 
-  const circSegs = 16;
+  const circSegs = 14;
   const ringCount = stations.length;
   const positions: number[] = [];
   const uvs: number[] = [];
   const colors: number[] = [];
   const indices: number[] = [];
 
-  // Natural alpine red deer coat colors (linear-ish balanced against sRGB fur map)
-  const colFlank: [number, number, number] = isBuck ? [0.60, 0.37, 0.21] : [0.64, 0.43, 0.27];
-  const colDorsal: [number, number, number] = [0.20, 0.13, 0.09];
-  const colBelly: [number, number, number] = [0.82, 0.75, 0.64];
-  const colRump: [number, number, number] = [0.88, 0.80, 0.66];
+  // Rich authentic European Alpine Red Deer (Cervus elaphus) coat tones
+  const colFlank: [number, number, number] = isBuck ? [0.54, 0.32, 0.18] : [0.59, 0.39, 0.23];
+  const colShoulder: [number, number, number] = isBuck ? [0.38, 0.22, 0.13] : [0.50, 0.32, 0.19];
+  const colDorsal: [number, number, number] = [0.18, 0.11, 0.07];
+  const colBelly: [number, number, number] = [0.80, 0.72, 0.60];
+  const colRump: [number, number, number] = [0.88, 0.79, 0.64];
 
   for (let i = 0; i < ringCount; i++) {
     const s = stations[i];
     const vCoord = i / (ringCount - 1);
     for (let j = 0; j <= circSegs; j++) {
       const uCoord = j / circSegs;
-      const theta = uCoord * Math.PI * 2; // 0 = top spine, PI/2 = right flank, PI = belly, 3PI/2 = left flank
+      const theta = uCoord * Math.PI * 2;
       const cosT = Math.cos(theta);
       const sinT = Math.sin(theta);
       const ry = cosT >= 0 ? s.ryTop : s.ryBot;
@@ -489,30 +672,35 @@ function buildDeerTorsoGeometry(isBuck: boolean): THREE.BufferGeometry {
       positions.push(x, y, z);
       uvs.push(vCoord, uCoord);
 
-      // Anatomical coat color blending!
       let r = colFlank[0];
       let g = colFlank[1];
       let b = colFlank[2];
 
-      // Dark dorsal stripe along top of spine (cosT > 0.78)
+      // Subtle darker muscular stag shoulder mantle
+      const shoulderMask = THREE.MathUtils.smoothstep(z, 0.18, 0.44) * THREE.MathUtils.smoothstep(cosT, -0.25, 0.65);
+      r = THREE.MathUtils.lerp(r, colShoulder[0], shoulderMask * 0.62);
+      g = THREE.MathUtils.lerp(g, colShoulder[1], shoulderMask * 0.62);
+      b = THREE.MathUtils.lerp(b, colShoulder[2], shoulderMask * 0.62);
+
+      // Dark dorsal stripe along spine
       const dorsalMask = THREE.MathUtils.smoothstep(cosT, 0.72, 0.98);
       r = THREE.MathUtils.lerp(r, colDorsal[0], dorsalMask * 0.85);
       g = THREE.MathUtils.lerp(g, colDorsal[1], dorsalMask * 0.85);
       b = THREE.MathUtils.lerp(b, colDorsal[2], dorsalMask * 0.85);
 
-      // Pale creamy-buff underbelly & inner lower flank (cosT < -0.35)
+      // Pale creamy underbelly & inner lower flank
       const bellyMask = THREE.MathUtils.smoothstep(-cosT, 0.35, 0.92);
-      r = THREE.MathUtils.lerp(r, colBelly[0], bellyMask * 0.82);
-      g = THREE.MathUtils.lerp(g, colBelly[1], bellyMask * 0.82);
-      b = THREE.MathUtils.lerp(b, colBelly[2], bellyMask * 0.82);
+      r = THREE.MathUtils.lerp(r, colBelly[0], bellyMask * 0.80);
+      g = THREE.MathUtils.lerp(g, colBelly[1], bellyMask * 0.80);
+      b = THREE.MathUtils.lerp(b, colBelly[2], bellyMask * 0.80);
 
-      // Iconic pale buff alpine red deer rump patch framing the rear around the tail!
-      const rumpLong = THREE.MathUtils.smoothstep(-z, 0.44, 0.65);
+      // Iconic pale buff alpine red deer rump patch
+      const rumpLong = THREE.MathUtils.smoothstep(-z, 0.42, 0.64);
       const rumpHeight = 1.0 - THREE.MathUtils.smoothstep(Math.abs(cosT), 0.35, 0.92);
       const rumpMask = rumpLong * (0.45 + 0.55 * rumpHeight);
-      r = THREE.MathUtils.lerp(r, colRump[0], rumpMask * 0.92);
-      g = THREE.MathUtils.lerp(g, colRump[1], rumpMask * 0.92);
-      b = THREE.MathUtils.lerp(b, colRump[2], rumpMask * 0.92);
+      r = THREE.MathUtils.lerp(r, colRump[0], rumpMask * 0.90);
+      g = THREE.MathUtils.lerp(g, colRump[1], rumpMask * 0.90);
+      b = THREE.MathUtils.lerp(b, colRump[2], rumpMask * 0.90);
 
       colors.push(r, g, b);
     }
@@ -529,60 +717,56 @@ function buildDeerTorsoGeometry(isBuck: boolean): THREE.BufferGeometry {
     }
   }
 
-  // Cap rear & front ends smoothly
   const backCenterIdx = positions.length / 3;
-  positions.push(0, 0.93, -0.68);
+  positions.push(0, 0.93, -0.66);
   uvs.push(0, 0.5);
   colors.push(colRump[0], colRump[1], colRump[2]);
-  for (let j = 0; j < circSegs; j++) {
-    indices.push(backCenterIdx, j + 1, j);
-  }
+  for (let j = 0; j < circSegs; j++) indices.push(backCenterIdx, j + 1, j);
 
   const frontCenterIdx = positions.length / 3;
-  positions.push(0, 1.03, 0.51);
+  positions.push(0, 1.02, 0.50);
   uvs.push(1, 0.5);
-  colors.push(colFlank[0], colFlank[1], colFlank[2]);
+  colors.push(colShoulder[0], colShoulder[1], colShoulder[2]);
   const frontRingStart = (ringCount - 1) * stride;
-  for (let j = 0; j < circSegs; j++) {
-    indices.push(frontCenterIdx, frontRingStart + j, frontRingStart + j + 1);
-  }
+  for (let j = 0; j < circSegs; j++) indices.push(frontCenterIdx, frontRingStart + j, frontRingStart + j + 1);
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
+  return geoFromArrays(positions, colors, uvs, indices);
 }
 
 /**
- * Sculpted graceful sloping cervid neck with gentle throat mane (buck) and creamy pale throat underside.
+ * UPGRADED: Shorter, more muscular sloping Alpine Red Deer neck!
+ * Completely replaces the stiff vertical "giraffe tube" silhouette with a powerful, broad-chested,
+ * forward-sloping stag neck featuring a subtle throat ruff and warm creamy throat patch.
  */
-function buildDeerNeckGeometry(isBuck: boolean): THREE.BufferGeometry {
-  const segs = 8;
+function buildDeerNeckBindGeometry(isBuck: boolean, neckBasePos: THREE.Vector3): THREE.BufferGeometry {
+  const segs = 7;
   const circ = 12;
   const positions: number[] = [];
   const uvs: number[] = [];
   const colors: number[] = [];
   const indices: number[] = [];
 
+  // Shorter, thicker, sloping forward ~38 degrees out of the muscular shoulder collar (NOT a vertical pole!)
   const curve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, -0.04, -0.06),
-    new THREE.Vector3(0, 0.16, 0.06),
-    new THREE.Vector3(0, 0.34, 0.16),
-    new THREE.Vector3(0, 0.48, 0.23),
+    new THREE.Vector3(0, -0.08, -0.10),
+    new THREE.Vector3(0, 0.08, 0.04),
+    new THREE.Vector3(0, 0.20, 0.16),
+    new THREE.Vector3(0, 0.29, 0.25),
   ]);
   const frames = curve.computeFrenetFrames(segs, false);
 
-  const coatDark: [number, number, number] = isBuck ? [0.44, 0.25, 0.14] : [0.58, 0.38, 0.23];
-  const throatPale: [number, number, number] = [0.80, 0.72, 0.60];
+  const coatDark: [number, number, number] = isBuck ? [0.36, 0.21, 0.12] : [0.52, 0.33, 0.20];
+  const throatPale: [number, number, number] = [0.78, 0.69, 0.57];
+  const maneRidge: [number, number, number] = isBuck ? [0.25, 0.15, 0.09] : [0.40, 0.26, 0.16];
 
   for (let i = 0; i <= segs; i++) {
     const t = i / segs;
     const pt = curve.getPoint(t);
-    const rX = THREE.MathUtils.lerp(isBuck ? 0.175 : 0.145, 0.095, t) * (1.0 + (isBuck ? 0.14 * Math.sin(t * Math.PI) : 0));
-    const rZ = THREE.MathUtils.lerp(isBuck ? 0.20 : 0.165, 0.105, t);
+    // Muscular broad base tapering solidly into a sturdy red-deer poll (NO thin giraffe tube!)
+    const rX = THREE.MathUtils.lerp(isBuck ? 0.22 : 0.175, isBuck ? 0.115 : 0.095, Math.pow(t, 0.82));
+    const rZ = THREE.MathUtils.lerp(isBuck ? 0.24 : 0.185, isBuck ? 0.125 : 0.102, Math.pow(t, 0.85));
+    // Subtle muscular stag throat mane bulge along lower-mid neck
+    const ruffBulge = isBuck ? Math.sin(t * Math.PI) * 0.032 : 0;
     const N = frames.normals[i];
     const B = frames.binormals[i];
 
@@ -591,17 +775,20 @@ function buildDeerNeckGeometry(isBuck: boolean): THREE.BufferGeometry {
       const a = u * Math.PI * 2;
       const ca = Math.cos(a);
       const sa = Math.sin(a);
-      const px = pt.x + (N.x * ca * rX + B.x * sa * rZ);
-      const py = pt.y + (N.y * ca * rX + B.y * sa * rZ);
-      const pz = pt.z + (N.z * ca * rX + B.z * sa * rZ);
+      const px = neckBasePos.x + pt.x + (N.x * ca * rX + B.x * sa * (rZ + ruffBulge));
+      const py = neckBasePos.y + pt.y + (N.y * ca * rX + B.y * sa * (rZ + ruffBulge));
+      const pz = neckBasePos.z + pt.z + (N.z * ca * rX + B.z * sa * (rZ + ruffBulge));
       positions.push(px, py, pz);
       uvs.push(t, u);
 
-      // Pale throat strip on front/underside of neck, darker mane along back ridge
-      const throatMask = THREE.MathUtils.smoothstep(sa, 0.35, 0.95) * (1.0 - t * 0.4);
-      const r = THREE.MathUtils.lerp(coatDark[0], throatPale[0], throatMask * 0.78);
-      const g = THREE.MathUtils.lerp(coatDark[1], throatPale[1], throatMask * 0.78);
-      const b = THREE.MathUtils.lerp(coatDark[2], throatPale[2], throatMask * 0.78);
+      const throatMask = THREE.MathUtils.smoothstep(sa, 0.35, 0.95) * (1.0 - t * 0.45);
+      const crestMask = THREE.MathUtils.smoothstep(-sa, 0.45, 0.95);
+      let r = THREE.MathUtils.lerp(coatDark[0], throatPale[0], throatMask * 0.72);
+      let g = THREE.MathUtils.lerp(coatDark[1], throatPale[1], throatMask * 0.72);
+      let b = THREE.MathUtils.lerp(coatDark[2], throatPale[2], throatMask * 0.72);
+      r = THREE.MathUtils.lerp(r, maneRidge[0], crestMask * 0.55);
+      g = THREE.MathUtils.lerp(g, maneRidge[1], crestMask * 0.55);
+      b = THREE.MathUtils.lerp(b, maneRidge[2], crestMask * 0.55);
       colors.push(r, g, b);
     }
   }
@@ -617,26 +804,20 @@ function buildDeerNeckGeometry(isBuck: boolean): THREE.BufferGeometry {
     }
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
+  return geoFromArrays(positions, colors, uvs, indices);
 }
 
 /**
- * Sculpted elongated cervid head with broad brow, tapered muzzle, gentle cheek contour, and pale chin/eye-ring accents.
+ * Sculpted elongated noble cervid head with broad expressive brow, tapered muzzle, pale chin & orbital highlights.
  */
-function buildDeerHeadGeometry(isBuck: boolean): THREE.BufferGeometry {
+function buildDeerHeadBindGeometry(isBuck: boolean, headWorldPos: THREE.Vector3): THREE.BufferGeometry {
   const stations: Array<{ z: number; y: number; rx: number; ryTop: number; ryBot: number }> = [
-    { z: -0.10, y: 0.02, rx: 0.085, ryTop: 0.085, ryBot: 0.08 }, // Occiput / crown
-    { z: 0.02, y: 0.03, rx: 0.118, ryTop: 0.105, ryBot: 0.105 }, // Broad cranium & brow
-    { z: 0.13, y: 0.01, rx: 0.102, ryTop: 0.095, ryBot: 0.095 }, // Eye ridge & cheek
-    { z: 0.23, y: -0.01, rx: 0.072, ryTop: 0.075, ryBot: 0.078 }, // Tapered nasal bridge
-    { z: 0.32, y: -0.03, rx: 0.052, ryTop: 0.052, ryBot: 0.054 }, // Slender muzzle
-    { z: 0.37, y: -0.035, rx: 0.036, ryTop: 0.038, ryBot: 0.038 }, // Snout / lips
+    { z: -0.10, y: 0.01, rx: 0.088, ryTop: 0.088, ryBot: 0.082 },
+    { z: 0.02, y: 0.02, rx: isBuck ? 0.128 : 0.118, ryTop: 0.112, ryBot: 0.108 }, // Broad noble brow
+    { z: 0.13, y: 0.00, rx: 0.106, ryTop: 0.095, ryBot: 0.095 },
+    { z: 0.23, y: -0.02, rx: 0.074, ryTop: 0.074, ryBot: 0.078 },
+    { z: 0.31, y: -0.035, rx: 0.052, ryTop: 0.052, ryBot: 0.054 },
+    { z: 0.35, y: -0.04, rx: 0.036, ryTop: 0.038, ryBot: 0.038 },
   ];
 
   const circ = 12;
@@ -646,9 +827,9 @@ function buildDeerHeadGeometry(isBuck: boolean): THREE.BufferGeometry {
   const colors: number[] = [];
   const indices: number[] = [];
 
-  const colCoat: [number, number, number] = isBuck ? [0.54, 0.34, 0.20] : [0.59, 0.40, 0.25];
-  const colBrow: [number, number, number] = [0.32, 0.21, 0.14];
-  const colChin: [number, number, number] = [0.84, 0.78, 0.68];
+  const colCoat: [number, number, number] = isBuck ? [0.48, 0.29, 0.16] : [0.55, 0.36, 0.21];
+  const colBrow: [number, number, number] = [0.28, 0.18, 0.11];
+  const colChin: [number, number, number] = [0.84, 0.77, 0.66];
 
   for (let i = 0; i < ringCount; i++) {
     const s = stations[i];
@@ -659,20 +840,18 @@ function buildDeerHeadGeometry(isBuck: boolean): THREE.BufferGeometry {
       const cosT = Math.cos(theta);
       const sinT = Math.sin(theta);
       const ry = cosT >= 0 ? s.ryTop : s.ryBot;
-      positions.push(sinT * s.rx, s.y + cosT * ry, s.z);
+      positions.push(headWorldPos.x + sinT * s.rx, headWorldPos.y + s.y + cosT * ry, headWorldPos.z + s.z);
       uvs.push(v, u);
 
       let r = colCoat[0];
       let g = colCoat[1];
       let b = colCoat[2];
 
-      // Subtle darker forehead/bridge stripe
-      const topMask = THREE.MathUtils.smoothstep(cosT, 0.55, 0.96) * THREE.MathUtils.smoothstep(s.z, -0.02, 0.26);
+      const topMask = THREE.MathUtils.smoothstep(cosT, 0.55, 0.96) * THREE.MathUtils.smoothstep(s.z, -0.02, 0.25);
       r = THREE.MathUtils.lerp(r, colBrow[0], topMask * 0.65);
       g = THREE.MathUtils.lerp(g, colBrow[1], topMask * 0.65);
       b = THREE.MathUtils.lerp(b, colBrow[2], topMask * 0.65);
 
-      // Pale cream chin, lower muzzle & delicate orbital highlight
       const chinMask = THREE.MathUtils.smoothstep(-cosT, 0.25, 0.88) * THREE.MathUtils.smoothstep(s.z, 0.08, 0.30);
       r = THREE.MathUtils.lerp(r, colChin[0], chinMask * 0.82);
       g = THREE.MathUtils.lerp(g, colChin[1], chinMask * 0.82);
@@ -693,44 +872,42 @@ function buildDeerHeadGeometry(isBuck: boolean): THREE.BufferGeometry {
     }
   }
 
-  // Cap front & back cleanly
   const noseIdx = positions.length / 3;
-  positions.push(0, -0.035, 0.385);
+  positions.push(headWorldPos.x, headWorldPos.y - 0.04, headWorldPos.z + 0.37);
   uvs.push(1, 0.5);
-  colors.push(colChin[0] * 0.8, colChin[1] * 0.8, colChin[2] * 0.8);
+  colors.push(colChin[0] * 0.72, colChin[1] * 0.72, colChin[2] * 0.72);
   const frontStart = (ringCount - 1) * stride;
   for (let j = 0; j < circ; j++) indices.push(noseIdx, frontStart + j, frontStart + j + 1);
 
   const backIdx = positions.length / 3;
-  positions.push(0, 0.02, -0.11);
+  positions.push(headWorldPos.x, headWorldPos.y + 0.01, headWorldPos.z - 0.11);
   uvs.push(0, 0.5);
   colors.push(colCoat[0], colCoat[1], colCoat[2]);
   for (let j = 0; j < circ; j++) indices.push(backIdx, j + 1, j);
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
+  return geoFromArrays(positions, colors, uvs, indices);
 }
 
 /**
- * Sculpted leaf-shaped cupped deer ear (outer chestnut edge, warm pale inner cup).
+ * Sculpted cupped leaf-shaped deer ear already baked in bind space at its bone pivot!
  */
-function buildDeerEarGeometry(side: number): THREE.BufferGeometry {
-  const len = 0.21;
-  const segs = 6;
+function buildDeerEarBindGeometry(
+  boneWorldPos: THREE.Vector3,
+  rotX: number,
+  rotY: number,
+  rotZ: number,
+  earScale: number
+): THREE.BufferGeometry {
+  const len = 0.21 * earScale;
+  const segs = 5;
   const positions: number[] = [];
   const colors: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
-  const outerCol: [number, number, number] = [0.54, 0.35, 0.21];
-  const innerCol: [number, number, number] = [0.85, 0.74, 0.64];
+  const outerCol: [number, number, number] = [0.48, 0.30, 0.17];
+  const innerCol: [number, number, number] = [0.85, 0.74, 0.63];
 
-  // Cupped double-surface leaf ear
   for (let layer = 0; layer < 2; layer++) {
     const zSign = layer === 0 ? 1 : -1;
     const col = layer === 0 ? innerCol : outerCol;
@@ -738,7 +915,7 @@ function buildDeerEarGeometry(side: number): THREE.BufferGeometry {
     for (let i = 0; i <= segs; i++) {
       const t = i / segs;
       const y = t * len;
-      const w = Math.sin(Math.pow(t, 0.78) * Math.PI) * 0.072 * (1.0 - t * 0.15) + 0.008 * (1 - t);
+      const w = Math.sin(Math.pow(t, 0.78) * Math.PI) * 0.072 * earScale * (1.0 - t * 0.15) + 0.008 * (1 - t);
       const cup = Math.sin(t * Math.PI) * (layer === 0 ? 0.018 : -0.012);
       positions.push(-w, y, cup + zSign * 0.004, 0, y, cup + zSign * 0.022, w, y, cup + zSign * 0.004);
       uvs.push(0, t, 0.5, t, 1, t);
@@ -756,104 +933,39 @@ function buildDeerEarGeometry(side: number): THREE.BufferGeometry {
       }
     }
   }
-  // Flip side if needed so natural slight cup tilts outward
-  if (side < 0) {
-    const idx = geoFromArrays(positions, colors, uvs, indices);
-    return idx;
-  }
-  return geoFromArrays(positions, colors, uvs, indices);
-}
 
-function geoFromArrays(
-  positions: number[],
-  colors: number[],
-  uvs: number[],
-  indices: number[]
-): THREE.BufferGeometry {
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
+  const geo = geoFromArrays(positions, colors, uvs, indices);
+  geo.rotateX(rotX);
+  geo.rotateY(rotY);
+  geo.rotateZ(rotZ);
+  geo.translate(boneWorldPos.x, boneWorldPos.y, boneWorldPos.z);
   return geo;
 }
 
 /**
- * Sculpted organic curving branching alpine red deer antlers (smooth swept beams + 3 tapering branching tines per side,
- * merged into a SINGLE 1-Draw-Call antler geometry!).
+ * Sculpted muscular upper deer leg baked in bind space (attached to upper leg bone).
  */
-function buildBranchingAntlersGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  const burrCol: [number, number, number] = [0.46, 0.39, 0.31]; // rugged dark burr base
-  const midCol: [number, number, number] = [0.68, 0.61, 0.50]; // weathered alpine bone
-  const tipCol: [number, number, number] = [0.86, 0.82, 0.74]; // polished ivory tips
-
-  for (const s of [-1, 1]) {
-    // Main sweeping beam: rises from pedicle, sweeps back & out, then curves gracefully forward & up!
-    const mainCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(s * 0.08, 0.09, -0.02),
-      new THREE.Vector3(s * 0.16, 0.22, -0.11),
-      new THREE.Vector3(s * 0.26, 0.37, -0.14),
-      new THREE.Vector3(s * 0.32, 0.51, -0.04),
-      new THREE.Vector3(s * 0.28, 0.64, 0.10),
-      new THREE.Vector3(s * 0.20, 0.72, 0.20),
-    ]);
-    parts.push(buildTaperedTube(mainCurve, 10, 6, 0.025, 0.009, burrCol, tipCol));
-
-    // Brow tine curving forward over forehead
-    const browCurve = new THREE.CatmullRomCurve3([
-      mainCurve.getPoint(0.18),
-      new THREE.Vector3(s * 0.15, 0.22, 0.08),
-      new THREE.Vector3(s * 0.13, 0.31, 0.18),
-      new THREE.Vector3(s * 0.11, 0.38, 0.24),
-    ]);
-    parts.push(buildTaperedTube(browCurve, 6, 5, 0.016, 0.006, midCol, tipCol));
-
-    // Middle trez tine sweeping upward & slightly inward
-    const trezCurve = new THREE.CatmullRomCurve3([
-      mainCurve.getPoint(0.55),
-      new THREE.Vector3(s * 0.27, 0.52, 0.02),
-      new THREE.Vector3(s * 0.22, 0.63, 0.09),
-      new THREE.Vector3(s * 0.17, 0.70, 0.12),
-    ]);
-    parts.push(buildTaperedTube(trezCurve, 6, 5, 0.014, 0.006, midCol, tipCol));
-
-    // Royal crown fork branching upward from upper beam
-    const crownCurve = new THREE.CatmullRomCurve3([
-      mainCurve.getPoint(0.76),
-      new THREE.Vector3(s * 0.34, 0.61, -0.06),
-      new THREE.Vector3(s * 0.36, 0.72, 0.01),
-      new THREE.Vector3(s * 0.33, 0.80, 0.08),
-    ]);
-    parts.push(buildTaperedTube(crownCurve, 6, 5, 0.012, 0.005, midCol, tipCol));
-  }
-
-  return mergeColoredGeometries(parts);
-}
-
-/**
- * Sculpted muscular upper deer leg (foreleg shoulder or hindleg haunch tapering cleanly to knee/hock joint).
- */
-function buildUpperLegGeometry(isFront: boolean, isBuck: boolean): THREE.BufferGeometry {
+function buildUpperLegBindGeometry(
+  isFront: boolean,
+  isBuck: boolean,
+  pivot: THREE.Vector3
+): THREE.BufferGeometry {
   const len = isFront ? 0.40 : 0.42;
-  const topR = isFront ? (isBuck ? 0.082 : 0.068) : (isBuck ? 0.108 : 0.092);
-  const botR = 0.044;
-  const geo = new THREE.CylinderGeometry(botR, topR, len, 8, 3);
+  const topR = isFront ? (isBuck ? 0.084 : 0.070) : (isBuck ? 0.112 : 0.094);
+  const botR = 0.045;
+  const geo = new THREE.CylinderGeometry(botR, topR, len, 7, 3);
   geo.translate(0, -len * 0.48, 0.0);
-  // Slight anatomical muscle curve on haunch / shoulder
   const pos = geo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const y = pos.getY(i);
     const t = THREE.MathUtils.clamp(-y / len, 0, 1);
-    const bulge = Math.sin(t * Math.PI) * (isFront ? 0.015 : 0.032);
+    const bulge = Math.sin(t * Math.PI) * (isFront ? 0.016 : 0.034);
     pos.setZ(i, pos.getZ(i) + bulge * (isFront ? 1 : -1));
   }
   geo.computeVertexNormals();
-
-  const topCol: [number, number, number] = isBuck ? [0.56, 0.34, 0.19] : [0.61, 0.40, 0.25];
-  const lowCol: [number, number, number] = [0.38, 0.24, 0.15];
-  return paintGeometryColor(geo, (_x, y) => {
+  const topCol: [number, number, number] = isBuck ? [0.50, 0.30, 0.17] : [0.56, 0.36, 0.21];
+  const lowCol: [number, number, number] = [0.34, 0.21, 0.13];
+  paintGeometryColor(geo, (_x, y) => {
     const t = THREE.MathUtils.clamp(-y / len, 0, 1);
     return [
       THREE.MathUtils.lerp(topCol[0], lowCol[0], t),
@@ -861,194 +973,255 @@ function buildUpperLegGeometry(isFront: boolean, isBuck: boolean): THREE.BufferG
       THREE.MathUtils.lerp(topCol[2], lowCol[2], t),
     ];
   });
+  geo.translate(pivot.x, pivot.y, pivot.z);
+  return geo;
 }
 
 /**
- * Slender anatomical lower deer leg (cannon bone + subtle fetlock + dark cloven hoof merged via vertex colors -> 1 DC!).
+ * Slender anatomical lower deer leg + dark cloven hoof baked in bind space (attached to lower leg bone).
  */
-function buildLowerLegGeometry(isFront: boolean): THREE.BufferGeometry {
-  const shinLen = isFront ? 0.41 : 0.40;
-  // Upper cannon bone
-  const shinGeo = new THREE.CylinderGeometry(0.025, 0.040, shinLen - 0.06, 7, 2);
+function buildLowerLegBindGeometry(
+  isFront: boolean,
+  kneeWorldPos: THREE.Vector3
+): THREE.BufferGeometry {
+  const shinLen = isFront ? 0.42 : 0.41;
+  const shinGeo = new THREE.CylinderGeometry(0.026, 0.041, shinLen - 0.06, 6, 2);
   shinGeo.translate(0, -(shinLen - 0.06) * 0.5, 0);
   paintGeometryColor(shinGeo, (_x, y) => {
     const t = THREE.MathUtils.clamp(-y / shinLen, 0, 1);
-    const r = THREE.MathUtils.lerp(0.36, 0.22, t);
-    const g = THREE.MathUtils.lerp(0.23, 0.15, t);
-    const b = THREE.MathUtils.lerp(0.14, 0.10, t);
-    return [r, g, b];
+    return [
+      THREE.MathUtils.lerp(0.32, 0.20, t),
+      THREE.MathUtils.lerp(0.20, 0.13, t),
+      THREE.MathUtils.lerp(0.12, 0.09, t),
+    ];
   });
 
-  // Dark cloven hoof (tapered subtly forward at toe!)
-  const hoofGeo = new THREE.CylinderGeometry(0.030, 0.040, 0.095, 7);
+  const hoofGeo = new THREE.CylinderGeometry(0.031, 0.041, 0.095, 6);
   hoofGeo.translate(0, -shinLen + 0.04, 0.015);
-  paintGeometryColor(hoofGeo, () => [0.12, 0.10, 0.09]);
+  paintGeometryColor(hoofGeo, () => [0.11, 0.09, 0.08]);
 
-  return mergeColoredGeometries([shinGeo, hoofGeo]);
+  const merged = mergeColoredGeometries([shinGeo, hoofGeo]);
+  merged.translate(kneeWorldPos.x, kneeWorldPos.y, kneeWorldPos.z);
+  return merged;
 }
 
 /**
- * Builds a sleek, anatomically sculpted Alpine Red Deer (buck/stag or doe/hind) with:
- * - Fur-grain PBR coat (albedo + subtle normal + roughness) & anatomical coat markings (dorsal stripe, pale belly & buff rump)
- * - Organic curving branching antlers on stags
- * - Slender articulated multi-segment legs with knee/hock joints & dark hooves
- * - Cleanly batched per body part (ONLY 3 shadow-casting meshes per deer — zero 30-sphere bloat!)
+ * Builds a sleek, anatomically sculpted Alpine Red Deer using THREE.SkinnedMesh + 14-bone Skeleton!
+ * Draw Call Budget per deer:
+ * - Doe: 2 DC (1 skinned fur coat+legs+hooves + 1 skinned glossy eyes/nose; castShadow = false!)
+ * - Buck: 3 DC (fur coat+legs+hooves + glossy eyes/nose + branching antlers; castShadow = false!)
+ * - Shared across ALL 6 deer: 1 DC InstancedMesh grounded contact shadow!
  */
 export function createAlpineDeer(
   entity: WildlifeEntity,
+  isBuck: boolean,
   rng: () => number,
   palette: DeerSharedPalette
 ): { group: THREE.Group; rig: DeerRig } {
   const root = new THREE.Group();
   root.name = `Deer_${entity.id}`;
-
-  const isBuck = rng() > 0.46;
-  const baseScale = isBuck ? 0.88 + rng() * 0.07 : 0.78 + rng() * 0.06;
-  root.scale.setScalar(baseScale);
+  const baseScale = isBuck ? 0.87 + rng() * 0.07 : 0.78 + rng() * 0.06;
 
   const bodyGroup = new THREE.Group();
   root.add(bodyGroup);
 
-  // 1. Sculpted continuous lofted torso (1 Draw Call, castShadow = TRUE)
-  const torsoGeo = buildDeerTorsoGeometry(isBuck);
-  const torso = new THREE.Mesh(torsoGeo, palette.coat);
-  torso.castShadow = true;
-  torso.receiveShadow = true;
-  bodyGroup.add(torso);
+  // Build 14-bone anatomical hierarchy at origin & unit scale BEFORE binding!
+  const pelvisBone = new THREE.Bone();
+  pelvisBone.name = 'pelvis';
+  pelvisBone.position.set(0, 0, 0);
 
-  // 2. Sculpted expressive white-flagged alpine tail (1 Draw Call, castShadow = FALSE)
-  const tailGeo = new THREE.ConeGeometry(0.055, 0.22, 7);
-  tailGeo.rotateX(Math.PI - 0.55);
-  tailGeo.translate(0, -0.09, -0.04);
-  paintGeometryColor(tailGeo, (_x, y) => {
-    // Pale buff underside + darker dorsal stripe on top of tail
-    return y < -0.08 ? [0.88, 0.80, 0.67] : [0.42, 0.27, 0.17];
-  });
-  const tail = new THREE.Mesh(tailGeo, palette.coat);
-  tail.position.set(0, 1.03, -0.63);
-  tail.castShadow = false;
-  tail.receiveShadow = true;
-  bodyGroup.add(tail);
+  const neckRestPos = new THREE.Vector3(0, 1.00, 0.36);
+  const neckBone = new THREE.Bone();
+  neckBone.name = 'neck';
+  neckBone.position.copy(neckRestPos);
+  pelvisBone.add(neckBone);
 
-  // 3. Graceful sloping neck (1 Draw Call, castShadow = TRUE)
-  const neckGroup = new THREE.Group();
-  neckGroup.position.set(0, 1.01, 0.43);
-  bodyGroup.add(neckGroup);
+  const headLocalOffset = new THREE.Vector3(0, 0.29, 0.25);
+  const headRestPos = new THREE.Vector3().copy(neckRestPos).add(headLocalOffset);
+  const headBone = new THREE.Bone();
+  headBone.name = 'head';
+  headBone.position.copy(headLocalOffset);
+  neckBone.add(headBone);
 
-  const neck = new THREE.Mesh(buildDeerNeckGeometry(isBuck), palette.coat);
-  neck.castShadow = true;
-  neck.receiveShadow = true;
-  neckGroup.add(neck);
+  const earLLocal = new THREE.Vector3(-0.10, 0.10, -0.05);
+  const earLRestRot = { x: -0.18, y: -0.25, z: 0.68 };
+  const earLBone = new THREE.Bone();
+  earLBone.name = 'earL';
+  earLBone.position.copy(earLLocal);
+  earLBone.rotation.set(earLRestRot.x, earLRestRot.y, earLRestRot.z);
+  headBone.add(earLBone);
 
-  // 4. Sculpted elongated head (1 Draw Call, castShadow = TRUE) + dark wet eyes & nose (1 DC)
-  const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.47, 0.23);
-  neckGroup.add(headGroup);
+  const earRLocal = new THREE.Vector3(0.10, 0.10, -0.05);
+  const earRRestRot = { x: -0.18, y: 0.25, z: -0.68 };
+  const earRBone = new THREE.Bone();
+  earRBone.name = 'earR';
+  earRBone.position.copy(earRLocal);
+  earRBone.rotation.set(earRRestRot.x, earRRestRot.y, earRRestRot.z);
+  headBone.add(earRBone);
 
-  const headMesh = new THREE.Mesh(buildDeerHeadGeometry(isBuck), palette.coat);
-  headMesh.castShadow = true;
-  headMesh.receiveShadow = true;
-  headGroup.add(headMesh);
+  const tailRestPos = new THREE.Vector3(0, 1.02, -0.62);
+  const tailBone = new THREE.Bone();
+  tailBone.name = 'tail';
+  tailBone.position.copy(tailRestPos);
+  pelvisBone.add(tailBone);
 
-  // Merged dark glossy eyes + wet dark nose pad (1 Draw Call!)
-  const noseGeo = new THREE.SphereGeometry(0.036, 8, 6);
-  noseGeo.scale(1.08, 0.85, 0.95);
-  noseGeo.translate(0, -0.032, 0.385);
-  const eyeLGeo = new THREE.SphereGeometry(0.024, 7, 6);
-  eyeLGeo.scale(0.85, 1.0, 1.15);
-  eyeLGeo.translate(-0.108, 0.042, 0.125);
-  const eyeRGeo = new THREE.SphereGeometry(0.024, 7, 6);
-  eyeRGeo.scale(0.85, 1.0, 1.15);
-  eyeRGeo.translate(0.108, 0.042, 0.125);
-  const darkDetailsGeo = mergeColoredGeometries([noseGeo, eyeLGeo, eyeRGeo]);
-  const darkDetails = new THREE.Mesh(darkDetailsGeo, palette.dark);
-  darkDetails.castShadow = false;
-  headGroup.add(darkDetails);
-
-  // 5. Sculpted leaf-shaped cupped swiveling ears (2 Draw Calls, castShadow = FALSE)
-  const earScale = isBuck ? 0.95 : 1.14; // Does have slightly larger, more delicate alert ears!
-  const earL = new THREE.Mesh(buildDeerEarGeometry(-1), palette.coat);
-  earL.position.set(-0.10, 0.10, -0.05);
-  earL.rotation.set(-0.18, -0.25, 0.68);
-  earL.scale.setScalar(earScale);
-  earL.castShadow = false;
-  headGroup.add(earL);
-
-  const earR = new THREE.Mesh(buildDeerEarGeometry(1), palette.coat);
-  earR.position.set(0.10, 0.10, -0.05);
-  earR.rotation.set(-0.18, 0.25, -0.68);
-  earR.scale.setScalar(earScale);
-  earR.castShadow = false;
-  headGroup.add(earR);
-
-  // 6. Organic curving branching antlers on stags/bucks (1 merged Draw Call, castShadow = FALSE)
-  if (isBuck) {
-    const antlers = new THREE.Mesh(buildBranchingAntlersGeometry(), palette.antler);
-    antlers.scale.set(0.84, 0.86, 0.86);
-    antlers.castShadow = false;
-    antlers.receiveShadow = true;
-    headGroup.add(antlers);
-  }
-
-  // 7. Four slender articulated multi-segment legs with knee/hock joints & dark cloven hooves (castShadow = FALSE!)
-  const upperFrontGeo = buildUpperLegGeometry(true, isBuck);
-  const upperHindGeo = buildUpperLegGeometry(false, isBuck);
-  const lowerFrontGeo = buildLowerLegGeometry(true);
-  const lowerHindGeo = buildLowerLegGeometry(false);
-
-  const legConfigs = [
-    { x: -0.155, y: 0.85, z: 0.31, phase: 0, side: -1, isFront: true },
-    { x: 0.155, y: 0.85, z: 0.31, phase: Math.PI, side: 1, isFront: true },
-    { x: -0.165, y: 0.87, z: -0.36, phase: Math.PI * 0.5, side: -1, isFront: false },
-    { x: 0.165, y: 0.87, z: -0.36, phase: Math.PI * 1.5, side: 1, isFront: false },
+  const legSpecs = [
+    { x: -0.155, y: 0.86, z: 0.29, len: 0.40, phase: 0, side: -1, isFront: true },
+    { x: 0.155, y: 0.86, z: 0.29, len: 0.40, phase: Math.PI, side: 1, isFront: true },
+    { x: -0.165, y: 0.88, z: -0.35, len: 0.42, phase: Math.PI * 0.5, side: -1, isFront: false },
+    { x: 0.165, y: 0.88, z: -0.35, len: 0.42, phase: Math.PI * 1.5, side: 1, isFront: false },
   ];
+
+  const bones: THREE.Bone[] = [pelvisBone, neckBone, headBone, earLBone, earRBone, tailBone];
   const legs: DeerRig['legs'] = [];
-  for (const lc of legConfigs) {
-    const upper = new THREE.Group();
-    upper.position.set(lc.x, lc.y, lc.z);
-    bodyGroup.add(upper);
 
-    const thighLen = lc.isFront ? 0.40 : 0.42;
-    const upperMesh = new THREE.Mesh(lc.isFront ? upperFrontGeo : upperHindGeo, palette.coat);
-    upperMesh.castShadow = false;
-    upperMesh.receiveShadow = true;
-    upper.add(upperMesh);
+  for (const lc of legSpecs) {
+    const upperBone = new THREE.Bone();
+    upperBone.position.set(lc.x, lc.y, lc.z);
+    pelvisBone.add(upperBone);
+    const upperIdx = bones.length;
+    bones.push(upperBone);
 
-    const lower = new THREE.Group();
-    lower.position.y = -thighLen;
-    upper.add(lower);
+    const lowerBone = new THREE.Bone();
+    lowerBone.position.set(0, -lc.len, 0);
+    upperBone.add(lowerBone);
+    const lowerIdx = bones.length;
+    bones.push(lowerBone);
 
-    const lowerMesh = new THREE.Mesh(lc.isFront ? lowerFrontGeo : lowerHindGeo, palette.coat);
-    lowerMesh.castShadow = false;
-    lowerMesh.receiveShadow = true;
-    lower.add(lowerMesh);
-
-    legs.push({ upper, lower, phaseOffset: lc.phase, side: lc.side, isFront: lc.isFront });
+    legs.push({
+      upperBone,
+      lowerBone,
+      phaseOffset: lc.phase,
+      side: lc.side,
+      isFront: lc.isFront,
+    });
+    void upperIdx;
+    void lowerIdx;
   }
 
-  // 8. Soft grounded contact shadow disc right beneath hooves (grounding without heavy leg shadows!)
-  const contactShadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.95 * baseScale, 1.75 * baseScale),
-    new THREE.MeshBasicMaterial({
-      map: palette.contactShadowTex,
-      transparent: true,
-      opacity: 0.46,
-      depthWrite: false,
-    })
-  );
-  contactShadow.rotation.x = -Math.PI / 2;
-  contactShadow.position.y = 0.04;
-  root.add(contactShadow);
+  bodyGroup.add(pelvisBone);
+  root.updateMatrixWorld(true);
+  const skeleton = new THREE.Skeleton(bones);
+
+  // Build bind-space body part geometries and merge by material into SkinnedMeshes!
+  const earScale = isBuck ? 0.96 : 1.12;
+  const earLWorld = new THREE.Vector3().copy(headRestPos).add(earLLocal);
+  const earRWorld = new THREE.Vector3().copy(headRestPos).add(earRLocal);
+
+  const coatParts: THREE.BufferGeometry[] = [
+    mergeColoredGeometries([buildDeerTorsoBindGeometry(isBuck)], 0),
+    mergeColoredGeometries([buildDeerNeckBindGeometry(isBuck, neckRestPos)], 1),
+    mergeColoredGeometries([buildDeerHeadBindGeometry(isBuck, headRestPos)], 2),
+    mergeColoredGeometries([buildDeerEarBindGeometry(earLWorld, earLRestRot.x, earLRestRot.y, earLRestRot.z, earScale)], 3),
+    mergeColoredGeometries([buildDeerEarBindGeometry(earRWorld, earRRestRot.x, earRRestRot.y, earRRestRot.z, earScale)], 4),
+  ];
+
+  // White-flagged alpine tail in bind space
+  const tailGeo = new THREE.ConeGeometry(0.056, 0.22, 6);
+  tailGeo.rotateX(Math.PI - 0.55);
+  tailGeo.translate(tailRestPos.x, tailRestPos.y - 0.09, tailRestPos.z - 0.04);
+  paintGeometryColor(tailGeo, (_x, y) => (y < tailRestPos.y - 0.08 ? [0.88, 0.80, 0.67] : [0.38, 0.24, 0.15]));
+  coatParts.push(mergeColoredGeometries([tailGeo], 5));
+
+  // 4 articulated 2-segment legs + dark cloven hooves (all merged into coat SkinnedMesh = 0 extra DC!)
+  for (let i = 0; i < legSpecs.length; i++) {
+    const lc = legSpecs[i];
+    const upBoneIdx = 6 + i * 2;
+    const loBoneIdx = 7 + i * 2;
+    const hipPos = new THREE.Vector3(lc.x, lc.y, lc.z);
+    const kneePos = new THREE.Vector3(lc.x, lc.y - lc.len, lc.z);
+    coatParts.push(mergeColoredGeometries([buildUpperLegBindGeometry(lc.isFront, isBuck, hipPos)], upBoneIdx));
+    coatParts.push(mergeColoredGeometries([buildLowerLegBindGeometry(lc.isFront, kneePos)], loBoneIdx));
+  }
+
+  const coatGeo = mergeColoredGeometries(coatParts);
+  const coatMesh = new THREE.SkinnedMesh(coatGeo, palette.coat);
+  coatMesh.castShadow = false; // Spec: castShadow = false on legs/antlers, soft grounded contact shadow disc!
+  coatMesh.receiveShadow = true;
+  coatMesh.frustumCulled = false;
+  coatMesh.bind(skeleton, new THREE.Matrix4());
+  root.add(coatMesh);
+
+  // Glossy dark wet eyes + wet nose pad merged into 1 SkinnedMesh (bound to head bone #2!)
+  const noseGeo = new THREE.SphereGeometry(0.036, 7, 5);
+  noseGeo.scale(1.08, 0.85, 0.95);
+  noseGeo.translate(headRestPos.x, headRestPos.y - 0.038, headRestPos.z + 0.366);
+  const eyeLGeo = new THREE.SphereGeometry(0.026, 6, 5);
+  eyeLGeo.scale(0.85, 1.0, 1.15);
+  eyeLGeo.translate(headRestPos.x - 0.116, headRestPos.y + 0.036, headRestPos.z + 0.122);
+  const eyeRGeo = new THREE.SphereGeometry(0.026, 6, 5);
+  eyeRGeo.scale(0.85, 1.0, 1.15);
+  eyeRGeo.translate(headRestPos.x + 0.116, headRestPos.y + 0.036, headRestPos.z + 0.122);
+  const detailGeo = mergeColoredGeometries([noseGeo, eyeLGeo, eyeRGeo], 2);
+  const detailMesh = new THREE.SkinnedMesh(detailGeo, palette.dark);
+  detailMesh.castShadow = false;
+  detailMesh.frustumCulled = false;
+  detailMesh.bind(skeleton, new THREE.Matrix4());
+  root.add(detailMesh);
+
+  // Organic curving branching antlers on stags/bucks (1 SkinnedMesh bound to head bone #2, castShadow = false!)
+  let antlerMesh: THREE.SkinnedMesh | null = null;
+  if (isBuck) {
+    const antlerRawParts: THREE.BufferGeometry[] = [];
+    const burrCol: [number, number, number] = [0.44, 0.37, 0.29];
+    const midCol: [number, number, number] = [0.68, 0.61, 0.50];
+    const tipCol: [number, number, number] = [0.88, 0.84, 0.76];
+    for (const s of [-1, 1]) {
+      const mainCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(s * 0.08, 0.09, -0.02),
+        new THREE.Vector3(s * 0.16, 0.22, -0.11),
+        new THREE.Vector3(s * 0.26, 0.37, -0.14),
+        new THREE.Vector3(s * 0.32, 0.50, -0.04),
+        new THREE.Vector3(s * 0.28, 0.62, 0.10),
+        new THREE.Vector3(s * 0.20, 0.70, 0.19),
+      ]);
+      antlerRawParts.push(buildTaperedTube(mainCurve, 8, 5, 0.026, 0.009, burrCol, tipCol));
+
+      const browCurve = new THREE.CatmullRomCurve3([
+        mainCurve.getPoint(0.18),
+        new THREE.Vector3(s * 0.15, 0.22, 0.08),
+        new THREE.Vector3(s * 0.13, 0.31, 0.18),
+        new THREE.Vector3(s * 0.11, 0.37, 0.23),
+      ]);
+      antlerRawParts.push(buildTaperedTube(browCurve, 5, 4, 0.016, 0.006, midCol, tipCol));
+
+      const trezCurve = new THREE.CatmullRomCurve3([
+        mainCurve.getPoint(0.55),
+        new THREE.Vector3(s * 0.27, 0.51, 0.02),
+        new THREE.Vector3(s * 0.22, 0.61, 0.09),
+        new THREE.Vector3(s * 0.17, 0.68, 0.12),
+      ]);
+      antlerRawParts.push(buildTaperedTube(trezCurve, 5, 4, 0.014, 0.006, midCol, tipCol));
+
+      const crownCurve = new THREE.CatmullRomCurve3([
+        mainCurve.getPoint(0.76),
+        new THREE.Vector3(s * 0.34, 0.59, -0.06),
+        new THREE.Vector3(s * 0.36, 0.70, 0.01),
+        new THREE.Vector3(s * 0.33, 0.77, 0.08),
+      ]);
+      antlerRawParts.push(buildTaperedTube(crownCurve, 5, 4, 0.012, 0.005, midCol, tipCol));
+    }
+    const antlerGeo = mergeColoredGeometries(antlerRawParts, 2);
+    antlerGeo.scale(0.84, 0.84, 0.84);
+    antlerGeo.translate(headRestPos.x, headRestPos.y, headRestPos.z);
+    antlerMesh = new THREE.SkinnedMesh(antlerGeo, palette.antler);
+    antlerMesh.castShadow = false;
+    antlerMesh.receiveShadow = true;
+    antlerMesh.frustumCulled = false;
+    antlerMesh.bind(skeleton, new THREE.Matrix4());
+    root.add(antlerMesh);
+  }
+
+  // Apply scale & spawn transform AFTER bind!
+  root.scale.setScalar(baseScale);
 
   const rig: DeerRig = {
     root,
     bodyGroup,
-    neckGroup,
-    headGroup,
-    earL,
-    earR,
-    tail,
-    contactShadow,
+    bones,
+    coatMesh,
+    detailMesh,
+    antlerMesh,
     legs,
     fleeTargetAngle: entity.rotationY,
     wanderTimer: 2.5 + rng() * 4.5,
@@ -1056,64 +1229,53 @@ export function createAlpineDeer(
     turnRate: 0,
     hoofStepTimer: 0.2 + rng() * 0.2,
     fleeDuration: 0,
+    startleFleeTimer: 0,
     isBuck,
     baseScale,
+    neckRestPos,
+    headRestPos,
+    deadRoll: 0,
   };
 
   return { group: root, rig };
 }
 
 // ============================================================================
-// SLEEK FEATHERED MOUNTAIN BIRDS (GOLDEN EAGLES & ALPINE CHOUGHS)
+// SLEEK FEATHERED MOUNTAIN BIRDS — 2 INSTANCED MESHES TOTAL FOR ALL 9 BIRDS!
 // ============================================================================
 
-/**
- * Sculpted streamlined avian torso, raptor/corvid head, beak, and swept tapered feathered tail (1 merged mesh!).
- */
-function buildBirdBodyGeometry(isEagle: boolean): THREE.BufferGeometry {
+function buildInstancedBirdBodyGeometry(): THREE.BufferGeometry {
+  // Neutral white-to-feather-shaded body so per-instance setColorAt tints Golden Eagles vs Alpine Choughs cleanly!
   const parts: THREE.BufferGeometry[] = [];
-  const bodyCol: [number, number, number] = isEagle ? [0.32, 0.22, 0.15] : [0.14, 0.17, 0.21];
-  const accentCol: [number, number, number] = isEagle ? [0.76, 0.66, 0.50] : [0.20, 0.24, 0.29];
-  const beakCol: [number, number, number] = isEagle ? [0.88, 0.64, 0.22] : [0.24, 0.24, 0.26];
 
-  // Sleek teardrop aerodynamic fuselage
-  const body = new THREE.SphereGeometry(1, 10, 8);
-  body.scale(isEagle ? 0.088 : 0.068, isEagle ? 0.082 : 0.065, isEagle ? 0.28 : 0.21);
+  const body = new THREE.SphereGeometry(1, 9, 7);
+  body.scale(0.082, 0.076, 0.27);
   body.rotateX(-0.1);
   paintGeometryColor(body, (_x, y, z) => {
-    // Lighter tawny-golden nape & breast accent on golden eagle
-    const nape = THREE.MathUtils.smoothstep(z, 0.04, 0.24) * (y > 0 ? 0.7 : 0.4);
-    return [
-      THREE.MathUtils.lerp(bodyCol[0], accentCol[0], nape),
-      THREE.MathUtils.lerp(bodyCol[1], accentCol[1], nape),
-      THREE.MathUtils.lerp(bodyCol[2], accentCol[2], nape),
-    ];
+    const shade = 0.78 + (y > 0 ? 0.16 : -0.06) + THREE.MathUtils.smoothstep(z, 0.05, 0.22) * 0.12;
+    return [shade, shade, shade];
   });
   parts.push(body);
 
-  // Sculpted streamlined avian head
-  const head = new THREE.SphereGeometry(isEagle ? 0.068 : 0.052, 8, 6);
-  head.scale(0.9, 0.88, 1.25);
-  head.translate(0, isEagle ? 0.055 : 0.042, isEagle ? 0.25 : 0.19);
-  paintGeometryColor(head, () => accentCol);
+  const head = new THREE.SphereGeometry(0.062, 7, 5);
+  head.scale(0.9, 0.88, 1.24);
+  head.translate(0, 0.052, 0.24);
+  paintGeometryColor(head, () => [1.0, 0.98, 0.95]);
   parts.push(head);
 
-  // Hooked raptor beak / sleek corvid beak
-  const beak = new THREE.ConeGeometry(isEagle ? 0.026 : 0.018, isEagle ? 0.105 : 0.082, 6);
+  const beak = new THREE.ConeGeometry(0.022, 0.10, 5);
   beak.rotateX(Math.PI * 0.55);
-  beak.translate(0, isEagle ? 0.042 : 0.032, isEagle ? 0.34 : 0.25);
-  paintGeometryColor(beak, () => beakCol);
+  beak.translate(0, 0.038, 0.33);
+  paintGeometryColor(beak, () => [0.95, 0.78, 0.42]);
   parts.push(beak);
 
-  // Swept tapered fanned tail silhouette (5 overlapping sleek tail feathers!)
-  const tailLen = isEagle ? 0.30 : 0.22;
-  const tailW = isEagle ? 0.048 : 0.036;
+  // 5 fanned tail feathers
   for (let k = -2; k <= 2; k++) {
-    const fGeo = new THREE.BoxGeometry(tailW, 0.01, tailLen * (1.0 - Math.abs(k) * 0.1));
+    const fGeo = new THREE.BoxGeometry(0.044, 0.01, 0.27 * (1.0 - Math.abs(k) * 0.1));
     fGeo.rotateY(k * 0.13);
-    fGeo.translate(k * tailW * 0.85, 0.01, -(isEagle ? 0.27 : 0.20) - tailLen * 0.35);
-    const shade = 1.0 - Math.abs(k) * 0.06;
-    paintGeometryColor(fGeo, () => [accentCol[0] * shade, accentCol[1] * shade, accentCol[2] * shade]);
+    fGeo.translate(k * 0.038, 0.01, -0.35);
+    const shade = 0.72 + (2 - Math.abs(k)) * 0.06;
+    paintGeometryColor(fGeo, () => [shade, shade, shade]);
     parts.push(fGeo);
   }
 
@@ -1121,118 +1283,111 @@ function buildBirdBodyGeometry(isEagle: boolean): THREE.BufferGeometry {
 }
 
 /**
- * Sleek swept curved feathered wing with cambered covert arch & splayed curved primary feathers!
- * Replaces boxy rectangular planks completely (1 Draw Call per wing!).
+ * Merged BOTH-WINGS feathered geometry (left + right swept cambered wings in ONE BufferGeometry!)
+ * animated smoothly on GPU via aWingFlap InstancedBufferAttribute -> ONLY 1 Draw Call for all 9 birds!
  */
-function buildFeatheredWingGeometry(side: number, isEagle: boolean): THREE.BufferGeometry {
+function buildInstancedBirdWingsGeometry(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const innerSpan = isEagle ? 0.44 : 0.32;
-  const outerSpan = isEagle ? 0.48 : 0.36;
+  const innerSpan = 0.42;
+  const outerSpan = 0.46;
 
-  const covertCol: [number, number, number] = isEagle ? [0.36, 0.25, 0.17] : [0.16, 0.19, 0.24];
-  const primaryCol: [number, number, number] = isEagle ? [0.21, 0.15, 0.11] : [0.11, 0.13, 0.17];
-
-  // 1. Continuous smoothly arched airfoil inner wing covert (swept curved, tapered trailing edge!)
-  const innerGeo = new THREE.BufferGeometry();
-  const inX = 5;
-  const inZ = 3;
-  const pos: number[] = [];
-  const col: number[] = [];
-  const uv: number[] = [];
-  const idx: number[] = [];
-  for (let ix = 0; ix <= inX; ix++) {
-    const u = ix / inX; // 0 at shoulder root, 1 at wrist
-    const x = side * (u * innerSpan);
-    const camberY = Math.sin(u * Math.PI * 0.9) * (isEagle ? 0.065 : 0.048) + u * 0.02;
-    const leadZ = 0.13 - u * 0.04;
-    const trailZ = -0.21 + u * 0.04;
-    for (let iz = 0; iz <= inZ; iz++) {
-      const v = iz / inZ; // 0 leading edge, 1 trailing edge
-      const z = THREE.MathUtils.lerp(leadZ, trailZ, v);
-      const y = camberY * (1.0 - v * 0.55);
-      pos.push(x, y, z);
-      uv.push(u, v);
-      const shade = 1.0 - v * 0.22 - u * 0.12;
-      col.push(covertCol[0] * shade, covertCol[1] * shade, covertCol[2] * shade);
+  for (const side of [-1, 1]) {
+    // 1. Arched airfoil inner covert
+    const innerGeo = new THREE.BufferGeometry();
+    const inX = 4;
+    const inZ = 2;
+    const pos: number[] = [];
+    const col: number[] = [];
+    const uv: number[] = [];
+    const idx: number[] = [];
+    for (let ix = 0; ix <= inX; ix++) {
+      const u = ix / inX;
+      const x = side * (0.05 + u * innerSpan);
+      const camberY = Math.sin(u * Math.PI * 0.9) * 0.058 + u * 0.02;
+      const leadZ = 0.13 - u * 0.04;
+      const trailZ = -0.20 + u * 0.04;
+      for (let iz = 0; iz <= inZ; iz++) {
+        const v = iz / inZ;
+        const z = THREE.MathUtils.lerp(leadZ, trailZ, v);
+        const y = camberY * (1.0 - v * 0.55);
+        pos.push(x, y, z);
+        uv.push(u, v);
+        const shade = 0.92 - v * 0.22 - u * 0.10;
+        col.push(shade, shade, shade);
+      }
     }
-  }
-  const stride = inZ + 1;
-  for (let ix = 0; ix < inX; ix++) {
-    for (let iz = 0; iz < inZ; iz++) {
-      const a = ix * stride + iz;
-      const b = a + 1;
-      const c = a + stride;
-      const d = c + 1;
-      if (side > 0) idx.push(a, b, c, b, d, c);
-      else idx.push(a, c, b, b, c, d);
+    const stride = inZ + 1;
+    for (let ix = 0; ix < inX; ix++) {
+      for (let iz = 0; iz < inZ; iz++) {
+        const a = ix * stride + iz;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        if (side > 0) idx.push(a, b, c, b, d, c);
+        else idx.push(a, c, b, b, c, d);
+      }
     }
-  }
-  innerGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  innerGeo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  innerGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-  innerGeo.setIndex(idx);
-  innerGeo.computeVertexNormals();
-  parts.push(innerGeo);
+    innerGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    innerGeo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    innerGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    innerGeo.setIndex(idx);
+    innerGeo.computeVertexNormals();
+    parts.push(innerGeo);
 
-  // 2. Swept curved splayed primary flight feathers fanning cleanly from wrist to tapered wingtips!
-  const featherCount = 7;
-  for (let i = 0; i < featherCount; i++) {
-    const f = i / (featherCount - 1); // 0 = innermost secondary, 1 = outermost primary tip
-    const featherLen = outerSpan * (1.08 - Math.pow(Math.abs(f - 0.45), 1.6) * 0.62);
-    const featherWidth = (isEagle ? 0.056 : 0.042) * (1.0 - f * 0.28);
-    const baseX = side * (innerSpan * (0.32 + f * 0.72));
-    const baseY = Math.sin((0.45 + f * 0.55) * Math.PI * 0.85) * (isEagle ? 0.06 : 0.045) + 0.015;
-    const baseZ = 0.04 - f * 0.11;
+    // 2. Swept curved primary flight feathers
+    const featherCount = 6;
+    for (let i = 0; i < featherCount; i++) {
+      const f = i / (featherCount - 1);
+      const featherLen = outerSpan * (1.08 - Math.pow(Math.abs(f - 0.45), 1.6) * 0.60);
+      const featherWidth = 0.050 * (1.0 - f * 0.26);
+      const baseX = side * (0.05 + innerSpan * (0.32 + f * 0.70));
+      const baseY = Math.sin((0.45 + f * 0.55) * Math.PI * 0.85) * 0.055 + 0.015;
+      const baseZ = 0.04 - f * 0.10;
 
-    // Curved tapered feather silhouette (custom 4-segment diamond-blade feather!)
-    const fGeo = new THREE.BufferGeometry();
-    const pArr: number[] = [
-      0, 0, featherWidth * 0.45,
-      side * featherLen * 0.45, 0.018, featherWidth * 0.55,
-      side * featherLen, -0.025, 0,
-      side * featherLen * 0.45, 0.012, -featherWidth * 0.65,
-    ];
-    const shade = 0.88 + (1.0 - f) * 0.18;
-    const cArr: number[] = [
-      covertCol[0] * shade, covertCol[1] * shade, covertCol[2] * shade,
-      primaryCol[0] * 1.15, primaryCol[1] * 1.15, primaryCol[2] * 1.15,
-      primaryCol[0] * 0.85, primaryCol[1] * 0.85, primaryCol[2] * 0.85,
-      primaryCol[0], primaryCol[1], primaryCol[2],
-    ];
-    const uvArr = [0, 0, 0.5, 0, 1, 0.5, 0.5, 1];
-    const iArr = side > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2];
-    fGeo.setAttribute('position', new THREE.Float32BufferAttribute(pArr, 3));
-    fGeo.setAttribute('color', new THREE.Float32BufferAttribute(cArr, 3));
-    fGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
-    fGeo.setIndex(iArr);
-    fGeo.translate(baseX, baseY, baseZ);
-    // Sweep feathers progressively backward toward trailing tip!
-    fGeo.rotateY(side * -(0.12 + f * 0.42));
-    fGeo.computeVertexNormals();
-    parts.push(fGeo);
+      const fGeo = new THREE.BufferGeometry();
+      const pArr = [
+        0, 0, featherWidth * 0.45,
+        side * featherLen * 0.45, 0.018, featherWidth * 0.55,
+        side * featherLen, -0.024, 0,
+        side * featherLen * 0.45, 0.012, -featherWidth * 0.65,
+      ];
+      const shade = 0.76 + (1.0 - f) * 0.22;
+      const cArr = [
+        shade * 1.04, shade * 1.04, shade * 1.04,
+        shade * 0.94, shade * 0.94, shade * 0.94,
+        shade * 0.72, shade * 0.72, shade * 0.72,
+        shade * 0.86, shade * 0.86, shade * 0.86,
+      ];
+      const uvArr = [0, 0, 0.5, 0, 1, 0.5, 0.5, 1];
+      const iArr = side > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2];
+      fGeo.setAttribute('position', new THREE.Float32BufferAttribute(pArr, 3));
+      fGeo.setAttribute('color', new THREE.Float32BufferAttribute(cArr, 3));
+      fGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
+      fGeo.setIndex(iArr);
+      fGeo.translate(baseX, baseY, baseZ);
+      fGeo.rotateY(side * -(0.12 + f * 0.42));
+      fGeo.computeVertexNormals();
+      parts.push(fGeo);
+    }
   }
 
   return mergeColoredGeometries(parts);
 }
 
 /**
- * Builds a sleek feathered Alpine Golden Eagle or Alpine Chough / Corvid!
- * Only 3 Draw Calls per bird, castShadow = false, ready for soaring & bow hunting!
+ * Builds the 2-Draw-Call InstancedMesh flock for ALL 9 Golden Eagles & Alpine Choughs!
+ * Down from 27 Draw Calls -> EXACTLY 2 Draw Calls (body + GPU-flapping wings)!
  */
-export function createMountainBird(
-  entity: WildlifeEntity,
-  index: number,
-  terrain: ITerrainSystem,
-  rng: () => number
-): { group: THREE.Group; rig: BirdRig } {
-  const root = new THREE.Group();
-  root.name = `Bird_${entity.id}`;
+export function createBirdInstancedFlock(count: number): BirdInstancedFlock {
+  const bodyGeo = buildInstancedBirdBodyGeometry();
+  const wingsGeo = buildInstancedBirdWingsGeometry();
 
-  const isEagle = index < 4;
-  const size = isEagle ? 1.12 : 0.76;
-  root.scale.setScalar(size);
+  const wingFlapArr = new Float32Array(count);
+  const wingFlapAttr = new THREE.InstancedBufferAttribute(wingFlapArr, 1);
+  wingFlapAttr.setUsage(THREE.DynamicDrawUsage);
+  wingsGeo.setAttribute('aWingFlap', wingFlapAttr);
 
-  const plumageMat = new THREE.MeshStandardMaterial({
+  const bodyMaterial = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     vertexColors: true,
     roughness: 0.80,
@@ -1241,26 +1396,104 @@ export function createMountainBird(
     side: THREE.DoubleSide,
   });
 
-  const body = new THREE.Mesh(buildBirdBodyGeometry(isEagle), plumageMat);
-  body.castShadow = false;
-  root.add(body);
+  const wingMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    roughness: 0.80,
+    metalness: 0.04,
+    envMapIntensity: 0.85,
+    side: THREE.DoubleSide,
+  });
 
-  const wingL = new THREE.Mesh(buildFeatheredWingGeometry(-1, isEagle), plumageMat);
-  wingL.position.set(isEagle ? -0.06 : -0.045, 0.03, 0.04);
-  wingL.castShadow = false;
-  const wingR = new THREE.Mesh(buildFeatheredWingGeometry(1, isEagle), plumageMat);
-  wingR.position.set(isEagle ? 0.06 : 0.045, 0.03, 0.04);
-  wingR.castShadow = false;
-  root.add(wingL, wingR);
+  // GPU wing-beat animation around shoulder hinges (±0.055, 0.03, 0.04) per instance!
+  wingMaterial.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aWingFlap;')
+      .replace(
+        '#include <beginnormal_vertex>',
+        /* glsl */ `
+          #include <beginnormal_vertex>
+          float wSideN = position.x >= 0.0 ? 1.0 : -1.0;
+          float wAngN = wSideN * aWingFlap;
+          float wCosN = cos(wAngN);
+          float wSinN = sin(wAngN);
+          vec2 nXY = vec2(objectNormal.x * wCosN - objectNormal.y * wSinN, objectNormal.x * wSinN + objectNormal.y * wCosN);
+          objectNormal.xy = nXY;
+        `
+      )
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+          vec3 transformed = vec3(position);
+          float wSide = position.x >= 0.0 ? 1.0 : -1.0;
+          float pivotX = wSide * 0.055;
+          float dx = position.x - pivotX;
+          float dy = position.y - 0.03;
+          float spanNorm = clamp((abs(position.x) - 0.055) / 0.85, 0.0, 1.0);
+          float wAng = wSide * (aWingFlap - aWingFlap * aWingFlap * 0.08 * spanNorm);
+          float wCos = cos(wAng);
+          float wSin = sin(wAng);
+          transformed.x = pivotX + (dx * wCos - dy * wSin);
+          transformed.y = 0.03 + (dx * wSin + dy * wCos) - abs(aWingFlap) * 0.03 * spanNorm * spanNorm;
+        `
+      );
+  };
+  wingMaterial.customProgramCacheKey = () => 'alpine_bird_instanced_wings_v3';
 
-  // Thermal soaring anchors around Mirrorwater Tarn, Frostspire Summit & valley ridges
-  // Mix lower huntable heights (12..21m) & high ridge soaring (22..42m) so skilled archers can hunt birds!
+  const bodyInstanced = new THREE.InstancedMesh(bodyGeo, bodyMaterial, count);
+  bodyInstanced.frustumCulled = false;
+  bodyInstanced.castShadow = false;
+
+  const wingsInstanced = new THREE.InstancedMesh(wingsGeo, wingMaterial, count);
+  wingsInstanced.frustumCulled = false;
+  wingsInstanced.castShadow = false;
+
+  // Tint Golden Eagles (warm tawny brown) vs Alpine Choughs (deep charcoal-slate) per instance!
+  for (let i = 0; i < count; i++) {
+    const isEagle = i < 4;
+    if (isEagle) {
+      _tmpColor.setRGB(0.56, 0.39, 0.25);
+    } else {
+      _tmpColor.setRGB(0.18, 0.22, 0.28);
+    }
+    bodyInstanced.setColorAt(i, _tmpColor);
+    wingsInstanced.setColorAt(i, _tmpColor);
+  }
+  if (bodyInstanced.instanceColor) bodyInstanced.instanceColor.needsUpdate = true;
+  if (wingsInstanced.instanceColor) wingsInstanced.instanceColor.needsUpdate = true;
+
+  for (let i = 0; i < count; i++) {
+    bodyInstanced.setMatrixAt(i, _hiddenMat4);
+    wingsInstanced.setMatrixAt(i, _hiddenMat4);
+  }
+  bodyInstanced.instanceMatrix.needsUpdate = true;
+  wingsInstanced.instanceMatrix.needsUpdate = true;
+
+  return {
+    bodyInstanced,
+    wingsInstanced,
+    wingFlapAttr,
+    count,
+    ownedGeometries: [bodyGeo, wingsGeo],
+    ownedMaterials: [bodyMaterial, wingMaterial],
+  };
+}
+
+export function createMountainBirdRig(
+  entity: WildlifeEntity,
+  index: number,
+  terrain: ITerrainSystem,
+  rng: () => number
+): BirdRig {
+  const isEagle = index < 4;
+  const scale = isEagle ? 1.12 : 0.78;
+
   const anchors = [
-    { cx: WORLD_CONFIG.LAKE_CENTER.x - 6, cz: WORLD_CONFIG.LAKE_CENTER.z + 6, alt: 15 + rng() * 6, r: 20 + rng() * 14 },
-    { cx: -64, cz: -78, alt: 36 + rng() * 12, r: 22 + rng() * 16 }, // Circling Frostspire Summit!
-    { cx: -16, cz: 4, alt: 13 + rng() * 7, r: 22 + rng() * 14 }, // Low soaring over SW meadow (huntable!)
-    { cx: 36, cz: -26, alt: 20 + rng() * 9, r: 20 + rng() * 14 },
-    { cx: 14, cz: 14, alt: 12 + rng() * 6, r: 17 + rng() * 11 },
+    { cx: WORLD_CONFIG.LAKE_CENTER.x - 6, cz: WORLD_CONFIG.LAKE_CENTER.z + 6, alt: 15 + rng() * 5, r: 20 + rng() * 12 },
+    { cx: -64, cz: -78, alt: 36 + rng() * 10, r: 22 + rng() * 14 },
+    { cx: -16, cz: 4, alt: 13 + rng() * 6, r: 22 + rng() * 12 },
+    { cx: 36, cz: -26, alt: 20 + rng() * 8, r: 20 + rng() * 12 },
+    { cx: 14, cz: 14, alt: 12 + rng() * 6, r: 17 + rng() * 10 },
   ];
   const anchor = anchors[index % anchors.length];
   const orbitPhase = rng() * Math.PI * 2;
@@ -1275,12 +1508,10 @@ export function createMountainBird(
   entity.z = startZ;
   entity.rotationY = -orbitPhase;
 
-  root.position.set(startX, startY, startZ);
-
-  const rig: BirdRig = {
-    root,
-    wingL,
-    wingR,
+  return {
+    index,
+    scale,
+    isEagle,
     orbitCenterX: anchor.cx,
     orbitCenterZ: anchor.cz,
     orbitRadius: anchor.r,
@@ -1290,57 +1521,37 @@ export function createMountainBird(
     orbitPhase,
     startleTimer: 0,
     startleSoundCooldown: 0,
+    lakeCrossingTimer: 0,
+    lakeCrossingPhase: (index / 9) * Math.PI * 2,
     lastHealth: entity.health,
     flapSpeed: 5.8 + rng() * 2.2,
+    currentFlapAngle: 0.15,
+    bankAngle: 0,
+    tumbleRotX: 0,
+    tumbleRotZ: 0,
     hitRadius: isEagle ? 0.95 : 0.72,
   };
-
-  return { group: root, rig };
 }
 
 // ============================================================================
-// SLEEK SCULPTED ALPINE LAKE TROUT
+// SLEEK SCULPTED ALPINE LAKE TROUT + FLOATING BELLY-UP DEAD FISH — 2 DC TOTAL!
 // ============================================================================
 
-/**
- * Builds a sleek sculpted alpine lake trout swimming in Mirrorwater Tarn crystal-clear shallows!
- * Only 2 Draw Calls per fish (body+fins merged, articulated forked caudal tail).
- */
-export function createLakeFish(
-  entity: WildlifeEntity,
-  index: number,
-  rng: () => number
-): { group: THREE.Group; rig: FishRig } {
-  const root = new THREE.Group();
-  root.name = `Fish_${entity.id}`;
-
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    vertexColors: true,
-    roughness: 0.26,
-    metalness: 0.18,
-    envMapIntensity: 1.25,
-    side: THREE.DoubleSide,
-  });
-
-  const bodyGroup = new THREE.Group();
-  root.add(bodyGroup);
-
-  const isBrook = index % 2 === 0;
+function buildTroutBodyGeometry(isBrook: boolean): THREE.BufferGeometry {
   const dorsalCol: [number, number, number] = isBrook ? [0.22, 0.30, 0.22] : [0.26, 0.34, 0.32];
-  const lateralCol: [number, number, number] = isBrook ? [0.82, 0.54, 0.46] : [0.66, 0.74, 0.74];
-  const bellyCol: [number, number, number] = [0.88, 0.90, 0.86];
+  const lateralCol: [number, number, number] = isBrook ? [0.84, 0.56, 0.46] : [0.68, 0.76, 0.76];
+  // Bright pearlescent creamy-silver belly so belly-up floating dead trout stand out clearly on the lake!
+  const bellyCol: [number, number, number] = [0.94, 0.95, 0.90];
   const finCol: [number, number, number] = [0.58, 0.32, 0.22];
 
-  // 1. Sculpted fusiform trout body (lofted smoothly from nose to narrow caudal peduncle!)
   const stations: Array<{ z: number; rx: number; ryTop: number; ryBot: number }> = [
-    { z: 0.30, rx: 0.018, ryTop: 0.022, ryBot: 0.024 }, // Snout
-    { z: 0.21, rx: 0.056, ryTop: 0.072, ryBot: 0.065 }, // Head / operculum
-    { z: 0.06, rx: 0.078, ryTop: 0.105, ryBot: 0.092 }, // Deep streamlined trunk
-    { z: -0.09, rx: 0.064, ryTop: 0.088, ryBot: 0.076 }, // Rear flank
-    { z: -0.23, rx: 0.028, ryTop: 0.042, ryBot: 0.040 }, // Slender caudal peduncle
+    { z: 0.30, rx: 0.018, ryTop: 0.022, ryBot: 0.024 },
+    { z: 0.21, rx: 0.058, ryTop: 0.074, ryBot: 0.068 },
+    { z: 0.06, rx: 0.080, ryTop: 0.108, ryBot: 0.096 },
+    { z: -0.09, rx: 0.066, ryTop: 0.090, ryBot: 0.078 },
+    { z: -0.23, rx: 0.028, ryTop: 0.044, ryBot: 0.042 },
   ];
-  const circ = 12;
+  const circ = 10;
   const positions: number[] = [];
   const colors: number[] = [];
   const uvs: number[] = [];
@@ -1358,7 +1569,6 @@ export function createLakeFish(
       positions.push(sinA * s.rx, cosA * ry, s.z);
       uvs.push(v, u);
 
-      // Dappled alpine trout spotting + rosy-silver lateral line + creamy belly!
       let r: number;
       let g: number;
       let b: number;
@@ -1376,7 +1586,6 @@ export function createLakeFish(
         g = THREE.MathUtils.lerp(dorsalCol[1], lateralCol[1], 0.4 + lat * 0.6);
         b = THREE.MathUtils.lerp(dorsalCol[2], lateralCol[2], 0.4 + lat * 0.6);
       }
-      // Subtle dappled trout spots along upper flank
       const spot = Math.sin(s.z * 52.0) * Math.sin(cosA * 16.0) > 0.62 && cosA > -0.15 ? 0.45 : 1.0;
       colors.push(r * spot, g * spot, b * spot);
     }
@@ -1395,7 +1604,6 @@ export function createLakeFish(
 
   const fusiform = geoFromArrays(positions, colors, uvs, indices);
 
-  // Swept dorsal fin + pectoral fins merged cleanly into body (1 Draw Call!)
   const dorsalFin = new THREE.ConeGeometry(0.045, 0.13, 4);
   dorsalFin.scale(0.22, 1.0, 1.6);
   dorsalFin.rotateX(-0.28);
@@ -1416,21 +1624,19 @@ export function createLakeFish(
   pectR.translate(0.075, -0.04, 0.12);
   paintGeometryColor(pectR, () => finCol);
 
-  const mergedBody = mergeColoredGeometries([fusiform, dorsalFin, pectL, pectR]);
-  const bodyMesh = new THREE.Mesh(mergedBody, bodyMat);
-  bodyMesh.castShadow = false;
-  bodyGroup.add(bodyMesh);
+  return mergeColoredGeometries([fusiform, dorsalFin, pectL, pectR]);
+}
 
-  // 2. Deeply forked translucent trout caudal tail fin (1 Draw Call!)
-  const tailGroup = new THREE.Group();
-  tailGroup.position.set(0, 0, -0.23);
+function buildTroutTailGeometry(): THREE.BufferGeometry {
+  const dorsalCol: [number, number, number] = [0.24, 0.32, 0.26];
+  const finCol: [number, number, number] = [0.60, 0.34, 0.24];
   const tailFinGeo = new THREE.BufferGeometry();
   const tPos = [
-    0, 0.03, 0.01,
-    0, 0.115, -0.17,
+    0, 0.03, 0.0,
+    0, 0.118, -0.17,
     0, 0.0, -0.095,
-    0, -0.115, -0.17,
-    0, -0.03, 0.01,
+    0, -0.118, -0.17,
+    0, -0.03, 0.0,
   ];
   const tCol = [
     dorsalCol[0], dorsalCol[1], dorsalCol[2],
@@ -1444,20 +1650,99 @@ export function createLakeFish(
   tailFinGeo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0.5, 0.5, 1, 1, 1, 0], 2));
   tailFinGeo.setIndex([0, 1, 2, 0, 2, 4, 4, 2, 3]);
   tailFinGeo.computeVertexNormals();
+  return tailFinGeo;
+}
 
-  const tailMesh = new THREE.Mesh(tailFinGeo, bodyMat);
-  tailMesh.castShadow = false;
-  tailGroup.add(tailMesh);
-  bodyGroup.add(tailGroup);
+/**
+ * Builds the 2-Draw-Call InstancedMesh school for ALL 8 living Mirrorwater Tarn trout + up to 4 floating dead fish!
+ * Down from 16 Draw Calls -> EXACTLY 2 Draw Calls (body + GPU-wagging caudal tail)!
+ */
+export function createFishInstancedSchool(maxSlots = MAX_FISH_SLOTS): FishInstancedSchool {
+  const bodyGeo = buildTroutBodyGeometry(true);
+  const tailGeo = buildTroutTailGeometry();
 
-  // Place 8 trout in Mirrorwater Tarn crystal-clear shallow margins
-  const shallowAngle = (index / 8) * Math.PI * 2 + rng() * 0.45;
+  const tailWagArr = new Float32Array(maxSlots);
+  const tailWagAttr = new THREE.InstancedBufferAttribute(tailWagArr, 1);
+  tailWagAttr.setUsage(THREE.DynamicDrawUsage);
+  tailGeo.setAttribute('aTailWag', tailWagAttr);
+
+  const bodyMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    roughness: 0.28,
+    metalness: 0.16,
+    envMapIntensity: 1.25,
+    side: THREE.DoubleSide,
+  });
+
+  const tailMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    roughness: 0.28,
+    metalness: 0.16,
+    envMapIntensity: 1.25,
+    side: THREE.DoubleSide,
+  });
+
+  // GPU caudal tail oscillation in fish-local space before instanceMatrix places fish!
+  tailMaterial.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aTailWag;')
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+          vec3 transformed = vec3(position);
+          float wagScale = clamp(-position.z / 0.16, 0.0, 1.0);
+          transformed.x += aTailWag * wagScale * 0.14;
+        `
+      );
+  };
+  tailMaterial.customProgramCacheKey = () => 'alpine_trout_instanced_tail_v3';
+
+  const bodyInstanced = new THREE.InstancedMesh(bodyGeo, bodyMaterial, maxSlots);
+  bodyInstanced.frustumCulled = false;
+  bodyInstanced.castShadow = false;
+
+  const tailInstanced = new THREE.InstancedMesh(tailGeo, tailMaterial, maxSlots);
+  tailInstanced.frustumCulled = false;
+  tailInstanced.castShadow = false;
+
+  // Subtle brook-rust vs rainbow-silver tint variation across trout slots
+  for (let i = 0; i < maxSlots; i++) {
+    if (i % 2 === 0) _tmpColor.setRGB(1.0, 0.96, 0.94);
+    else _tmpColor.setRGB(0.92, 0.98, 1.0);
+    bodyInstanced.setColorAt(i, _tmpColor);
+    tailInstanced.setColorAt(i, _tmpColor);
+    bodyInstanced.setMatrixAt(i, _hiddenMat4);
+    tailInstanced.setMatrixAt(i, _hiddenMat4);
+  }
+  bodyInstanced.instanceColor!.needsUpdate = true;
+  tailInstanced.instanceColor!.needsUpdate = true;
+  bodyInstanced.instanceMatrix.needsUpdate = true;
+  tailInstanced.instanceMatrix.needsUpdate = true;
+
+  return {
+    bodyInstanced,
+    tailInstanced,
+    tailWagAttr,
+    maxSlots,
+    ownedGeometries: [bodyGeo, tailGeo],
+    ownedMaterials: [bodyMaterial, tailMaterial],
+  };
+}
+
+export function createLakeFishRig(
+  entity: WildlifeEntity,
+  slotIndex: number,
+  rng: () => number
+): FishRig {
+  const shallowAngle = (slotIndex / 8) * Math.PI * 2 + rng() * 0.45;
   const shallowDist = 0.45 + rng() * 0.32;
   const centerX = WORLD_CONFIG.LAKE_CENTER.x + Math.cos(shallowAngle) * WORLD_CONFIG.LAKE_RADIUS_X * shallowDist;
   const centerZ = WORLD_CONFIG.LAKE_CENTER.z + Math.sin(shallowAngle) * WORLD_CONFIG.LAKE_RADIUS_Z * shallowDist;
-  const depthOffset = -(0.14 + rng() * 0.26);
-  const orbitRadiusX = 2.4 + rng() * 4.0;
-  const orbitRadiusZ = 1.8 + rng() * 3.2;
+  const depthOffset = -(0.14 + rng() * 0.24);
+  const orbitRadiusX = 2.4 + rng() * 3.8;
+  const orbitRadiusZ = 1.8 + rng() * 3.0;
   const swimPhase = rng() * Math.PI * 2;
 
   const x = centerX + Math.cos(swimPhase) * orbitRadiusX;
@@ -1469,24 +1754,25 @@ export function createLakeFish(
   entity.z = z;
   entity.rotationY = -swimPhase;
 
-  root.position.set(x, y, z);
-
-  const rig: FishRig = {
-    root,
-    bodyGroup,
-    tailGroup,
+  return {
+    slotIndex,
+    bodyScale: 1.05 + rng() * 0.28,
     orbitRadiusX,
     orbitRadiusZ,
     centerX,
     centerZ,
     depthOffset,
-    swimSpeed: 0.48 + rng() * 0.42,
+    swimSpeed: 0.48 + rng() * 0.40,
     swimPhase,
-    nextRippleTimer: 3.0 + rng() * 6.0,
+    nextRippleTimer: 3.0 + rng() * 5.5,
     spookTimer: 0,
+    deadFloatTimer: 0,
+    isFloatingDead: false,
+    sinkOffsetY: 0,
+    driftX: 0,
+    driftZ: 0,
+    tailWagAngle: 0,
   };
-
-  return { group: root, rig };
 }
 
 // ============================================================================
@@ -1494,82 +1780,97 @@ export function createLakeFish(
 // ============================================================================
 
 /**
- * Strict dry-land check for Alpine Red Deer:
- * Must be strictly inside bounds, ZERO water depth, safely clear of Mirrorwater Tarn shoreline (>= 1.2m)
- * and mountain creek banks (>= 2.0m), and on walkable alpine slope (< 0.56 rad).
+ * Ironclad strict dry-land check for Alpine Red Deer:
+ * Enforces lakeSdf >= 2.2m, lakeDistance >= 2.2m, terrain height >= 0.45m, ZERO water depth,
+ * creekDistance >= 2.4m, inside bounds, and walkable alpine slope!
  */
 export function isStrictlyDryLandForDeer(terrain: ITerrainSystem, x: number, z: number): boolean {
   if (!terrain.isInsideBounds(x, z, 10)) return false;
-  if (terrain.getWaterDepth(x, z) > 0.005) return false;
-  if (terrain.getLakeDistance(x, z) < 1.2) return false;
-  if (terrain.getCreekDistance(x, z) < 2.0) return false;
-  if (terrain.getSlope(x, z) > 0.56) return false;
+  if (terrain.getWaterDepth(x, z) > 0.002) return false;
+  if (terrain.getLakeSignedDistance(x, z) < MIN_DEER_LAKE_SDF) return false;
+  if (terrain.getLakeDistance(x, z) < MIN_DEER_LAKE_SDF) return false;
+  if (terrain.getHeight(x, z) < MIN_DEER_GROUND_Y) return false;
+  if (terrain.getCreekDistance(x, z) < MIN_DEER_CREEK_DIST) return false;
+  if (terrain.getSlope(x, z) > 0.54) return false;
   return true;
 }
 
 /**
- * Finds the nearest strictly dry sunlit land position around a candidate home coordinate.
+ * Finds the nearest strictly dry elevated alpine meadow spot for spawning or emergency inland safety snap!
+ * Strictly enforces lakeDistance > 7.5m && height > 1.2m && lakeSdf >= 2.2m (NEVER in shallow lake water!).
  */
 export function findNearestDryDeerSpot(
   terrain: ITerrainSystem,
   startX: number,
-  startZ: number
+  startZ: number,
+  avoidFires?: ReadonlyArray<{ x: number; z: number }>
 ): { x: number; z: number } {
-  if (
-    terrain.isInsideBounds(startX, startZ, 10) &&
-    terrain.getWaterDepth(startX, startZ) === 0 &&
-    terrain.getLakeDistance(startX, startZ) > 6.0 &&
-    terrain.getCreekDistance(startX, startZ) > 4.5 &&
-    terrain.getSlope(startX, startZ) < 0.42
-  ) {
+  const isValidSpawn = (x: number, z: number, strictSpawn: boolean): boolean => {
+    if (!terrain.isInsideBounds(x, z, 12)) return false;
+    if (terrain.getWaterDepth(x, z) > 0.001) return false;
+    const lsdf = terrain.getLakeSignedDistance(x, z);
+    const ldist = terrain.getLakeDistance(x, z);
+    const h = terrain.getHeight(x, z);
+    if (lsdf < MIN_DEER_LAKE_SDF || ldist < MIN_DEER_LAKE_SDF || h < MIN_DEER_GROUND_Y) return false;
+    if (strictSpawn && (ldist <= 7.5 || lsdf < 7.6 || h <= 1.2)) return false;
+    if (terrain.getCreekDistance(x, z) < 3.8) return false;
+    if (terrain.getSlope(x, z) >= 0.44) return false;
+    if (avoidFires) {
+      for (let i = 0; i < avoidFires.length; i++) {
+        if (Math.hypot(x - avoidFires[i].x, z - avoidFires[i].z) < 18.0) return false;
+      }
+    }
+    return true;
+  };
+
+  if (isValidSpawn(startX, startZ, true)) {
     return { x: startX, z: startZ };
   }
 
-  // Spiral outward to locate nearest guaranteed dry meadow hill (lakeDistance > 6.5m, waterDepth === 0)
-  for (let r = 2.0; r <= 42.0; r += 2.5) {
-    for (let k = 0; k < 16; k++) {
-      const a = (k / 16) * Math.PI * 2;
+  // First search for strict elevated dry meadow (lakeDistance > 7.5m && height > 1.2m)
+  for (let r = 1.5; r <= 48.0; r += 2.0) {
+    for (let k = 0; k < 20; k++) {
+      const a = (k / 20) * Math.PI * 2;
       const tx = startX + Math.cos(a) * r;
       const tz = startZ + Math.sin(a) * r;
-      if (
-        terrain.isInsideBounds(tx, tz, 12) &&
-        terrain.getWaterDepth(tx, tz) === 0 &&
-        terrain.getLakeDistance(tx, tz) > 6.5 &&
-        terrain.getCreekDistance(tx, tz) > 4.5 &&
-        terrain.getSlope(tx, tz) < 0.42
-      ) {
+      if (isValidSpawn(tx, tz, true)) {
         return { x: tx, z: tz };
       }
     }
   }
-  return { x: -12, z: 24 };
-}
 
-interface FireThreatInfo {
-  nearestDist: number;
-  nearestX: number;
-  nearestZ: number;
-  activeFires: Array<{ x: number; z: number }>;
+  // Fallback: guaranteed strictly dry land (lakeSdf >= 2.25 && height >= 0.48)
+  for (let r = 1.0; r <= 55.0; r += 2.0) {
+    for (let k = 0; k < 20; k++) {
+      const a = (k / 20) * Math.PI * 2;
+      const tx = startX + Math.cos(a) * r;
+      const tz = startZ + Math.sin(a) * r;
+      if (isValidSpawn(tx, tz, false)) {
+        return { x: tx, z: tz };
+      }
+    }
+  }
+  return { x: -14, z: 28 };
 }
 
 function collectActiveFireThreats(
   ctx: WildlifeUpdateContext | undefined,
-  summitPosFallback: Vec3
-): FireThreatInfo {
-  const activeFires: Array<{ x: number; z: number }> = [];
+  summitPosFallback: Vec3,
+  out: Array<{ x: number; z: number }>
+): void {
+  out.length = 0;
   if (ctx?.campfires) {
     for (let i = 0; i < ctx.campfires.length; i++) {
       const cf = ctx.campfires[i];
       if (cf.lit && (cf.fuel ?? 1) > 0) {
-        activeFires.push({ x: cf.x, z: cf.z });
+        out.push({ x: cf.x, z: cf.z });
       }
     }
   }
   if (ctx?.summitBeaconLit) {
     const sp = ctx.summitBeaconPos ?? summitPosFallback;
-    activeFires.push({ x: sp.x, z: sp.z });
+    out.push({ x: sp.x, z: sp.z });
   }
-  return { nearestDist: 999, nearestX: 0, nearestZ: 0, activeFires };
 }
 
 function nearestFireToPoint(
@@ -1592,10 +1893,15 @@ function nearestFireToPoint(
   return { dist: best, fx: bx, fz: bz };
 }
 
+const _activeFiresScratch: Array<{ x: number; z: number }> = [];
+
 /**
- * Core per-frame wildlife update for Alpine Red Deer, Soaring Feathered Birds, and Mirrorwater Tarn Trout.
+ * Per-frame Alpine Red Deer update:
+ * - Strict dry-land enforcement (lakeSdf >= 2.25m && height >= 0.48m EVERY SINGLE FRAME!)
+ * - Muscular sloping cervid gait with grounded hooves
+ * - Fast startled flee (7.2 m/s) when sprinting player approaches, axe swings (startleWildlife), or campfire lights!
  */
-export function updateWildlifeRuntime(
+export function updateDeerRuntime(
   wr: WildlifeRuntime,
   dt: number,
   elapsed: number,
@@ -1604,467 +1910,551 @@ export function updateWildlifeRuntime(
   playerSpeed: number,
   terrain: ITerrainSystem,
   onFishRipple: (pos: Vec3) => void,
-  ctx?: WildlifeUpdateContext
+  ctx: WildlifeUpdateContext | undefined,
+  palette: DeerSharedPalette | null
 ): void {
   const e = wr.entity;
+  const rig = wr.deer;
+  if (!rig) return;
+
+  if (palette) {
+    palette.coatUniforms.uDeerNightFactor.value = atmo.isNight ? 1.0 : 0.0;
+    palette.coatUniforms.uDeerRimStrength.value = atmo.isNight ? 0.22 : 0.30;
+  }
+
+  rig.root.visible = e.state !== 'harvested';
+  if (e.state === 'harvested') return;
+
   const emitSound = ctx?.onWildlifeSound;
   const summitFallback: Vec3 = { x: -64, y: 34, z: -78 };
 
-  if (e.state === 'harvested') {
-    if (wr.deer) wr.deer.root.visible = false;
-    if (wr.bird) wr.bird.root.visible = false;
-    if (wr.fish) wr.fish.root.visible = false;
-    return;
-  }
-
-  // -------------------------------------------------------------------------
-  // 1. ALPINE RED DEER BEHAVIOR, STRICT WATER/FIRE AVOIDANCE & SCULPTED GAIT
-  // -------------------------------------------------------------------------
-  if (wr.deer) {
-    const rig = wr.deer;
-    const dxP = e.x - playerPos.x;
-    const dzP = e.z - playerPos.z;
-    const distP = Math.hypot(dxP, dzP);
-
-    const threats = collectActiveFireThreats(ctx, summitFallback);
-    const fireNow = nearestFireToPoint(threats.activeFires, e.x, e.z);
-
-    if (e.state === 'dead') {
-      // Fallen deer settles naturally along terrain slope (no underground clipping!)
-      const gy = terrain.getHeight(e.x, e.z);
-      const norm = terrain.getNormal(e.x, e.z);
-      e.y = gy;
-      rig.root.position.set(e.x, gy + 0.14 * rig.baseScale, e.z);
-      rig.root.rotation.y = e.rotationY;
-      rig.root.rotation.x = THREE.MathUtils.clamp(-norm.z * 0.45, -0.35, 0.35);
-      rig.root.rotation.z = THREE.MathUtils.clamp(norm.x * 0.45, -0.35, 0.35);
-      rig.bodyGroup.position.y = 0;
-      rig.bodyGroup.rotation.z += (1.45 - rig.bodyGroup.rotation.z) * Math.min(1, dt * 4.5);
-      rig.neckGroup.rotation.x += (0.32 - rig.neckGroup.rotation.x) * Math.min(1, dt * 3.5);
-      for (const leg of rig.legs) {
-        leg.upper.rotation.x += ((leg.isFront ? 0.35 : -0.35) - leg.upper.rotation.x) * Math.min(1, dt * 3.5);
-        leg.lower.rotation.x += (0.45 - leg.lower.rotation.x) * Math.min(1, dt * 3.5);
-      }
-      rig.contactShadow.visible = false;
-      return;
-    }
-
-    rig.bodyGroup.rotation.z = 0;
-    rig.contactShadow.visible = true;
-    rig.root.rotation.x = 0;
-    rig.root.rotation.z = 0;
-
-    // 1a. EVERY-SINGLE-FRAME STRICT WATER CHECK (even while grazing or alert!)
-    const curWaterDepth = terrain.getWaterDepth(e.x, e.z);
-    const curLakeDist = terrain.getLakeDistance(e.x, e.z);
-    const curCreekDist = terrain.getCreekDistance(e.x, e.z);
-    const curLakeSdf = terrain.getLakeSignedDistance(e.x, e.z);
-    const inOrTooCloseToWater = curWaterDepth > 0.01 || curLakeSdf < 0.5 || curCreekDist < 1.7;
-
-    // 1b. FIRE AVOIDANCE: NEVER approach or stand near ANY lit campfire within 17m!
-    const tooCloseToFire = fireNow.dist < 17.0;
-    // 1c. PLAYER AVOIDANCE (active BOTH day AND night! Torch doubles fear radius!)
-    const torchLit = Boolean(ctx?.torchLit);
-    const playerFleeThreshold = torchLit
-      ? 19.5
-      : atmo.isNight
-      ? playerSpeed > 4.0
-        ? 13.5
-        : 8.8
-      : playerSpeed > 4.0
-      ? 16.5
-      : 11.5;
-    const playerTooClose = distP < playerFleeThreshold;
-
-    if (inOrTooCloseToWater) {
-      // Immediate urgent retreat back onto strictly dry land!
-      e.state = 'fleeing';
-      rig.fleeDuration = Math.max(rig.fleeDuration, 1.2);
-      rig.fleeTargetAngle = findDryEscapeHeading(terrain, e.x, e.z, e.rotationY, threats.activeFires);
-    } else if (tooCloseToFire) {
-      // Immediate flee away from lit campfire (steering cleanly around lake edge if needed!)
-      if (e.state !== 'fleeing') {
-        e.state = 'fleeing';
-        rig.fleeDuration = 2.2;
-      }
-      const awayFireAngle = Math.atan2(e.x - fireNow.fx, e.z - fireNow.fz);
-      rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
-        terrain,
-        e.x,
-        e.z,
-        awayFireAngle,
-        fireNow.fx,
-        fireNow.fz,
-        threats.activeFires
-      );
-    } else if (playerTooClose) {
-      if (e.state !== 'fleeing') {
-        e.state = 'fleeing';
-        rig.fleeDuration = 2.0;
-        const awayPlayerAngle = Math.atan2(dxP, dzP);
-        rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
-          terrain,
-          e.x,
-          e.z,
-          awayPlayerAngle,
-          playerPos.x,
-          playerPos.z,
-          threats.activeFires
-        );
-      } else {
-        rig.fleeDuration = Math.max(rig.fleeDuration, 0.9);
-        const desired = Math.atan2(dxP, dzP);
-        const safeDesired = steerDryTangentAwayFromThreat(
-          terrain,
-          e.x,
-          e.z,
-          desired,
-          playerPos.x,
-          playerPos.z,
-          threats.activeFires
-        );
-        rig.fleeTargetAngle = lerpAngle(rig.fleeTargetAngle, safeDesired, Math.min(1, dt * 4.2));
-      }
-    } else if (e.state === 'fleeing') {
-      rig.fleeDuration -= dt;
-      if (rig.fleeDuration <= 0 && distP > playerFleeThreshold + 6 && fireNow.dist > 20) {
-        e.state = 'alert';
-        rig.alertTimer = 1.6;
-      }
-    } else if (distP < (atmo.isNight ? 16.5 : 22.0) || fireNow.dist < 22.0) {
-      // Stay alert if moderately close to player OR approaching within 22m of a lit campfire (then calmly turn away!)
-      if (fireNow.dist < 21.0) {
-        e.state = 'wandering';
-        rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
-          terrain,
-          e.x,
-          e.z,
-          Math.atan2(e.x - fireNow.fx, e.z - fireNow.fz),
-          fireNow.fx,
-          fireNow.fz,
-          threats.activeFires
-        );
-        rig.wanderTimer = 3.0;
-      } else if (e.state !== 'alert') {
-        e.state = 'alert';
-        rig.alertTimer = 2.4;
-      }
-    } else if (e.state === 'alert') {
-      rig.alertTimer -= dt;
-      if (rig.alertTimer <= 0) {
-        e.state = 'wandering';
-        rig.wanderTimer = 3.5;
-      }
-    }
-
-    // State-driven movement & gait timing
-    let moveSpeed = 0;
-    if (e.state === 'fleeing') {
-      moveSpeed = inOrTooCloseToWater ? 5.2 : 6.4;
-      e.animPhase += dt * 12.2;
-    } else if (e.state === 'wandering') {
-      rig.wanderTimer -= dt;
-      if (rig.wanderTimer <= 0) {
-        if (Math.random() < 0.56) {
-          e.state = 'grazing';
-          rig.wanderTimer = 4.5 + Math.random() * 6.0;
-        } else {
-          // Pick a new strictly dry, fire-free wander direction!
-          const candidateAng = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, threats.activeFires);
-          rig.fleeTargetAngle = candidateAng;
-          rig.wanderTimer = 3.5 + Math.random() * 4.5;
-        }
-      } else {
-        // Continuously keep wander heading strictly away from water & campfires!
-        const probeX = e.x + Math.sin(rig.fleeTargetAngle) * 2.6;
-        const probeZ = e.z + Math.cos(rig.fleeTargetAngle) * 2.6;
-        const probeFire = nearestFireToPoint(threats.activeFires, probeX, probeZ);
-        if (!isStrictlyDryLandForDeer(terrain, probeX, probeZ) || probeFire.dist < 16.0) {
-          rig.fleeTargetAngle = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, threats.activeFires);
-          rig.wanderTimer = Math.max(rig.wanderTimer, 1.8);
-        }
-      }
-      moveSpeed = 1.12;
-      e.animPhase += dt * 4.2;
-    } else if (e.state === 'grazing') {
-      rig.wanderTimer -= dt;
-      // Grazing occasionally approaches dry shoreline edge (NEVER into water!) if safely dry & fire-free
-      if (rig.wanderTimer <= 0) {
-        e.state = 'wandering';
-        rig.fleeTargetAngle = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, threats.activeFires);
-        rig.wanderTimer = 3.5 + Math.random() * 4.0;
-      }
-      moveSpeed = 0;
-      e.animPhase += dt * 1.4;
-    } else {
-      // alert
-      e.animPhase += dt * 2.0;
-    }
-
-    // Execute movement with STRICT dry-land & fire avoidance + smooth shoreline-tangent sliding (NEVER freezes!)
-    if (moveSpeed > 0.05) {
-      const turnSpeed = e.state === 'fleeing' ? 5.2 : 2.4;
-      const angDiff = shortestAngleDiff(e.rotationY, rig.fleeTargetAngle);
-      e.rotationY += Math.sign(angDiff) * Math.min(Math.abs(angDiff), dt * turnSpeed);
-
-      const stepDist = moveSpeed * dt;
-      let moveAng = e.rotationY;
-      let moved = false;
-
-      // Try direct step first, then progressively rotate along shoreline tangent if blocked by water/slope/fire!
-      const candidateOffsets = [0, 0.35, -0.35, 0.72, -0.72, 1.15, -1.15, 1.65, -1.65, 2.2, -2.2];
-      for (let k = 0; k < candidateOffsets.length; k++) {
-        const tryAng = moveAng + candidateOffsets[k];
-        const nx = e.x + Math.sin(tryAng) * stepDist;
-        const nz = e.z + Math.cos(tryAng) * stepDist;
-
-        // Hard water & bounds check EVERY SINGLE STEP!
-        if (!inOrTooCloseToWater) {
-          const nextWater = terrain.getWaterDepth(nx, nz);
-          const nextLakeSdf = terrain.getLakeSignedDistance(nx, nz);
-          const nextCreekDist = terrain.getCreekDistance(nx, nz);
-          const nextSlope = terrain.getSlope(nx, nz);
-          if (nextWater > 0.015 || nextLakeSdf < 0.55 || nextCreekDist < 1.75 || nextSlope > 0.64) {
-            continue;
-          }
-        } else {
-          // When escaping shallow edge, accept ANY step that strictly reduces water depth / increases lakeSignedDistance!
-          const nextWater = terrain.getWaterDepth(nx, nz);
-          const nextLakeSdf = terrain.getLakeSignedDistance(nx, nz);
-          const curScore = curLakeSdf - curWaterDepth * 6.0;
-          const nextScore = nextLakeSdf - nextWater * 6.0;
-          if (nextScore <= curScore + 0.01 && !isStrictlyDryLandForDeer(terrain, nx, nz)) {
-            continue;
-          }
-        }
-
-        // Never walk toward a lit campfire!
-        const nextFire = nearestFireToPoint(threats.activeFires, nx, nz);
-        if (nextFire.dist < 12.0 && nextFire.dist <= fireNow.dist) {
-          continue;
-        }
-
-        e.x = nx;
-        e.z = nz;
-        e.velocityX = Math.sin(tryAng) * moveSpeed;
-        e.velocityZ = Math.cos(tryAng) * moveSpeed;
-        if (k > 0) {
-          // Smoothly curve along shoreline tangent instead of snapping or freezing!
-          rig.fleeTargetAngle = tryAng;
-        }
-        moved = true;
-        break;
-      }
-
-      if (!moved) {
-        // Last-resort tiny inland nudge away from lake center so deer can NEVER get wedged!
-        const awayLakeX = e.x - WORLD_CONFIG.LAKE_CENTER.x;
-        const awayLakeZ = e.z - WORLD_CONFIG.LAKE_CENTER.z;
-        const lLen = Math.hypot(awayLakeX, awayLakeZ) || 1;
-        const nx = e.x + (awayLakeX / lLen) * stepDist * 0.8;
-        const nz = e.z + (awayLakeZ / lLen) * stepDist * 0.8;
-        if (terrain.isInsideBounds(nx, nz, 8) && terrain.getWaterDepth(nx, nz) <= curWaterDepth) {
-          e.x = nx;
-          e.z = nz;
-          rig.fleeTargetAngle = Math.atan2(awayLakeX, awayLakeZ);
-        }
-        e.velocityX = 0;
-        e.velocityZ = 0;
-      }
-
-      // Emit spatial hoofbeats ('deer_step') when fleeing or walking close to player!
-      if (emitSound && moved && (e.state === 'fleeing' || distP < 20.0)) {
-        rig.hoofStepTimer -= dt;
-        if (rig.hoofStepTimer <= 0) {
-          const fleeVol = e.state === 'fleeing' ? 0.85 : 0.38;
-          const atten = THREE.MathUtils.clamp(1.0 - distP / 26.0, 0.08, 1.0);
-          emitSound('deer_step', e.x, terrain.getHeight(e.x, e.z) + 0.12, e.z, fleeVol * atten);
-          rig.hoofStepTimer = e.state === 'fleeing' ? 0.24 : 0.58;
-        }
-      }
-    } else {
-      e.velocityX = 0;
-      e.velocityZ = 0;
-    }
-
-    // Terrain height & gentle natural slope alignment + grounded contact shadow
-    const gy = terrain.getHeight(e.x, e.z);
-    e.y = gy;
-    rig.root.position.set(e.x, gy, e.z);
-    rig.root.rotation.y = e.rotationY;
-
-    // Subtle alpine hillside pitch/roll alignment (prevents stiff horizontal floating on slopes!)
-    const fwdX = Math.sin(e.rotationY) * 0.55;
-    const fwdZ = Math.cos(e.rotationY) * 0.55;
-    const hFront = terrain.getHeight(e.x + fwdX, e.z + fwdZ);
-    const hBack = terrain.getHeight(e.x - fwdX, e.z - fwdZ);
-    const leftX = Math.cos(e.rotationY) * 0.35;
-    const leftZ = -Math.sin(e.rotationY) * 0.35;
-    const hLeft = terrain.getHeight(e.x - leftX, e.z - leftZ);
-    const hRight = terrain.getHeight(e.x + leftX, e.z + leftZ);
-    const targetPitch = THREE.MathUtils.clamp((hBack - hFront) * 0.45, -0.24, 0.24);
-    const targetRoll = THREE.MathUtils.clamp((hRight - hLeft) * 0.45, -0.22, 0.22);
-    rig.root.rotation.x += (targetPitch - rig.root.rotation.x) * Math.min(1, dt * 6.0);
-    rig.root.rotation.z += (targetRoll - rig.root.rotation.z) * Math.min(1, dt * 6.0);
-    rig.contactShadow.position.y = 0.045 + Math.abs(Math.sin(e.animPhase)) * 0.02;
-
-    // Sculpted anatomical poses & natural multi-joint leg gaits
-    if (e.state === 'grazing') {
-      // Sample ground height right beneath muzzle so grazing meets actual alpine grass smoothly!
-      const muzzleX = e.x + Math.sin(e.rotationY) * 0.92;
-      const muzzleZ = e.z + Math.cos(e.rotationY) * 0.92;
-      const muzzleGroundY = terrain.getHeight(muzzleX, muzzleZ);
-      const deltaH = gy - muzzleGroundY;
-      // If grazing on strictly dry shoreline (0.6m..2.2m from Mirrorwater Tarn, feet 100% dry!),
-      // allow an occasional gentle dry-shore drinking sip facing the water!
-      const isDryShoreDrink =
-        curWaterDepth === 0 &&
-        curLakeDist >= 0.6 &&
-        curLakeDist <= 2.4 &&
-        Math.sin(elapsed * 0.45 + e.x) > 0.25;
-      if (isDryShoreDrink) {
-        const toLakeAng = Math.atan2(WORLD_CONFIG.LAKE_CENTER.x - e.x, WORLD_CONFIG.LAKE_CENTER.z - e.z);
-        e.rotationY = lerpAngle(e.rotationY, toLakeAng, Math.min(1, dt * 2.2));
-        if (Math.random() < dt * 0.14 && curLakeDist < 1.8) {
-          onFishRipple({
-            x: e.x + Math.sin(e.rotationY) * (curLakeDist * 0.85),
-            y: WORLD_CONFIG.LAKE_LEVEL + 0.025,
-            z: e.z + Math.cos(e.rotationY) * (curLakeDist * 0.85),
-          });
-        }
-      }
-      const grazeBob = Math.sin(e.animPhase * 2.8) * 0.055;
-      const neckTarget = THREE.MathUtils.clamp(1.12 + deltaH * 0.55 + grazeBob + (isDryShoreDrink ? 0.12 : 0), 0.82, 1.38);
-      rig.neckGroup.rotation.x += (neckTarget - rig.neckGroup.rotation.x) * Math.min(1, dt * 3.4);
-      rig.neckGroup.rotation.y += (Math.sin(elapsed * 0.65 + e.x) * 0.12 - rig.neckGroup.rotation.y) * Math.min(1, dt * 2.5);
-      rig.headGroup.rotation.x += (0.46 - grazeBob * 0.55 - rig.headGroup.rotation.x) * Math.min(1, dt * 3.4);
-      rig.headGroup.rotation.y *= 0.92;
-      // Alert swiveling ears scanning the alpine forest
-      rig.earL.rotation.z += (0.62 + Math.sin(elapsed * 2.6 + e.x) * 0.18 - rig.earL.rotation.z) * Math.min(1, dt * 6.0);
-      rig.earR.rotation.z += (-0.62 - Math.cos(elapsed * 2.2 + e.z) * 0.18 - rig.earR.rotation.z) * Math.min(1, dt * 6.0);
-      rig.tail.rotation.x = 0.55 + Math.sin(elapsed * 4.1 + e.x) * 0.08;
-      rig.bodyGroup.position.y = Math.sin(e.animPhase * 1.5) * 0.01;
-      rig.bodyGroup.rotation.x = 0;
-      for (const leg of rig.legs) {
-        leg.upper.rotation.x *= 0.86;
-        leg.lower.rotation.x *= 0.86;
-      }
-    } else if (e.state === 'alert') {
-      // Tall proud upright neck, forward-pricked swiveling ears, attentive gaze!
-      rig.neckGroup.rotation.x += (-0.16 - rig.neckGroup.rotation.x) * Math.min(1, dt * 6.5);
-      rig.neckGroup.rotation.y *= 0.88;
-      rig.headGroup.rotation.x += (0.06 - rig.headGroup.rotation.x) * Math.min(1, dt * 6.5);
-      rig.headGroup.rotation.y = Math.sin(elapsed * 2.3 + e.x) * 0.14;
-      rig.earL.rotation.z += (0.26 + Math.sin(elapsed * 4.5) * 0.08 - rig.earL.rotation.z) * Math.min(1, dt * 8.0);
-      rig.earR.rotation.z += (-0.26 - Math.cos(elapsed * 4.1) * 0.08 - rig.earR.rotation.z) * Math.min(1, dt * 8.0);
-      rig.tail.rotation.x = 0.72;
-      rig.bodyGroup.position.y = Math.sin(elapsed * 3.0) * 0.012;
-      rig.bodyGroup.rotation.x = 0;
-      for (const leg of rig.legs) {
-        leg.upper.rotation.x *= 0.84;
-        leg.lower.rotation.x *= 0.84;
-      }
-    } else if (e.state === 'fleeing') {
-      // Dynamic graceful alpine bounding gallop + raised white alarm flag tail!
-      const p = e.animPhase;
-      const bound = Math.sin(p);
-      rig.neckGroup.rotation.x += (0.28 + bound * 0.14 - rig.neckGroup.rotation.x) * Math.min(1, dt * 10.0);
-      rig.neckGroup.rotation.y *= 0.85;
-      rig.headGroup.rotation.x += (0.10 - rig.headGroup.rotation.x) * Math.min(1, dt * 10.0);
-      rig.headGroup.rotation.y *= 0.85;
-      rig.earL.rotation.z += (0.45 - rig.earL.rotation.z) * Math.min(1, dt * 8.0);
-      rig.earR.rotation.z += (-0.45 - rig.earR.rotation.z) * Math.min(1, dt * 8.0);
-      rig.bodyGroup.position.y = Math.max(0, Math.sin(p * 2.0)) * 0.20;
-      rig.bodyGroup.rotation.x = bound * 0.14;
-      rig.tail.rotation.x = 1.25; // White-tailed alarm flag lifted high!
-      for (const leg of rig.legs) {
-        const lp = p + (leg.isFront ? 0 : 1.45) + leg.side * 0.22;
-        leg.upper.rotation.x = Math.sin(lp) * 0.84;
-        leg.lower.rotation.x = (leg.isFront ? -1 : 1) * Math.max(0, Math.cos(lp)) * 0.92;
-      }
-    } else {
-      // Graceful 4-beat diagonal walking stride with natural knee/hock flexion
-      const p = e.animPhase;
-      rig.neckGroup.rotation.x += (0.16 + Math.sin(p * 2.0) * 0.04 - rig.neckGroup.rotation.x) * Math.min(1, dt * 4.8);
-      rig.neckGroup.rotation.y *= 0.9;
-      rig.headGroup.rotation.x += (0.14 - rig.headGroup.rotation.x) * Math.min(1, dt * 4.8);
-      rig.headGroup.rotation.y *= 0.9;
-      rig.earL.rotation.z += (0.52 + Math.sin(elapsed * 2.4 + e.x) * 0.14 - rig.earL.rotation.z) * Math.min(1, dt * 5.0);
-      rig.earR.rotation.z += (-0.52 - Math.cos(elapsed * 2.1 + e.z) * 0.14 - rig.earR.rotation.z) * Math.min(1, dt * 5.0);
-      rig.tail.rotation.x = 0.62;
-      rig.bodyGroup.position.y = Math.abs(Math.sin(p)) * 0.032;
-      rig.bodyGroup.rotation.x = Math.sin(p * 2.0) * 0.02;
-      for (const leg of rig.legs) {
-        const lp = p + leg.phaseOffset;
-        leg.upper.rotation.x = Math.sin(lp) * 0.44;
-        // Authentic joint bend: front knee folds backward, hind hock folds forward!
-        leg.lower.rotation.x = (leg.isFront ? 1 : -1) * Math.max(0, Math.cos(lp)) * 0.46;
-      }
-    }
-
-    // Guarantee final world position NEVER sits in water!
-    if (terrain.getWaterDepth(e.x, e.z) > 0.01) {
+  if (e.state === 'dead') {
+    const gy = Math.max(MIN_DEER_GROUND_Y, terrain.getHeight(e.x, e.z));
+    if (
+      terrain.getWaterDepth(e.x, e.z) > 0.002 ||
+      terrain.getLakeSignedDistance(e.x, e.z) < MIN_DEER_LAKE_SDF ||
+      terrain.getLakeDistance(e.x, e.z) < MIN_DEER_LAKE_SDF ||
+      gy < MIN_DEER_GROUND_Y
+    ) {
       const safe = findNearestDryDeerSpot(terrain, e.x, e.z);
       e.x = safe.x;
       e.z = safe.z;
       e.y = terrain.getHeight(safe.x, safe.z);
-      rig.root.position.set(e.x, e.y, e.z);
+    } else {
+      e.y = gy;
+    }
+    const norm = terrain.getNormal(e.x, e.z);
+    rig.root.position.set(e.x, e.y + 0.14 * rig.baseScale, e.z);
+    rig.root.rotation.y = e.rotationY;
+    rig.root.rotation.x = THREE.MathUtils.clamp(-norm.z * 0.40, -0.32, 0.32);
+    rig.root.rotation.z = THREE.MathUtils.clamp(norm.x * 0.40, -0.32, 0.32);
+    rig.deadRoll += (1.44 - rig.deadRoll) * Math.min(1, dt * 4.5);
+    rig.bodyGroup.rotation.z = rig.deadRoll;
+    rig.bones[1].rotation.x += (0.28 - rig.bones[1].rotation.x) * Math.min(1, dt * 3.5);
+    for (const leg of rig.legs) {
+      leg.upperBone.rotation.x += ((leg.isFront ? 0.35 : -0.35) - leg.upperBone.rotation.x) * Math.min(1, dt * 3.5);
+      leg.lowerBone.rotation.x += (0.45 - leg.lowerBone.rotation.x) * Math.min(1, dt * 3.5);
+    }
+    return;
+  }
+
+  rig.deadRoll = 0;
+  rig.bodyGroup.rotation.z = 0;
+  rig.root.rotation.x = 0;
+  rig.root.rotation.z = 0;
+
+  const dxP = e.x - playerPos.x;
+  const dzP = e.z - playerPos.z;
+  const distP = Math.hypot(dxP, dzP);
+
+  collectActiveFireThreats(ctx, summitFallback, _activeFiresScratch);
+  const fireNow = nearestFireToPoint(_activeFiresScratch, e.x, e.z);
+
+  if (rig.startleFleeTimer > 0) rig.startleFleeTimer = Math.max(0, rig.startleFleeTimer - dt);
+
+  // 1a. IRONCLAD EVERY-SINGLE-FRAME STRICT DRY-LAND CHECK (lakeSdf >= 2.25m && height >= 0.48m!)
+  const curWaterDepth = terrain.getWaterDepth(e.x, e.z);
+  const curLakeSdf = terrain.getLakeSignedDistance(e.x, e.z);
+  const curLakeDist = terrain.getLakeDistance(e.x, e.z);
+  const curGroundY = terrain.getHeight(e.x, e.z);
+  const curCreekDist = terrain.getCreekDistance(e.x, e.z);
+  const inOrTooCloseToWater =
+    curWaterDepth > 0.002 ||
+    curLakeSdf < MIN_DEER_LAKE_SDF ||
+    curLakeDist < MIN_DEER_LAKE_SDF ||
+    curGroundY < MIN_DEER_GROUND_Y ||
+    curCreekDist < MIN_DEER_CREEK_DIST;
+
+  // 1b. FIRE AVOIDANCE: NEVER approach or stand near ANY lit campfire within 18m!
+  const tooCloseToFire = fireNow.dist < 18.0;
+  // 1c. PLAYER AVOIDANCE (active day & night; sprinting & torch spook from farther away!)
+  const torchLit = Boolean(ctx?.torchLit);
+  const isPlayerSprinting = playerSpeed > 4.0;
+  const playerFleeThreshold = torchLit
+    ? 21.0
+    : atmo.isNight
+    ? isPlayerSprinting
+      ? 15.0
+      : 9.5
+    : isPlayerSprinting
+    ? 18.0
+    : 11.5;
+  const playerTooClose = distP < playerFleeThreshold;
+
+  if (inOrTooCloseToWater) {
+    e.state = 'fleeing';
+    rig.fleeDuration = Math.max(rig.fleeDuration, 1.8);
+    rig.startleFleeTimer = Math.max(rig.startleFleeTimer, 1.5);
+    rig.fleeTargetAngle = findDryEscapeHeading(terrain, e.x, e.z, e.rotationY, _activeFiresScratch);
+  } else if (tooCloseToFire) {
+    if (e.state !== 'fleeing') {
+      e.state = 'fleeing';
+      rig.fleeDuration = 2.8;
+      rig.startleFleeTimer = Math.max(rig.startleFleeTimer, 2.0);
+    }
+    const awayFireAngle = Math.atan2(e.x - fireNow.fx, e.z - fireNow.fz);
+    rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
+      terrain,
+      e.x,
+      e.z,
+      awayFireAngle,
+      fireNow.fx,
+      fireNow.fz,
+      _activeFiresScratch
+    );
+  } else if (playerTooClose || rig.startleFleeTimer > 0) {
+    if (e.state !== 'fleeing') {
+      e.state = 'fleeing';
+      rig.fleeDuration = 2.4;
+      const awayPlayerAngle = Math.atan2(dxP, dzP);
+      rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
+        terrain,
+        e.x,
+        e.z,
+        awayPlayerAngle,
+        playerPos.x,
+        playerPos.z,
+        _activeFiresScratch
+      );
+    } else {
+      rig.fleeDuration = Math.max(rig.fleeDuration, 1.1);
+      const desired = Math.atan2(dxP, dzP);
+      const safeDesired = steerDryTangentAwayFromThreat(
+        terrain,
+        e.x,
+        e.z,
+        desired,
+        playerPos.x,
+        playerPos.z,
+        _activeFiresScratch
+      );
+      rig.fleeTargetAngle = lerpAngle(rig.fleeTargetAngle, safeDesired, Math.min(1, dt * 4.8));
+    }
+  } else if (e.state === 'fleeing') {
+    rig.fleeDuration -= dt;
+    if (rig.fleeDuration <= 0 && distP > playerFleeThreshold + 6 && fireNow.dist > 21) {
+      e.state = 'alert';
+      rig.alertTimer = 1.8;
+    }
+  } else if (distP < (atmo.isNight ? 16.5 : 22.0) || fireNow.dist < 22.0) {
+    if (fireNow.dist < 21.0) {
+      e.state = 'wandering';
+      rig.fleeTargetAngle = steerDryTangentAwayFromThreat(
+        terrain,
+        e.x,
+        e.z,
+        Math.atan2(e.x - fireNow.fx, e.z - fireNow.fz),
+        fireNow.fx,
+        fireNow.fz,
+        _activeFiresScratch
+      );
+      rig.wanderTimer = 3.0;
+    } else if (e.state !== 'alert') {
+      e.state = 'alert';
+      rig.alertTimer = 2.4;
+    }
+  } else if (e.state === 'alert') {
+    rig.alertTimer -= dt;
+    if (rig.alertTimer <= 0) {
+      e.state = 'wandering';
+      rig.wanderTimer = 3.5;
     }
   }
 
-  // -------------------------------------------------------------------------
-  // 2. SLEEK FEATHERED SOARING BIRDS (THERMAL SOARING, STARTLE AUDIO & HUNTING!)
-  // -------------------------------------------------------------------------
-  if (wr.bird) {
-    const rig = wr.bird;
-    if (rig.startleSoundCooldown > 0) rig.startleSoundCooldown = Math.max(0, rig.startleSoundCooldown - dt);
-
-    if (e.state === 'dead') {
-      // Shot bird tumbles downward and settles on terrain (huntable carcass until harvested!)
-      const gy = terrain.getHeight(e.x, e.z) + 0.08;
-      if (e.y > gy + 0.02) {
-        e.y = Math.max(gy, e.y - 5.2 * dt);
-        rig.root.rotation.z += dt * 3.1;
-        rig.root.rotation.x += dt * 2.3;
-        const limp = Math.sin(elapsed * 16.0) * 0.35;
-        rig.wingL.rotation.z = limp - 0.25;
-        rig.wingR.rotation.z = -limp + 0.25;
+  // State-driven movement & gait timing (startled deer flee FAST at 7.2 m/s!)
+  let moveSpeed = 0;
+  if (e.state === 'fleeing') {
+    moveSpeed = 7.2;
+    e.animPhase += dt * 14.0;
+  } else if (e.state === 'wandering') {
+    rig.wanderTimer -= dt;
+    if (rig.wanderTimer <= 0) {
+      if (Math.random() < 0.56) {
+        e.state = 'grazing';
+        rig.wanderTimer = 4.5 + Math.random() * 6.0;
       } else {
-        e.y = gy;
-        rig.root.rotation.x = 0.2;
-        rig.root.rotation.z = 1.48;
-        rig.wingL.rotation.z = -0.35;
-        rig.wingR.rotation.z = -0.25;
+        rig.fleeTargetAngle = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, _activeFiresScratch);
+        rig.wanderTimer = 3.5 + Math.random() * 4.5;
       }
-      rig.root.position.set(e.x, e.y, e.z);
-      return;
-    }
-
-    // Detect arrow wound hit -> burst away startled with 'bird_startle'!
-    if (e.health < rig.lastHealth) {
-      rig.lastHealth = e.health;
-      rig.startleTimer = Math.max(rig.startleTimer, 4.5);
-      if (emitSound && rig.startleSoundCooldown <= 0) {
-        const vol = THREE.MathUtils.clamp(1.0 - Math.hypot(e.x - playerPos.x, e.y - playerPos.y, e.z - playerPos.z) / 42.0, 0.25, 0.95);
-        emitSound('bird_startle', e.x, e.y, e.z, vol);
-        rig.startleSoundCooldown = 2.5;
+    } else {
+      const probeX = e.x + Math.sin(rig.fleeTargetAngle) * 2.6;
+      const probeZ = e.z + Math.cos(rig.fleeTargetAngle) * 2.6;
+      const probeFire = nearestFireToPoint(_activeFiresScratch, probeX, probeZ);
+      if (!isStrictlyDryLandForDeer(terrain, probeX, probeZ) || probeFire.dist < 17.0) {
+        rig.fleeTargetAngle = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, _activeFiresScratch);
+        rig.wanderTimer = Math.max(rig.wanderTimer, 1.8);
       }
     }
+    moveSpeed = 1.12;
+    e.animPhase += dt * 4.0;
+  } else if (e.state === 'grazing') {
+    rig.wanderTimer -= dt;
+    if (rig.wanderTimer <= 0) {
+      e.state = 'wandering';
+      rig.fleeTargetAngle = findSafeWanderHeading(terrain, e.x, e.z, e.rotationY, _activeFiresScratch);
+      rig.wanderTimer = 3.5 + Math.random() * 4.0;
+    }
+    moveSpeed = 0;
+    e.animPhase += dt * 1.4;
+  } else {
+    e.animPhase += dt * 2.0;
+  }
 
-    const distP = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
-    const dyP = Math.abs(e.y - (playerPos.y + 1.5));
-    const closeToPlayer = distP < 18.0 && dyP < 14.0;
+  // Execute movement with STRICT dry-land enforcement EVERY SINGLE STEP!
+  if (moveSpeed > 0.05) {
+    const turnSpeed = e.state === 'fleeing' ? 5.8 : 2.4;
+    const angDiff = shortestAngleDiff(e.rotationY, rig.fleeTargetAngle);
+    e.rotationY += Math.sign(angDiff) * Math.min(Math.abs(angDiff), dt * turnSpeed);
 
-    if (closeToPlayer && rig.startleTimer <= 0.2) {
-      rig.startleTimer = 3.8;
-      rig.orbitAltitude = Math.min(54, rig.orbitAltitude + 6.5);
-      if (emitSound && rig.startleSoundCooldown <= 0) {
-        const vol = THREE.MathUtils.clamp(1.0 - distP / 34.0, 0.25, 0.92);
-        emitSound('bird_startle', e.x, e.y, e.z, vol);
-        rig.startleSoundCooldown = 4.5;
+    const stepDist = moveSpeed * dt;
+    let moveAng = e.rotationY;
+    let moved = false;
+
+    const candidateOffsets = [0, 0.35, -0.35, 0.72, -0.72, 1.15, -1.15, 1.65, -1.65, 2.2, -2.2];
+    for (let k = 0; k < candidateOffsets.length; k++) {
+      const tryAng = moveAng + candidateOffsets[k];
+      const nx = e.x + Math.sin(tryAng) * stepDist;
+      const nz = e.z + Math.cos(tryAng) * stepDist;
+
+      const nextWater = terrain.getWaterDepth(nx, nz);
+      const nextLakeSdf = terrain.getLakeSignedDistance(nx, nz);
+      const nextLakeDist = terrain.getLakeDistance(nx, nz);
+      const nextGroundY = terrain.getHeight(nx, nz);
+      const nextCreekDist = terrain.getCreekDistance(nx, nz);
+      const nextSlope = terrain.getSlope(nx, nz);
+
+      // STRICT DRY LAND GUARD EVERY SINGLE STEP (nextLakeSdf >= 2.25m && height >= 0.48m!)
+      if (!inOrTooCloseToWater) {
+        if (
+          nextWater > 0.002 ||
+          nextLakeSdf < MIN_DEER_LAKE_SDF ||
+          nextLakeDist < MIN_DEER_LAKE_SDF ||
+          nextGroundY < MIN_DEER_GROUND_Y ||
+          nextCreekDist < MIN_DEER_CREEK_DIST ||
+          nextSlope > 0.62
+        ) {
+          continue;
+        }
+        // Also verify front hoof won't dip toward Mirrorwater Tarn shoreline!
+        const hoofX = nx + Math.sin(tryAng) * 0.55;
+        const hoofZ = nz + Math.cos(tryAng) * 0.55;
+        if (
+          terrain.getLakeSignedDistance(hoofX, hoofZ) < MIN_DEER_LAKE_SDF ||
+          terrain.getHeight(hoofX, hoofZ) < MIN_DEER_GROUND_Y
+        ) {
+          continue;
+        }
+      } else {
+        // Emergency escape inland — must strictly improve dry-land score!
+        const curScore = curLakeSdf + curGroundY * 3.0 - curWaterDepth * 12.0;
+        const nextScore = nextLakeSdf + nextGroundY * 3.0 - nextWater * 12.0;
+        if (nextScore <= curScore + 0.01 && !isStrictlyDryLandForDeer(terrain, nx, nz)) {
+          continue;
+        }
       }
+
+      const nextFire = nearestFireToPoint(_activeFiresScratch, nx, nz);
+      if (nextFire.dist < 12.0 && nextFire.dist <= fireNow.dist) {
+        continue;
+      }
+
+      e.x = nx;
+      e.z = nz;
+      e.velocityX = Math.sin(tryAng) * moveSpeed;
+      e.velocityZ = Math.cos(tryAng) * moveSpeed;
+      if (k > 0) rig.fleeTargetAngle = tryAng;
+      moved = true;
+      break;
     }
 
+    if (!moved) {
+      // Safe inland nudge away from lake center so deer can NEVER get wedged near water!
+      const awayLakeX = e.x - WORLD_CONFIG.LAKE_CENTER.x;
+      const awayLakeZ = e.z - WORLD_CONFIG.LAKE_CENTER.z;
+      const lLen = Math.hypot(awayLakeX, awayLakeZ) || 1;
+      const nx = e.x + (awayLakeX / lLen) * stepDist * 0.9;
+      const nz = e.z + (awayLakeZ / lLen) * stepDist * 0.9;
+      if (
+        terrain.isInsideBounds(nx, nz, 8) &&
+        terrain.getLakeSignedDistance(nx, nz) >= curLakeSdf &&
+        terrain.getWaterDepth(nx, nz) <= curWaterDepth
+      ) {
+        e.x = nx;
+        e.z = nz;
+        rig.fleeTargetAngle = Math.atan2(awayLakeX, awayLakeZ);
+      }
+      e.velocityX = 0;
+      e.velocityZ = 0;
+    }
+
+    if (emitSound && moved && (e.state === 'fleeing' || distP < 20.0)) {
+      rig.hoofStepTimer -= dt;
+      if (rig.hoofStepTimer <= 0) {
+        const fleeVol = e.state === 'fleeing' ? 0.88 : 0.38;
+        const atten = THREE.MathUtils.clamp(1.0 - distP / 28.0, 0.08, 1.0);
+        emitSound('deer_step', e.x, terrain.getHeight(e.x, e.z) + 0.12, e.z, fleeVol * atten);
+        rig.hoofStepTimer = e.state === 'fleeing' ? 0.20 : 0.56;
+      }
+    }
+  } else {
+    e.velocityX = 0;
+    e.velocityZ = 0;
+  }
+
+  // FINAL UNCONDITIONAL PER-FRAME IRONCLAD DRY-LAND GUARD!
+  // Guarantees NO deer hoof EVER stands in Mirrorwater Tarn shallow water (lakeSdf >= 2.25m && height >= 0.48m)!
+  const postLakeSdf = terrain.getLakeSignedDistance(e.x, e.z);
+  const postLakeDist = terrain.getLakeDistance(e.x, e.z);
+  const postGroundY = terrain.getHeight(e.x, e.z);
+  const postWater = terrain.getWaterDepth(e.x, e.z);
+  if (
+    postWater > 0.002 ||
+    postLakeSdf < MIN_DEER_LAKE_SDF ||
+    postLakeDist < MIN_DEER_LAKE_SDF ||
+    postGroundY < MIN_DEER_GROUND_Y
+  ) {
+    const safe = findNearestDryDeerSpot(terrain, e.x, e.z, _activeFiresScratch);
+    e.x = safe.x;
+    e.z = safe.z;
+    e.y = terrain.getHeight(safe.x, safe.z);
+    rig.root.position.set(e.x, e.y, e.z);
+  }
+
+  // Terrain height & natural alpine hillside alignment
+  const gy = terrain.getHeight(e.x, e.z);
+  e.y = gy;
+  rig.root.position.set(e.x, gy, e.z);
+  rig.root.rotation.y = e.rotationY;
+
+  const fwdX = Math.sin(e.rotationY) * 0.50;
+  const fwdZ = Math.cos(e.rotationY) * 0.50;
+  const hFront = terrain.getHeight(e.x + fwdX, e.z + fwdZ);
+  const hBack = terrain.getHeight(e.x - fwdX, e.z - fwdZ);
+  const leftX = Math.cos(e.rotationY) * 0.32;
+  const leftZ = -Math.sin(e.rotationY) * 0.32;
+  const hLeft = terrain.getHeight(e.x - leftX, e.z - leftZ);
+  const hRight = terrain.getHeight(e.x + leftX, e.z + leftZ);
+  const targetPitch = THREE.MathUtils.clamp((hBack - hFront) * 0.42, -0.22, 0.22);
+  const targetRoll = THREE.MathUtils.clamp((hRight - hLeft) * 0.42, -0.20, 0.20);
+  rig.root.rotation.x += (targetPitch - rig.root.rotation.x) * Math.min(1, dt * 6.0);
+  rig.root.rotation.z += (targetRoll - rig.root.rotation.z) * Math.min(1, dt * 6.0);
+
+  // Muscular red deer skeletal bone animation (shorter sloping neck looks natural & grounded — ZERO giraffe stiffness!)
+  const pelvisBone = rig.bones[0];
+  const neckBone = rig.bones[1];
+  const headBone = rig.bones[2];
+  const earLBone = rig.bones[3];
+  const earRBone = rig.bones[4];
+  const tailBone = rig.bones[5];
+
+  if (e.state === 'grazing') {
+    // Sample ground height right beneath muzzle so grazing touches real alpine meadow grass cleanly!
+    const muzzleX = e.x + Math.sin(e.rotationY) * 0.88;
+    const muzzleZ = e.z + Math.cos(e.rotationY) * 0.88;
+    const muzzleGroundY = terrain.getHeight(muzzleX, muzzleZ);
+    const deltaH = gy - muzzleGroundY;
+    // Dry-shore drinking ONLY strictly on elevated dry pebble bank (lakeSdf >= 2.8m && height >= 0.60m!)
+    const isDryShoreDrink =
+      curWaterDepth === 0 &&
+      curLakeSdf >= 2.8 &&
+      curLakeDist >= 2.8 &&
+      curGroundY >= 0.60 &&
+      Math.sin(elapsed * 0.45 + e.x) > 0.35;
+    if (isDryShoreDrink) {
+      const toLakeAng = Math.atan2(WORLD_CONFIG.LAKE_CENTER.x - e.x, WORLD_CONFIG.LAKE_CENTER.z - e.z);
+      e.rotationY = lerpAngle(e.rotationY, toLakeAng, Math.min(1, dt * 1.8));
+      if (Math.random() < dt * 0.08) {
+        onFishRipple({
+          x: WORLD_CONFIG.LAKE_CENTER.x + (e.x - WORLD_CONFIG.LAKE_CENTER.x) * 0.88,
+          y: WORLD_CONFIG.LAKE_LEVEL + 0.025,
+          z: WORLD_CONFIG.LAKE_CENTER.z + (e.z - WORLD_CONFIG.LAKE_CENTER.z) * 0.88,
+        });
+      }
+    }
+    const grazeBob = Math.sin(e.animPhase * 2.8) * 0.055;
+    const neckTarget = THREE.MathUtils.clamp(1.02 + deltaH * 0.55 + grazeBob + (isDryShoreDrink ? 0.08 : 0), 0.78, 1.32);
+    neckBone.rotation.x += (neckTarget - neckBone.rotation.x) * Math.min(1, dt * 3.8);
+    neckBone.rotation.y += (Math.sin(elapsed * 0.65 + e.x) * 0.12 - neckBone.rotation.y) * Math.min(1, dt * 2.5);
+    headBone.rotation.x += (0.40 - grazeBob * 0.50 - headBone.rotation.x) * Math.min(1, dt * 3.8);
+    headBone.rotation.y *= 0.92;
+    earLBone.rotation.z += (0.64 + Math.sin(elapsed * 2.6 + e.x) * 0.16 - earLBone.rotation.z) * Math.min(1, dt * 6.0);
+    earRBone.rotation.z += (-0.64 - Math.cos(elapsed * 2.2 + e.z) * 0.16 - earRBone.rotation.z) * Math.min(1, dt * 6.0);
+    tailBone.rotation.x = 0.52 + Math.sin(elapsed * 4.1 + e.x) * 0.08;
+    pelvisBone.position.y = Math.sin(e.animPhase * 1.5) * 0.01;
+    pelvisBone.rotation.x = 0;
+    for (const leg of rig.legs) {
+      leg.upperBone.rotation.x *= 0.86;
+      leg.lowerBone.rotation.x *= 0.86;
+    }
+  } else if (e.state === 'alert') {
+    // Noble proud alert posture with muscular sloping neck held forward & attentive!
+    neckBone.rotation.x += (-0.14 - neckBone.rotation.x) * Math.min(1, dt * 6.5);
+    neckBone.rotation.y *= 0.88;
+    headBone.rotation.x += (0.06 - headBone.rotation.x) * Math.min(1, dt * 6.5);
+    headBone.rotation.y = Math.sin(elapsed * 2.3 + e.x) * 0.14;
+    earLBone.rotation.z += (0.26 + Math.sin(elapsed * 4.5) * 0.08 - earLBone.rotation.z) * Math.min(1, dt * 8.0);
+    earRBone.rotation.z += (-0.26 - Math.cos(elapsed * 4.1) * 0.08 - earRBone.rotation.z) * Math.min(1, dt * 8.0);
+    tailBone.rotation.x = 0.72;
+    pelvisBone.position.y = Math.sin(elapsed * 3.0) * 0.012;
+    pelvisBone.rotation.x = 0;
+    for (const leg of rig.legs) {
+      leg.upperBone.rotation.x *= 0.84;
+      leg.lowerBone.rotation.x *= 0.84;
+    }
+  } else if (e.state === 'fleeing') {
+    // Fast dynamic alpine bounding gallop + raised white alarm flag tail!
+    const p = e.animPhase;
+    const bound = Math.sin(p);
+    neckBone.rotation.x += (0.22 + bound * 0.14 - neckBone.rotation.x) * Math.min(1, dt * 11.0);
+    neckBone.rotation.y *= 0.85;
+    headBone.rotation.x += (0.10 - headBone.rotation.x) * Math.min(1, dt * 10.0);
+    headBone.rotation.y *= 0.85;
+    earLBone.rotation.z += (0.45 - earLBone.rotation.z) * Math.min(1, dt * 8.0);
+    earRBone.rotation.z += (-0.45 - earRBone.rotation.z) * Math.min(1, dt * 8.0);
+    pelvisBone.position.y = Math.max(0, Math.sin(p * 2.0)) * 0.22;
+    pelvisBone.rotation.x = bound * 0.14;
+    tailBone.rotation.x = 1.28;
+    for (const leg of rig.legs) {
+      const lp = p + (leg.isFront ? 0 : 1.45) + leg.side * 0.22;
+      leg.upperBone.rotation.x = Math.sin(lp) * 0.88;
+      leg.lowerBone.rotation.x = (leg.isFront ? -1 : 1) * Math.max(0, Math.cos(lp)) * 0.96;
+    }
+  } else {
+    // Graceful 4-beat diagonal walking stride with natural knee/hock flexion
+    const p = e.animPhase;
+    neckBone.rotation.x += (0.12 + Math.sin(p * 2.0) * 0.04 - neckBone.rotation.x) * Math.min(1, dt * 4.8);
+    neckBone.rotation.y *= 0.9;
+    headBone.rotation.x += (0.12 - headBone.rotation.x) * Math.min(1, dt * 4.8);
+    headBone.rotation.y *= 0.9;
+    earLBone.rotation.z += (0.54 + Math.sin(elapsed * 2.4 + e.x) * 0.14 - earLBone.rotation.z) * Math.min(1, dt * 5.0);
+    earRBone.rotation.z += (-0.54 - Math.cos(elapsed * 2.1 + e.z) * 0.14 - earRBone.rotation.z) * Math.min(1, dt * 5.0);
+    tailBone.rotation.x = 0.60;
+    pelvisBone.position.y = Math.abs(Math.sin(p)) * 0.032;
+    pelvisBone.rotation.x = Math.sin(p * 2.0) * 0.02;
+    for (const leg of rig.legs) {
+      const lp = p + leg.phaseOffset;
+      leg.upperBone.rotation.x = Math.sin(lp) * 0.44;
+      leg.lowerBone.rotation.x = (leg.isFront ? 1 : -1) * Math.max(0, Math.cos(lp)) * 0.46;
+    }
+  }
+}
+
+/**
+ * Per-frame Feathered Mountain Bird update (Golden Eagles & Alpine Choughs):
+ * Includes dramatic coordinated Flock Crossing across Mirrorwater Tarn when Frostspire Summit Beacon is lit!
+ */
+export function updateBirdRuntime(
+  wr: WildlifeRuntime,
+  dt: number,
+  elapsed: number,
+  atmo: AtmosphereState,
+  playerPos: Vec3,
+  terrain: ITerrainSystem,
+  ctx?: WildlifeUpdateContext
+): void {
+  const e = wr.entity;
+  const rig = wr.bird;
+  if (!rig) return;
+
+  if (rig.startleSoundCooldown > 0) rig.startleSoundCooldown = Math.max(0, rig.startleSoundCooldown - dt);
+  const emitSound = ctx?.onWildlifeSound;
+
+  if (e.state === 'harvested') return;
+
+  if (e.state === 'dead') {
+    const gy = terrain.getHeight(e.x, e.z) + 0.08;
+    if (e.y > gy + 0.02) {
+      e.y = Math.max(gy, e.y - 5.2 * dt);
+      rig.tumbleRotZ += dt * 3.1;
+      rig.tumbleRotX += dt * 2.3;
+      rig.currentFlapAngle = Math.sin(elapsed * 16.0) * 0.32 - 0.2;
+    } else {
+      e.y = gy;
+      rig.tumbleRotX = 0.2;
+      rig.tumbleRotZ = 1.48;
+      rig.currentFlapAngle = -0.30;
+    }
+    return;
+  }
+
+  if (e.health < rig.lastHealth) {
+    rig.lastHealth = e.health;
+    rig.startleTimer = Math.max(rig.startleTimer, 4.5);
+    if (emitSound && rig.startleSoundCooldown <= 0) {
+      const vol = THREE.MathUtils.clamp(1.0 - Math.hypot(e.x - playerPos.x, e.y - playerPos.y, e.z - playerPos.z) / 42.0, 0.25, 0.95);
+      emitSound('bird_startle', e.x, e.y, e.z, vol);
+      rig.startleSoundCooldown = 2.5;
+    }
+  }
+
+  const distP = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
+  const dyP = Math.abs(e.y - (playerPos.y + 1.5));
+  const closeToPlayer = distP < 18.0 && dyP < 14.0;
+
+  if (closeToPlayer && rig.startleTimer <= 0.2 && rig.lakeCrossingTimer <= 0) {
+    rig.startleTimer = 3.8;
+    rig.orbitAltitude = Math.min(54, rig.orbitAltitude + 6.5);
+    if (emitSound && rig.startleSoundCooldown <= 0) {
+      const vol = THREE.MathUtils.clamp(1.0 - distP / 34.0, 0.25, 0.92);
+      emitSound('bird_startle', e.x, e.y, e.z, vol);
+      rig.startleSoundCooldown = 4.5;
+    }
+  }
+
+  const prevX = e.x;
+  const prevZ = e.z;
+  let targetX = e.x;
+  let targetY = e.y;
+  let targetZ = e.z;
+
+  if (rig.lakeCrossingTimer > 0) {
+    // EPIC FLOCK ACROSS MIRRORWATER TARN (triggered by Frostspire Summit Beacon / launchAllBirdsAcrossLake!)
+    rig.lakeCrossingTimer = Math.max(0, rig.lakeCrossingTimer - dt);
+    const cx = WORLD_CONFIG.LAKE_CENTER.x;
+    const cz = WORLD_CONFIG.LAKE_CENTER.z;
+    const sweepRadiusX = 34 + (rig.index % 3) * 8;
+    const sweepRadiusZ = 24 + (rig.index % 3) * 5;
+    const dir = rig.index % 2 === 0 ? 1 : -1;
+    rig.lakeCrossingPhase += dt * (0.48 + (rig.index % 3) * 0.05) * dir;
+
+    // Wide dramatic sweeping alpine arc soaring right across Mirrorwater Tarn & visible from both Summit & Lake!
+    targetX = cx + Math.cos(rig.lakeCrossingPhase) * sweepRadiusX;
+    targetZ = cz + Math.sin(rig.lakeCrossingPhase) * sweepRadiusZ;
+    const baseFlockAlt = 16.5 + (rig.index % 4) * 3.2 + Math.sin(rig.lakeCrossingPhase * 1.5 + rig.index) * 1.8;
+    const gy = terrain.getHeight(targetX, targetZ);
+    targetY = Math.max(gy + 9.0, baseFlockAlt);
+    rig.orbitAltitude = targetY;
+
+    const blend = Math.min(1, dt * 3.4);
+    e.x += (targetX - e.x) * blend;
+    e.z += (targetZ - e.z) * blend;
+    e.y += (targetY - e.y) * blend;
+
+    const flapFreq = rig.flapSpeed * 1.9;
+    rig.currentFlapAngle = Math.sin(elapsed * flapFreq + rig.index * 1.4) * 0.62 + 0.14;
+    e.state = 'soaring';
+    e.animPhase += dt;
+  } else {
     if (rig.startleTimer > 0) {
       rig.startleTimer = Math.max(0, rig.startleTimer - dt);
       rig.orbitAltitude = Math.min(54, rig.orbitAltitude + dt * 4.2);
@@ -2075,113 +2465,274 @@ export function updateWildlifeRuntime(
     }
 
     rig.orbitPhase += rig.orbitSpeed * dt * (rig.startleTimer > 0 ? 1.95 : 1.0);
-    const targetX = rig.orbitCenterX + Math.cos(rig.orbitPhase) * rig.orbitRadius;
-    const targetZ = rig.orbitCenterZ + Math.sin(rig.orbitPhase) * rig.orbitRadius;
+    targetX = rig.orbitCenterX + Math.cos(rig.orbitPhase) * rig.orbitRadius;
+    targetZ = rig.orbitCenterZ + Math.sin(rig.orbitPhase) * rig.orbitRadius;
     const gy = terrain.getHeight(targetX, targetZ);
-    const targetY = Math.max(gy + 8.5, rig.orbitAltitude + Math.sin(elapsed * 0.7 + rig.orbitPhase) * 1.35);
+    targetY = Math.max(gy + 8.5, rig.orbitAltitude + Math.sin(elapsed * 0.7 + rig.orbitPhase) * 1.35);
 
-    const prevX = e.x;
-    const prevZ = e.z;
     const blend = Math.min(1, dt * 3.8);
     e.x += (targetX - e.x) * blend;
     e.z += (targetZ - e.z) * blend;
     e.y += (targetY - e.y) * blend;
 
-    const vx = e.x - prevX;
-    const vz = e.z - prevZ;
-    if (Math.hypot(vx, vz) > 0.001) {
-      e.rotationY = Math.atan2(vx, vz);
-    }
-    e.velocityX = vx / Math.max(dt, 0.001);
-    e.velocityZ = vz / Math.max(dt, 0.001);
-    e.state = rig.startleTimer > 0 ? 'fleeing' : 'soaring';
-    e.animPhase += dt;
-
-    // Soaring glide + deep curved feathered wingbeats (rapid burst flapping when startled!)
     const flapFreq = rig.startleTimer > 0 ? rig.flapSpeed * 2.25 : rig.flapSpeed;
     const glideWave =
       rig.startleTimer > 0 ? 1.0 : Math.max(0.18, Math.sin(elapsed * 0.8 + rig.orbitPhase * 2.1) * 0.5 + 0.5);
-    const flapAngle = Math.sin(elapsed * flapFreq + rig.orbitPhase * 3.0) * (0.22 + glideWave * 0.52);
-    // Subtle soaring dihedral upward wing curve + downstroke!
-    rig.wingL.rotation.z = flapAngle + 0.10;
-    rig.wingR.rotation.z = -flapAngle - 0.10;
-
-    rig.root.position.set(e.x, e.y, e.z);
-    rig.root.rotation.y = e.rotationY;
-    rig.root.rotation.z = -rig.orbitSpeed * 0.26; // Natural banked thermal turn!
+    rig.currentFlapAngle = Math.sin(elapsed * flapFreq + rig.orbitPhase * 3.0) * (0.22 + glideWave * 0.52) + 0.10;
+    e.state = rig.startleTimer > 0 ? 'fleeing' : 'soaring';
+    e.animPhase += dt;
   }
 
-  // -------------------------------------------------------------------------
-  // 3. MIRRORWATER TARN ALPINE TROUT (SCULPTED S-WAVE SWIMMING & SPOOK DARTING!)
-  // -------------------------------------------------------------------------
-  if (wr.fish) {
-    const rig = wr.fish;
-    const distP = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
-    const playerNearWater = distP < 4.8 && playerPos.y < WORLD_CONFIG.LAKE_LEVEL + 1.4;
-    if (playerNearWater) {
-      rig.spookTimer = 1.8;
-    } else if (rig.spookTimer > 0) {
-      rig.spookTimer = Math.max(0, rig.spookTimer - dt);
+  const vx = e.x - prevX;
+  const vz = e.z - prevZ;
+  if (Math.hypot(vx, vz) > 0.001) {
+    e.rotationY = Math.atan2(vx, vz);
+  }
+  e.velocityX = vx / Math.max(dt, 0.001);
+  e.velocityZ = vz / Math.max(dt, 0.001);
+  const bankTarget = rig.lakeCrossingTimer > 0 ? 0.22 * (rig.index % 2 === 0 ? 1 : -1) : -rig.orbitSpeed * 0.26;
+  rig.bankAngle += (bankTarget - rig.bankAngle) * Math.min(1, dt * 4.0);
+  void atmo;
+}
+
+/**
+ * Updates BOTH InstancedMesh matrices (body + GPU-flapping wings) for all 9 birds — ZERO GC!
+ */
+export function syncBirdInstanceMatrices(
+  flock: BirdInstancedFlock,
+  runtimes: ReadonlyArray<WildlifeRuntime>
+): void {
+  const flapArr = flock.wingFlapAttr.array as Float32Array;
+  for (let i = 0; i < flock.count; i++) {
+    const wr = runtimes[i];
+    if (!wr || !wr.bird || wr.entity.state === 'harvested') {
+      flock.bodyInstanced.setMatrixAt(i, _hiddenMat4);
+      flock.wingsInstanced.setMatrixAt(i, _hiddenMat4);
+      flapArr[i] = 0;
+      continue;
+    }
+    const e = wr.entity;
+    const rig = wr.bird;
+    _tmpPos.set(e.x, e.y, e.z);
+    _tmpScale.setScalar(rig.scale);
+    if (e.state === 'dead') {
+      _tmpEuler.set(rig.tumbleRotX, e.rotationY, rig.tumbleRotZ, 'YXZ');
+    } else {
+      _tmpEuler.set(0, e.rotationY, rig.bankAngle, 'YXZ');
+    }
+    _tmpQuat.setFromEuler(_tmpEuler);
+    _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+    flock.bodyInstanced.setMatrixAt(i, _tmpMat4);
+    flock.wingsInstanced.setMatrixAt(i, _tmpMat4);
+    flapArr[i] = rig.currentFlapAngle;
+  }
+  flock.bodyInstanced.instanceMatrix.needsUpdate = true;
+  flock.wingsInstanced.instanceMatrix.needsUpdate = true;
+  flock.wingFlapAttr.needsUpdate = true;
+}
+
+/**
+ * Per-frame Alpine Lake Trout & Floating Dead Fish update!
+ * - Living trout swim gracefully in Mirrorwater Tarn crystal-clear shallows & dart away from wading player.
+ * - Shot fish float BELLY-UP on the lake surface for 20s before gently sinking so player can wade up and press [E]!
+ */
+export function updateFishRuntime(
+  wr: WildlifeRuntime,
+  dt: number,
+  elapsed: number,
+  playerPos: Vec3,
+  terrain: ITerrainSystem,
+  onFishRipple: (pos: Vec3) => void
+): void {
+  const e = wr.entity;
+  const rig = wr.fish;
+  if (!rig) return;
+
+  if (e.state === 'harvested') {
+    rig.isFloatingDead = false;
+    return;
+  }
+
+  // Floating belly-up dead fish on Mirrorwater Tarn surface (20s before sinking!)
+  if (e.state === 'dead' || rig.isFloatingDead) {
+    e.state = 'dead';
+    rig.isFloatingDead = true;
+    rig.deadFloatTimer -= dt;
+
+    // Gentle drift on lake surface current
+    const nx = e.x + rig.driftX * dt;
+    const nz = e.z + rig.driftZ * dt;
+    if (terrain.getWaterDepth(nx, nz) > 0.08) {
+      e.x = nx;
+      e.z = nz;
+    }
+    rig.driftX *= Math.max(0, 1 - dt * 0.35);
+    rig.driftZ *= Math.max(0, 1 - dt * 0.35);
+
+    // Float belly-up on surface for 20s, then gently sink during final 3s!
+    if (rig.deadFloatTimer <= 0) {
+      e.harvested = true;
+      e.state = 'harvested';
+      rig.isFloatingDead = false;
+      return;
+    }
+    if (rig.deadFloatTimer < 3.0) {
+      rig.sinkOffsetY -= dt * 0.24;
+    } else {
+      rig.sinkOffsetY = 0;
     }
 
-    const spookBoost = rig.spookTimer > 0 ? 3.1 : 1.0;
-    rig.swimPhase += dt * rig.swimSpeed * spookBoost;
+    const bob = Math.sin(elapsed * 2.4 + rig.slotIndex * 1.9) * 0.018;
+    e.y = WORLD_CONFIG.LAKE_LEVEL + 0.032 + bob + rig.sinkOffsetY;
+    // Limp, delicate surface sway (no active swimming wag)
+    rig.tailWagAngle = Math.sin(elapsed * 3.2 + rig.slotIndex) * 0.08;
 
-    let nx = rig.centerX + Math.cos(rig.swimPhase) * rig.orbitRadiusX;
-    let nz = rig.centerZ + Math.sin(rig.swimPhase) * rig.orbitRadiusZ;
-
-    // Dart gently away from wading/swimming player!
-    if (rig.spookTimer > 0 && distP > 0.05) {
-      const awayX = (e.x - playerPos.x) / distP;
-      const awayZ = (e.z - playerPos.z) / distP;
-      const dartX = nx + awayX * dt * 3.8;
-      const dartZ = nz + awayZ * dt * 3.8;
-      if (terrain.getWaterDepth(dartX, dartZ) >= 0.25) {
-        nx = dartX;
-        nz = dartZ;
-      }
-    }
-
-    // Keep strictly inside Mirrorwater Tarn water basin
-    if (terrain.getWaterDepth(nx, nz) < 0.24) {
-      rig.centerX += (WORLD_CONFIG.LAKE_CENTER.x - rig.centerX) * dt * 1.6;
-      rig.centerZ += (WORLD_CONFIG.LAKE_CENTER.z - rig.centerZ) * dt * 1.6;
-      nx = e.x;
-      nz = e.z;
-    }
-
-    const vx = nx - e.x;
-    const vz = nz - e.z;
-    e.x = nx;
-    e.z = nz;
-    e.y = WORLD_CONFIG.LAKE_LEVEL + rig.depthOffset + Math.sin(elapsed * 2.2 + rig.swimPhase) * 0.05;
-    if (Math.hypot(vx, vz) > 0.0005) {
-      e.rotationY = Math.atan2(vx, vz);
-    }
-    e.velocityX = vx / Math.max(dt, 0.001);
-    e.velocityZ = vz / Math.max(dt, 0.001);
-    e.animPhase += dt * 9.2 * spookBoost;
-
-    // Sleek S-wave trout propulsion & caudal tail oscillation
-    const tailWag = Math.sin(e.animPhase * 1.9) * 0.52;
-    rig.tailGroup.rotation.y = tailWag;
-    rig.bodyGroup.rotation.y = Math.sin(e.animPhase * 1.9 - 0.75) * 0.15;
-    rig.root.position.set(e.x, e.y, e.z);
-    rig.root.rotation.y = e.rotationY;
-
-    // Occasional delicate surface ripple when trout rises near surface
     rig.nextRippleTimer -= dt;
-    if (rig.nextRippleTimer <= 0) {
-      rig.nextRippleTimer = 6.5 + Math.random() * 8.5;
-      if (distP < 32) {
-        onFishRipple({ x: e.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.02, z: e.z });
-      }
+    if (rig.nextRippleTimer <= 0 && rig.deadFloatTimer > 2.0) {
+      rig.nextRippleTimer = 2.6 + Math.random() * 1.8;
+      onFishRipple({ x: e.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.025, z: e.z });
+    }
+    return;
+  }
+
+  // Living swimming trout
+  const distP = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
+  const playerNearWater = distP < 4.8 && playerPos.y < WORLD_CONFIG.LAKE_LEVEL + 1.4;
+  if (playerNearWater) {
+    rig.spookTimer = 1.8;
+  } else if (rig.spookTimer > 0) {
+    rig.spookTimer = Math.max(0, rig.spookTimer - dt);
+  }
+
+  const spookBoost = rig.spookTimer > 0 ? 3.1 : 1.0;
+  rig.swimPhase += dt * rig.swimSpeed * spookBoost;
+
+  let nx = rig.centerX + Math.cos(rig.swimPhase) * rig.orbitRadiusX;
+  let nz = rig.centerZ + Math.sin(rig.swimPhase) * rig.orbitRadiusZ;
+
+  if (rig.spookTimer > 0 && distP > 0.05) {
+    const awayX = (e.x - playerPos.x) / distP;
+    const awayZ = (e.z - playerPos.z) / distP;
+    const dartX = nx + awayX * dt * 3.8;
+    const dartZ = nz + awayZ * dt * 3.8;
+    if (terrain.getWaterDepth(dartX, dartZ) >= 0.24) {
+      nx = dartX;
+      nz = dartZ;
+    }
+  }
+
+  if (terrain.getWaterDepth(nx, nz) < 0.22) {
+    rig.centerX += (WORLD_CONFIG.LAKE_CENTER.x - rig.centerX) * dt * 1.6;
+    rig.centerZ += (WORLD_CONFIG.LAKE_CENTER.z - rig.centerZ) * dt * 1.6;
+    nx = e.x;
+    nz = e.z;
+  }
+
+  const vx = nx - e.x;
+  const vz = nz - e.z;
+  e.x = nx;
+  e.z = nz;
+  e.y = WORLD_CONFIG.LAKE_LEVEL + rig.depthOffset + Math.sin(elapsed * 2.2 + rig.swimPhase) * 0.05;
+  if (Math.hypot(vx, vz) > 0.0005) {
+    e.rotationY = Math.atan2(vx, vz);
+  }
+  e.velocityX = vx / Math.max(dt, 0.001);
+  e.velocityZ = vz / Math.max(dt, 0.001);
+  e.animPhase += dt * 9.2 * spookBoost;
+
+  rig.tailWagAngle = Math.sin(e.animPhase * 1.9) * 0.92;
+
+  rig.nextRippleTimer -= dt;
+  if (rig.nextRippleTimer <= 0) {
+    rig.nextRippleTimer = 6.5 + Math.random() * 8.5;
+    if (distP < 32) {
+      onFishRipple({ x: e.x, y: WORLD_CONFIG.LAKE_LEVEL + 0.02, z: e.z });
     }
   }
 }
 
 /**
- * Gently startles nearby birds into panicked flight with 'bird_startle' audio & alerts/flees nearby deer!
+ * Updates BOTH InstancedMesh matrices (body + GPU-wagging caudal tail) for ALL fish & floating dead fish — ZERO GC!
+ */
+export function syncFishInstanceMatrices(
+  school: FishInstancedSchool,
+  fishRuntimes: ReadonlyArray<WildlifeRuntime>
+): void {
+  const wagArr = school.tailWagAttr.array as Float32Array;
+  for (let slot = 0; slot < school.maxSlots; slot++) {
+    // Find runtime occupying this slot
+    let active: WildlifeRuntime | null = null;
+    for (let i = 0; i < fishRuntimes.length; i++) {
+      if (fishRuntimes[i].fish && fishRuntimes[i].fish!.slotIndex === slot) {
+        active = fishRuntimes[i];
+        break;
+      }
+    }
+    if (!active || !active.fish || active.entity.state === 'harvested') {
+      school.bodyInstanced.setMatrixAt(slot, _hiddenMat4);
+      school.tailInstanced.setMatrixAt(slot, _hiddenMat4);
+      wagArr[slot] = 0;
+      continue;
+    }
+    const e = active.entity;
+    const rig = active.fish;
+    _tmpPos.set(e.x, e.y, e.z);
+    _tmpScale.setScalar(rig.bodyScale);
+    if (e.state === 'dead' || rig.isFloatingDead) {
+      // BELLY-UP floating dead trout clearly visible on Mirrorwater Tarn surface!
+      const bellyUpRoll = Math.PI + Math.sin(e.animPhase + rig.slotIndex * 2.1) * 0.16;
+      const bellyUpPitch = Math.cos(e.animPhase * 0.7 + rig.slotIndex) * 0.06;
+      _tmpEuler.set(bellyUpPitch, e.rotationY, bellyUpRoll, 'YXZ');
+    } else {
+      const bodySway = Math.sin(e.animPhase * 1.9 - 0.7) * 0.10;
+      _tmpEuler.set(0, e.rotationY + bodySway, 0, 'YXZ');
+    }
+    _tmpQuat.setFromEuler(_tmpEuler);
+    _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+
+    school.bodyInstanced.setMatrixAt(slot, _tmpMat4);
+    school.tailInstanced.setMatrixAt(slot, _tmpMat4);
+    wagArr[slot] = rig.tailWagAngle;
+  }
+  school.bodyInstanced.instanceMatrix.needsUpdate = true;
+  school.tailInstanced.instanceMatrix.needsUpdate = true;
+  school.tailWagAttr.needsUpdate = true;
+}
+
+/**
+ * Launches ALL 9 mountain birds soaring dramatically in coordinated flock formation across Mirrorwater Tarn!
+ */
+export function launchBirdsAcrossLake(
+  runtimes: ReadonlyArray<WildlifeRuntime>,
+  onWildlifeSound?: (sound: 'deer_step' | 'bird_startle', x: number, y: number, z: number, volume?: number) => void
+): void {
+  const cx = WORLD_CONFIG.LAKE_CENTER.x;
+  const cz = WORLD_CONFIG.LAKE_CENTER.z;
+  let birdIdx = 0;
+  for (let i = 0; i < runtimes.length; i++) {
+    const wr = runtimes[i];
+    if (!wr.bird || wr.entity.state === 'dead' || wr.entity.state === 'harvested') continue;
+    const rig = wr.bird;
+    rig.lakeCrossingTimer = 18.0 + (birdIdx % 3) * 1.5;
+    // Spread flock dramatically across sweeping arc spanning Frostspire -> Mirrorwater Tarn!
+    rig.lakeCrossingPhase = (birdIdx / 9) * Math.PI * 1.45 - 2.1;
+    rig.startleTimer = 4.2;
+    rig.orbitAltitude = Math.max(rig.orbitAltitude, 22.0 + (birdIdx % 4) * 2.8);
+    if (onWildlifeSound && rig.startleSoundCooldown <= 0) {
+      const x = wr.entity.x;
+      const y = wr.entity.y;
+      const z = wr.entity.z;
+      onWildlifeSound('bird_startle', x, y, z, 0.85);
+      rig.startleSoundCooldown = 2.0 + (birdIdx % 4) * 0.45;
+    }
+    void cx;
+    void cz;
+    birdIdx++;
+  }
+}
+
+/**
+ * Gently startles nearby birds into panicked flight with 'bird_startle' audio & bolts nearby deer at 7.2 m/s!
  */
 export function startleNearbyWildlife(
   runtimes: ReadonlyArray<WildlifeRuntime>,
@@ -2201,9 +2752,11 @@ export function startleNearbyWildlife(
         onWildlifeSound('bird_startle', e.x, e.y, e.z, THREE.MathUtils.clamp(1.0 - d / (radius * 1.4), 0.25, 0.95));
         wr.bird.startleSoundCooldown = 3.5;
       }
-    } else if (wr.deer && d < radius * 0.72) {
+    } else if (wr.deer && d < radius * 0.92) {
+      // Startled deer (axe swing, sprint, fire!) bolt swiftly at 7.2 m/s!
       e.state = 'fleeing';
-      wr.deer.fleeDuration = Math.max(wr.deer.fleeDuration, 2.4);
+      wr.deer.fleeDuration = Math.max(wr.deer.fleeDuration, 3.4);
+      wr.deer.startleFleeTimer = Math.max(wr.deer.startleFleeTimer, 3.0);
       wr.deer.fleeTargetAngle = Math.atan2(e.x - pos.x, e.z - pos.z);
     } else if (wr.fish && d < radius * 0.55) {
       wr.fish.spookTimer = Math.max(wr.fish.spookTimer, 2.2);
@@ -2226,17 +2779,18 @@ function findDryEscapeHeading(
   let bestScore = -Infinity;
   for (let k = 0; k < 12; k++) {
     const a = curAngle + (k / 12) * Math.PI * 2;
-    const tx = x + Math.sin(a) * 2.2;
-    const tz = z + Math.cos(a) * 2.2;
+    const tx = x + Math.sin(a) * 2.4;
+    const tz = z + Math.cos(a) * 2.4;
     if (!terrain.isInsideBounds(tx, tz, 8)) continue;
     const wd = terrain.getWaterDepth(tx, tz);
     const lsdf = terrain.getLakeSignedDistance(tx, tz);
+    const gy = terrain.getHeight(tx, tz);
     const cd = terrain.getCreekDistance(tx, tz);
     const slope = terrain.getSlope(tx, tz);
     const fire = nearestFireToPoint(activeFires, tx, tz);
     const curFire = nearestFireToPoint(activeFires, x, z);
     const fireScore = fire.dist >= curFire.dist ? 4.0 : -6.0;
-    const score = lsdf * 1.4 - wd * 14.0 + Math.min(cd, 6) * 0.5 - slope * 4.0 + fireScore;
+    const score = lsdf * 1.8 + gy * 2.5 - wd * 18.0 + Math.min(cd, 6) * 0.5 - slope * 4.0 + fireScore;
     if (score > bestScore) {
       bestScore = score;
       bestAng = a;
@@ -2259,15 +2813,13 @@ function steerDryTangentAwayFromThreat(
   const curFire = nearestFireToPoint(activeFires, x, z);
   const nextFire = nearestFireToPoint(activeFires, tx, tz);
 
-  // If direct away angle is strictly dry and fire-safe, take it!
   if (
     isStrictlyDryLandForDeer(terrain, tx, tz) &&
-    (nextFire.dist >= 14.0 || nextFire.dist > curFire.dist + 0.2)
+    (nextFire.dist >= 15.0 || nextFire.dist > curFire.dist + 0.2)
   ) {
     return desiredAwayAngle;
   }
 
-  // Otherwise smoothly sweep around shoreline tangent (never freezes at lake edge!)
   let bestAng = desiredAwayAngle;
   let bestScore = -Infinity;
   for (const offset of [0, 0.4, -0.4, 0.8, -0.8, 1.25, -1.25, 1.7, -1.7, 2.2, -2.2]) {
@@ -2276,10 +2828,10 @@ function steerDryTangentAwayFromThreat(
     const pz = z + Math.cos(a) * 2.6;
     if (!isStrictlyDryLandForDeer(terrain, px, pz)) continue;
     const fNext = nearestFireToPoint(activeFires, px, pz);
-    if (fNext.dist < 12.0 && fNext.dist <= curFire.dist) continue;
+    if (fNext.dist < 13.0 && fNext.dist <= curFire.dist) continue;
     const dThreat = Math.hypot(px - threatX, pz - threatZ);
     const lsdf = terrain.getLakeSignedDistance(px, pz);
-    const score = dThreat * 0.9 + Math.min(lsdf, 16) * 0.45 - Math.abs(offset) * 1.1 + Math.min(fNext.dist, 22) * 0.3;
+    const score = dThreat * 0.9 + Math.min(lsdf, 18) * 0.55 - Math.abs(offset) * 1.1 + Math.min(fNext.dist, 24) * 0.3;
     if (score > bestScore) {
       bestScore = score;
       bestAng = a;
@@ -2298,16 +2850,16 @@ function findSafeWanderHeading(
   const curFire = nearestFireToPoint(activeFires, x, z);
   let bestAng = curAngle + (Math.random() - 0.5) * 1.4;
   let bestScore = -Infinity;
-  for (let k = 0; k < 10; k++) {
-    const offset = (k / 10) * Math.PI * 2 - Math.PI;
+  for (let k = 0; k < 12; k++) {
+    const offset = (k / 12) * Math.PI * 2 - Math.PI;
     const a = curAngle + offset;
     const tx = x + Math.sin(a) * 4.2;
     const tz = z + Math.cos(a) * 4.2;
     if (!isStrictlyDryLandForDeer(terrain, tx, tz)) continue;
     const fNext = nearestFireToPoint(activeFires, tx, tz);
-    if (fNext.dist < 17.0 && fNext.dist <= curFire.dist) continue;
+    if (fNext.dist < 18.0 && fNext.dist <= curFire.dist) continue;
     const lsdf = terrain.getLakeSignedDistance(tx, tz);
-    const score = Math.min(fNext.dist, 26) * 0.5 + Math.min(lsdf, 18) * 0.35 - Math.abs(offset) * 0.85;
+    const score = Math.min(fNext.dist, 26) * 0.5 + Math.min(lsdf, 20) * 0.45 - Math.abs(offset) * 0.85;
     if (score > bestScore) {
       bestScore = score;
       bestAng = a;

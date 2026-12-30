@@ -61,12 +61,20 @@ export const ICONS = {
   ),
 
   canteen: illustSvg(
-    `<path d="M14.8 4.5h2.6c1.4 0 2.3 1 2.3 2.4v6.4" stroke="#8f623d" stroke-width="1.7"/>
-     <rect x="9.2" y="3.2" width="5.6" height="3.3" rx="1" fill="#d4a24e" stroke="#1a130b" stroke-width="1"/>
-     <path d="M8.2 6.4h7.6c2 0 3.4 1.7 3.4 3.7v7.2c0 2.1-1.6 3.7-3.7 3.7H8.5c-2.1 0-3.7-1.6-3.7-3.7v-7.2c0-2 1.4-3.7 3.4-3.7z" fill="#9b6138" stroke="#1b120c" stroke-width="1.1"/>
-     <path d="M6.4 8.8c.4-1 1.2-1.5 2.2-1.5h6.8c1.2 0 2.1.7 2.4 1.8-2.8-.7-8.2-.8-11.4-.3z" fill="#c98b5a" opacity="0.72"/>
-     <path d="M12 10.1c1.9 2.1 3.1 3.5 3.1 4.9a3.1 3.1 0 1 1-6.2 0c0-1.4 1.2-2.8 3.1-4.9z" fill="#5eb0c8" stroke="#10242b" stroke-width="0.9"/>
-     <circle cx="11.1" cy="14.8" r="0.7" fill="#d8f2fa"/>`
+    `<defs>
+       <linearGradient id="mwGradCanteen" x1="0" y1="0" x2="1" y2="1">
+         <stop offset="0%" stop-color="#b97c4e"/>
+         <stop offset="55%" stop-color="#8c5530"/>
+         <stop offset="100%" stop-color="#5e361d"/>
+       </linearGradient>
+     </defs>
+     <path d="M14.8 4.5h2.6c1.4 0 2.3 1 2.3 2.4v6.4" stroke="#a6744c" stroke-width="1.75"/>
+     <rect x="9.2" y="3.2" width="5.6" height="3.3" rx="1" fill="#e0b05c" stroke="#1a130b" stroke-width="1"/>
+     <path d="M8.2 6.4h7.6c2 0 3.4 1.7 3.4 3.7v7.2c0 2.1-1.6 3.7-3.7 3.7H8.5c-2.1 0-3.7-1.6-3.7-3.7v-7.2c0-2 1.4-3.7 3.4-3.7z" fill="url(#mwGradCanteen)" stroke="#1b120c" stroke-width="1.1"/>
+     <path d="M6.4 8.8c.4-1 1.2-1.5 2.2-1.5h6.8c1.2 0 2.1.7 2.4 1.8-2.8-.7-8.2-.8-11.4-.3z" fill="#dca274" opacity="0.72"/>
+     <path d="M5.6 15.6c2.8 1 9.8 1 12.8 0" stroke="#e5b98a" stroke-width="0.9" stroke-dasharray="1.6 1.4" opacity="0.7"/>
+     <path d="M12 9.8c1.9 2.1 3.1 3.5 3.1 4.9a3.1 3.1 0 1 1-6.2 0c0-1.4 1.2-2.8 3.1-4.9z" fill="#63b8d1" stroke="#10242b" stroke-width="0.9"/>
+     <circle cx="11.1" cy="14.5" r="0.75" fill="#e0f6ff"/>`
   ),
 
   // =========================================================================
@@ -184,32 +192,97 @@ export const ICONS = {
      <path d="M8.8 7.4c.6-1.3 1.3-1.9 1.3-3.2M12.4 7.2c.6-1.2 1.3-1.8 1.3-2.9" stroke="#eef6fa" stroke-width="1.25"/>`
   ),
 
-  // New Survival & Warm Clothing Illustrated Icons
+  // New Survival & Warm Clothing Illustrated Icons (Warm Hand-Crafted Expedition Art)
   deer_hide: illustSvg(
-    `<path d="M5.4 5.2l3.2.8 3.4-1.8 3.4 1.8 3.2-.8-1.1 4.4 2.1 4.6-3.6 1.3-.9 4.4-3.1-1.6-3.1 1.6-.9-4.4-3.6-1.3 2.1-4.6-1.1-4.4z" fill="#b68255" stroke="#1f150d" stroke-width="1.05"/>
-     <path d="M7.8 10.2l4.2-2.6 4.2 2.6-1.2 4.6h-6z" fill="#d6a476"/>
-     <path d="M10.2 13.8h3.6" stroke="#f2dfc6" stroke-width="1.3"/>`
+    `<defs>
+       <linearGradient id="mwGradHide" x1="0" y1="0" x2="1" y2="1">
+         <stop offset="0%" stop-color="#d8a474"/>
+         <stop offset="55%" stop-color="#b37d4f"/>
+         <stop offset="100%" stop-color="#8a5833"/>
+       </linearGradient>
+     </defs>
+     <path d="M5.4 5.2l3.2.8 3.4-1.8 3.4 1.8 3.2-.8-1.1 4.4 2.1 4.6-3.6 1.3-.9 4.4-3.1-1.6-3.1 1.6-.9-4.4-3.6-1.3 2.1-4.6-1.1-4.4z" fill="url(#mwGradHide)" stroke="#1f150d" stroke-width="1.05"/>
+     <path d="M7.8 10.2l4.2-2.6 4.2 2.6-1.2 4.6h-6z" fill="#e2b68a"/>
+     <path d="M10.2 13.8h3.6" stroke="#fff0da" stroke-width="1.35"/>
+     <path d="M6.8 7.1l2.1 1M17.2 7.1l-2.1 1" stroke="#f4d8b6" stroke-width="0.95" opacity="0.8"/>`
   ),
 
   deer_cloak: illustSvg(
-    `<path d="M12 4.2c-2.8 0-5 1.6-5.8 4.2L4 18.6c-.2.8.4 1.4 1.2 1.4h13.6c.8 0 1.4-.6 1.2-1.4L17.8 8.4c-.8-2.6-3-4.2-5.8-4.2z" fill="#a86d42" stroke="#1c120b" stroke-width="1.1"/>
-     <path d="M8 8.8c1.2-1.9 2.6-2.6 4-2.6s2.8.7 4 2.6c-1.5.9-2.8 1.2-4 1.2s-2.5-.3-4-1.2z" fill="#e8d6be" stroke="#2b1d13" stroke-width="0.85"/>
-     <path d="M12 10v10" stroke="#5e3920" stroke-width="1.3"/>
-     <circle cx="12" cy="10.8" r="1.55" fill="#ebb96b" stroke="#1f150a" stroke-width="0.85"/>`
+    `<defs>
+       <linearGradient id="mwGradCloak" x1="0" y1="0" x2="0.8" y2="1">
+         <stop offset="0%" stop-color="#cb8c59"/>
+         <stop offset="58%" stop-color="#9e6138"/>
+         <stop offset="100%" stop-color="#734322"/>
+       </linearGradient>
+     </defs>
+     <path d="M12 3.8c-3.1 0-5.4 1.8-6.3 4.6L3.5 18.8c-.2.9.4 1.6 1.4 1.6h14.2c1 0 1.6-.7 1.4-1.6L18.3 8.4C17.4 5.6 15.1 3.8 12 3.8z" fill="url(#mwGradCloak)" stroke="#1c120b" stroke-width="1.1"/>
+     <path d="M7.6 8.8c1.3-2 2.8-2.8 4.4-2.8s3.1.8 4.4 2.8c-1.6 1-3 1.3-4.4 1.3s-2.8-.3-4.4-1.3z" fill="#f0dec6" stroke="#2b1d13" stroke-width="0.85"/>
+     <path d="M5.8 17.6l12.4 0" stroke="#e8be8e" stroke-width="1.05" stroke-dasharray="1.6 1.5" opacity="0.78"/>
+     <path d="M12 10v10.4" stroke="#4e2e18" stroke-width="1.25"/>
+     <circle cx="12" cy="10.8" r="1.7" fill="#f4c776" stroke="#24180a" stroke-width="0.85"/>
+     <circle cx="11.5" cy="10.3" r="0.55" fill="#fff6db"/>`
   ),
 
   alpine_poncho: illustSvg(
-    `<path d="M9.4 6.2L12 3.8l2.6 2.4 4.6 2.8 1.6 10.6H3.2L4.8 9z" fill="#4d6b58" stroke="#131f18" stroke-width="1.1"/>
-     <path d="M8.4 8.2c1-1.8 2.2-2.8 3.6-2.8s2.6 1 3.6 2.8c-1.3.8-2.4 1.1-3.6 1.1s-2.3-.3-3.6-1.1z" fill="#87a892" stroke="#132019" stroke-width="0.8"/>
-     <path d="M4.2 16.6c2.6.8 5.2 1.1 7.8 1.1s5.2-.3 7.8-1.1" stroke="#9ec5d6" stroke-width="1.2"/>
-     <path d="M12 9.6v8.2" stroke="#2b4235" stroke-width="1.1" stroke-dasharray="1.8 1.6"/>`
+    `<defs>
+       <linearGradient id="mwGradPoncho" x1="0" y1="0" x2="0.7" y2="1">
+         <stop offset="0%" stop-color="#6f947a"/>
+         <stop offset="55%" stop-color="#456652"/>
+         <stop offset="100%" stop-color="#2b4537"/>
+       </linearGradient>
+     </defs>
+     <path d="M9.2 6.2L12 3.4l2.8 2.8 4.8 3 1.6 10.8H2.8L4.4 9.2z" fill="url(#mwGradPoncho)" stroke="#131f18" stroke-width="1.1"/>
+     <path d="M8.2 8.4c1.1-1.9 2.4-3 3.8-3s2.7 1.1 3.8 3c-1.4.85-2.6 1.15-3.8 1.15S9.6 9.25 8.2 8.4z" fill="#a6c4b0" stroke="#132019" stroke-width="0.8"/>
+     <path d="M4 16.8c2.7.8 5.4 1.2 8 1.2s5.3-.4 8-1.2" stroke="#b4dce8" stroke-width="1.25"/>
+     <path d="M5.4 13.6l1.3-.7m10.5.7l-1.3-.7" stroke="#d6eef7" stroke-width="1.1" stroke-linecap="round"/>
+     <path d="M12 10.2v8" stroke="#22382b" stroke-width="1.1" stroke-dasharray="1.8 1.6"/>`
   ),
 
   fur_wrap: illustSvg(
-    `<rect x="3.8" y="8.8" width="16.4" height="6.6" rx="3.3" fill="#8f5936" stroke="#1c120b" stroke-width="1.05"/>
-     <rect x="3.2" y="8.2" width="4.4" height="7.8" rx="2.1" fill="#ead9c2" stroke="#241a12" stroke-width="0.95"/>
-     <rect x="16.4" y="8.2" width="4.4" height="7.8" rx="2.1" fill="#ead9c2" stroke="#241a12" stroke-width="0.95"/>
-     <path d="M10 10.6h4M10 13.4h4" stroke="#e2a86e" stroke-width="1.35"/>`
+    `<defs>
+       <linearGradient id="mwGradWrap" x1="0" y1="0" x2="1" y2="0">
+         <stop offset="0%" stop-color="#b4764a"/>
+         <stop offset="50%" stop-color="#8a5431"/>
+         <stop offset="100%" stop-color="#b4764a"/>
+       </linearGradient>
+     </defs>
+     <rect x="3.8" y="8.4" width="16.4" height="7.2" rx="3.4" fill="url(#mwGradWrap)" stroke="#1c120b" stroke-width="1.05"/>
+     <rect x="2.9" y="7.8" width="4.8" height="8.4" rx="2.3" fill="#f2e2cb" stroke="#241a12" stroke-width="0.95"/>
+     <rect x="16.3" y="7.8" width="4.8" height="8.4" rx="2.3" fill="#f2e2cb" stroke="#241a12" stroke-width="0.95"/>
+     <path d="M9.4 10.6h5.2M9.4 13.4h5.2" stroke="#f0bc78" stroke-width="1.45" stroke-linecap="round"/>
+     <circle cx="12" cy="12" r="1.15" fill="#fae2b2" stroke="#2b1a0d" stroke-width="0.6"/>`
+  ),
+
+  // Empty worn-gear slot silhouettes (stitched field-guide style)
+  slot_cloak_empty: lineSvg(
+    `<path d="M12 3.8c-2.6 0-4.6 1.6-5.4 4.2L4.4 19.4h15.2L17.4 8c-.8-2.6-2.8-4.2-5.4-4.2z" stroke-dasharray="2.2 2"/>
+     <path d="M9 8.4c1-1.4 2-2 3-2s2 .6 3 2M12 10.5v8" stroke-width="1.3" opacity="0.72"/>`
+  ),
+  slot_poncho_empty: lineSvg(
+    `<path d="M9.4 6.2L12 3.8l2.6 2.4 4.6 2.8 1.6 10.6H3.2L4.8 9z" stroke-dasharray="2.2 2"/>
+     <path d="M4.6 16.6c2.5.7 5 1 7.4 1s4.9-.3 7.4-1" stroke-width="1.3" opacity="0.72"/>`
+  ),
+  slot_wrap_empty: lineSvg(
+    `<rect x="3.5" y="8.2" width="17" height="7.6" rx="3.5" stroke-dasharray="2.2 2"/>
+     <path d="M8 10.6v2.8M16 10.6v2.8M10.6 12h2.8" stroke-width="1.3" opacity="0.72"/>`
+  ),
+
+  // Frostspire Summit Beacon Legend Crest (epic golden peak + signal fire)
+  beacon_crest: illustSvg(
+    `<path d="M2.2 20.2L8.2 10.6l3.8 5.4 4.1-8.4 5.7 12.6Z" fill="#241c14" stroke="#f2b964" stroke-width="1.45" stroke-linejoin="round"/>
+     <path d="M6.2 13.8l2-3.2 2 3.3-1.2-.5-.8 1.1-.8-1zM14 10.4l2.1-2.8 2.1 4-1.5-.7-.9 1.1-.9-.9z" fill="#fff3d6"/>
+     <path d="M16.1 2.2c1.8 1.9 3.2 3.3 3.2 5.1a3.2 3.2 0 1 1-6.4 0c0-1.5.9-2.7 1.8-3.6.15 1 .7 1.6 1.35 1.8.3-1.1.35-2.1.05-3.3z" fill="#f28b32" stroke="#2b1305" stroke-width="0.75"/>
+     <path d="M16.1 4.4c.9.9 1.5 1.7 1.5 2.7a1.5 1.5 0 1 1-3 0c0-.7.4-1.3.9-1.8.1.5.35.8.7.95.15-.7.15-1.3-.05-1.85z" fill="#ffe39e"/>
+     <path d="M2.5 20.2h19" stroke="#f6ca7c" stroke-width="1.5"/>
+     <path d="M5 4.2l1.1 1.6M4.2 7.8l1.6.6M19.8 3.8l-1.2 1.4" stroke="#f8d28c" stroke-width="1.3" stroke-linecap="round"/>`
+  ),
+
+  // Continue Saved Expedition Icon (brass expedition lantern & trail compass)
+  save_continue: illustSvg(
+    `<circle cx="12" cy="11" r="6.2" fill="#2b2015" stroke="#e8a855" stroke-width="1.25"/>
+     <polygon points="14.6,8.4 12.8,12.8 9.4,14.6 11.2,10.2" fill="#f7ca7c" stroke="#1e150c" stroke-width="0.7"/>
+     <path d="M8 18.8h8M12 17.4v1.4" stroke="#e8a855" stroke-width="1.4" stroke-linecap="round"/>
+     <circle cx="12" cy="11" r="1" fill="#fff6de"/>`
   ),
 
   // =========================================================================
@@ -336,7 +409,13 @@ export const ICONS = {
 
   snow: illustSvg(
     `<path d="M7.4 13.2h9.8a3.4 3.4 0 0 0 .4-6.8 4.9 4.9 0 0 0-9.4-1.3 3.6 3.6 0 0 0-.8 8.1z" fill="#9bb4c4" stroke="#1b2933" stroke-width="0.95"/>
-     <path d="M8 17.2v3.4M6.5 18l3 1.8M9.5 18l-3 1.8M15.6 17.6v2.6M14.3 18.3l2.6 1.3M16.9 18.3l-2.6 1.3" stroke="#e8f5fc" stroke-width="1.25"/>`
+     <path d="M8 17.2v3.4M6.5 18l3 1.8M9.5 18l-3 1.8M15.6 17.6v2.6M14.3 18.3l2.6 1.3M16.9 18.3l-2.6 1.3" stroke="#edf8ff" stroke-width="1.35" stroke-linecap="round"/>`
+  ),
+
+  night_snow: illustSvg(
+    `<path d="M16.2 10.2A5.2 5.2 0 1 1 9.2 4.2a4.1 4.1 0 0 0 7 6z" fill="#d4e6f2" stroke="#182836" stroke-width="0.9"/>
+     <path d="M7.4 13.8h9.6a3.2 3.2 0 0 0 .4-6.4" fill="#4a5d6e" stroke="#121b24" stroke-width="0.95"/>
+     <path d="M8.2 17.2v3.4M6.8 18l2.8 1.8M9.6 18l-2.8 1.8M15.6 17.6v2.8M14.4 18.3l2.4 1.4M16.8 18.3l-2.4 1.4" stroke="#e4f4ff" stroke-width="1.25" stroke-linecap="round"/>`
   ),
 
   dawn: illustSvg(
@@ -561,7 +640,7 @@ export function iconForRecipe(id: RecipeId | string): string {
   }
 }
 
-export function iconForWeather(w: WeatherType, isNight = false): string {
+export function iconForWeather(w: WeatherType | string, isNight = false): string {
   if (isNight) {
     switch (w) {
       case 'clear':
@@ -572,13 +651,23 @@ export function iconForWeather(w: WeatherType, isNight = false): string {
         return ICONS.night_cloud;
       case 'rain':
         return ICONS.night_rain;
+      case 'snow':
+        return ICONS.night_snow;
       case 'storm':
         return ICONS.storm;
       default:
         return ICONS.night;
     }
   }
-  return ICONS[w] ?? ICONS.clear;
+  if (w === 'snow') return ICONS.snow;
+  return ICONS[w as WeatherType] ?? ICONS.clear;
+}
+
+export function iconForClothingSlot(id: string, equipped: boolean): string {
+  if (id === 'deer_cloak' || id.includes('cloak')) return equipped ? ICONS.deer_cloak : ICONS.slot_cloak_empty;
+  if (id === 'alpine_poncho' || id.includes('poncho')) return equipped ? ICONS.alpine_poncho : ICONS.slot_poncho_empty;
+  if (id === 'fur_wrap' || id.includes('wrap') || id.includes('glove')) return equipped ? ICONS.fur_wrap : ICONS.slot_wrap_empty;
+  return equipped ? ICONS.deer_cloak : ICONS.slot_cloak_empty;
 }
 
 export function iconForTimePreset(p: TimeOfDayPreset): string {
