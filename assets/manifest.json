@@ -1,0 +1,139 @@
+{
+  "generatedAt": "2026-12-30T08:28:54.722Z",
+  "license": "CC0 1.0 Universal (Public Domain)",
+  "source": "Poly Haven (https://polyhaven.com)",
+  "textures": {
+    "forest": {
+      "id": "forest",
+      "sourceAssetId": "forest_leaves_02",
+      "label": "Mossy Pine Forest Floor",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/forest/albedo.jpg",
+        "normal": "./assets/textures/forest/normal.jpg",
+        "roughness": "./assets/textures/forest/roughness.jpg",
+        "ao": "./assets/textures/forest/ao.jpg"
+      }
+    },
+    "grass": {
+      "id": "grass",
+      "sourceAssetId": "leafy_grass",
+      "label": "Alpine Meadow Grass",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/grass/albedo.jpg",
+        "normal": "./assets/textures/grass/normal.jpg",
+        "roughness": "./assets/textures/grass/roughness.jpg",
+        "ao": "./assets/textures/grass/ao.jpg"
+      }
+    },
+    "gravel": {
+      "id": "gravel",
+      "sourceAssetId": "ganges_river_pebbles",
+      "label": "Glacial River Pebbles & Gravel",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/gravel/albedo.jpg",
+        "normal": "./assets/textures/gravel/normal.jpg",
+        "roughness": "./assets/textures/gravel/roughness.jpg",
+        "ao": "./assets/textures/gravel/ao.jpg"
+      }
+    },
+    "rock": {
+      "id": "rock",
+      "sourceAssetId": "rock_face_03",
+      "label": "Weathered Alpine Granite Cliff",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/rock/albedo.jpg",
+        "normal": "./assets/textures/rock/normal.jpg",
+        "roughness": "./assets/textures/rock/roughness.jpg",
+        "ao": "./assets/textures/rock/ao.jpg"
+      }
+    },
+    "snow": {
+      "id": "snow",
+      "sourceAssetId": "snow_02",
+      "label": "Powdery Alpine Snow",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/snow/albedo.jpg",
+        "normal": "./assets/textures/snow/normal.jpg",
+        "roughness": "./assets/textures/snow/roughness.jpg",
+        "ao": "./assets/textures/snow/ao.jpg"
+      }
+    },
+    "bark": {
+      "id": "bark",
+      "sourceAssetId": "pine_bark",
+      "label": "Scots Pine & Spruce Bark",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/bark/albedo.jpg",
+        "normal": "./assets/textures/bark/normal.jpg",
+        "roughness": "./assets/textures/bark/roughness.jpg",
+        "ao": "./assets/textures/bark/ao.jpg"
+      }
+    },
+    "wood": {
+      "id": "wood",
+      "sourceAssetId": "rough_wood",
+      "label": "Weathered Rough Timber",
+      "resolution": 1024,
+      "maps": {
+        "albedo": "./assets/textures/wood/albedo.jpg",
+        "normal": "./assets/textures/wood/normal.jpg",
+        "roughness": "./assets/textures/wood/roughness.jpg",
+        "ao": "./assets/textures/wood/ao.jpg"
+      }
+    }
+  },
+  "hdri": {
+    "id": "alpine_sky",
+    "sourceAssetId": "pizzo_pernice_puresky",
+    "label": "Alpine Pure Sky 1K HDRI",
+    "resolution": 1024,
+    "url": "./assets/hdri/alpine_sky_1k.hdr",
+    "bytes": 1164240
+  },
+  "models": {
+    "rock_moss": {
+      "id": "rock_moss",
+      "sourceAssetId": "rock_moss_set_01",
+      "label": "Mossy Forest Boulder Cluster",
+      "url": "./assets/models/rock_moss/rock_moss.gltf",
+      "hasAlphaCutout": false
+    },
+    "stump": {
+      "id": "stump",
+      "sourceAssetId": "tree_stump_01",
+      "label": "Mossy Pine Forest Stump",
+      "url": "./assets/models/stump/stump.gltf",
+      "hasAlphaCutout": false
+    },
+    "dead_log": {
+      "id": "dead_log",
+      "sourceAssetId": "dead_tree_trunk",
+      "label": "Fallen Weathered Pine Log",
+      "url": "./assets/models/dead_log/dead_log.gltf",
+      "hasAlphaCutout": false
+    },
+    "fern": {
+      "id": "fern",
+      "sourceAssetId": "fern_02",
+      "label": "Woodland Fern Cluster",
+      "url": "./assets/models/fern/fern.gltf",
+      "hasAlphaCutout": true
+    },
+    "fire_pit": {
+      "id": "fire_pit",
+      "sourceAssetId": "stone_fire_pit",
+      "label": "Stone Campfire Hearth Ring",
+      "url": "./assets/models/fire_pit/fire_pit.gltf",
+      "hasAlphaCutout": false
+    }
+  },
+  "errors": [],
+  "totalBytes": 16231210,
+  "totalMB": 15.48
+}
